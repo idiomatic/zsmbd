@@ -3,6 +3,13 @@
 All notable changes to zsmbd. Versions follow [Semantic Versioning](https://semver.org/);
 the version lives in `build.zig.zon`, and each release is tagged `vX.Y.Z`.
 
+## Unreleased
+
+### Fixed
+- CANCEL was ignored unless signed when the session signs, and unless it named the target's session; MS-SMB2 3.3.5.16 verifies only a CANCEL flagged signed and finds the target on the connection. A client whose CANCEL was ignored waited forever for the notify's final response, a suspect in macOS unmount hangs reported by Humboldt.
+- The `QFid` create context carried the raw inode, not the file ID of directory listings, so on a filesystem mounted inside a share (a child ZFS dataset) macOS could take two files for one and drop one. It now carries the same ID, with the share root's device as its volume ID. Reported by Humboldt.
+- A rename across filesystems inside a share failed with `STATUS_UNEXPECTED_IO_ERROR` (an I/O error on the Mac); it is now `STATUS_NOT_SAME_DEVICE`, which tells clients to copy instead. Reported by Humboldt.
+
 ## 0.2.2 (2026-11-11)
 
 ### Fixed

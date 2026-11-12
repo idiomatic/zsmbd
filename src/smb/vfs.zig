@@ -30,6 +30,7 @@ pub const Error = error{
     ReadOnlyFs,
     Invalid,
     TooManyFiles,
+    CrossDevice,
     Io,
     OutOfMemory,
 };
@@ -49,6 +50,7 @@ pub fn mapErrno(e: c.E) Error {
         .MFILE, .NFILE => error.TooManyFiles,
         .INVAL => error.Invalid,
         .NOMEM => error.OutOfMemory,
+        .XDEV => error.CrossDevice,
         else => error.Io,
     };
 }
@@ -68,6 +70,7 @@ pub fn status(err: anyerror) u32 {
         error.Invalid => Status.invalid_parameter,
         error.TooManyFiles => Status.too_many_opened_files,
         error.OutOfMemory => Status.insufficient_resources,
+        error.CrossDevice => Status.not_same_device,
         error.Malformed => Status.invalid_parameter,
         else => Status.unexpected_io_error,
     };
@@ -679,6 +682,10 @@ test "chmodPath changes a regular file's mode" {
     const gone = try std.fmt.allocPrintSentinel(gpa, "{s}/gone.txt", .{dir}, 0);
     defer gpa.free(gone);
     try std.testing.expectError(error.NotFound, chmodPath(gone, 0o644));
+}
+
+test "a cross-device rename is STATUS_NOT_SAME_DEVICE, so clients copy" {
+    try std.testing.expectEqual(Status.not_same_device, status(mapErrno(.XDEV)));
 }
 
 test "file IDs stay unique across nested mounts" {

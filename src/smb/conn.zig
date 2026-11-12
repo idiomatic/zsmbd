@@ -189,7 +189,7 @@ pub const Conn = struct {
         path: []const u8,
         handle: u64,
         /// CANCEL: by async ID, or by message ID for a request still synchronous.
-        cancel: struct { session_id: u64, is_async: bool, id: u64 },
+        cancel: struct { is_async: bool, id: u64 },
     };
 
     fn finishNotifies(c: *Conn, m: Match, status: u32) void {
@@ -206,7 +206,7 @@ pub const Conn = struct {
                 const n = c.notifies.items[i];
                 const hit = switch (m) {
                     .handle => |v| n.volatile_id == v,
-                    .cancel => |k| n.session_id == k.session_id and k.id == if (k.is_async) n.async_id else n.msg_id,
+                    .cancel => |k| k.id == if (k.is_async) n.async_id else n.msg_id,
                     .path => |p| std.mem.eql(u8, n.dir_path, p) or (n.watch_tree and std.mem.startsWith(u8, p, n.dir_path) and p.len > n.dir_path.len and p[n.dir_path.len] == '/'),
                 };
                 if (hit) {
@@ -706,18 +706,22 @@ fn handle(c: *Conn, cmd: Command, msg: []const u8, chain: *Chain, out: *Buf) !Re
 }
 
 /// CANCEL: complete the matching pending CHANGE_NOTIFY with STATUS_CANCELLED.
-/// CANCEL has no response of its own, so anything unmatched is ignored.
+/// CANCEL has no response of its own, so anything unmatched is ignored. Only
+/// a CANCEL flagged signed is verified, and its target is found by async or
+/// message ID on the connection (MS-SMB2 3.3.5.16): a client waits for the
+/// target's final response, so dropping a CANCEL can hang it.
 fn cancel(c: *Conn, msg: []const u8, encrypted: bool) void {
-    const sid = wire.get64(msg, 40);
-    const s = c.sessions.get(sid) orelse return;
+    const flags = wire.get32(msg, 16);
+    const named = c.sessions.get(wire.get64(msg, 40));
     if (!encrypted) {
-        const flagged = wire.get32(msg, 16) & proto.Flags.signed != 0;
-        if ((s.sign or flagged) and !signatureValid(s, msg)) return;
-        if (s.encrypt) return;
+        if (flags & proto.Flags.signed != 0) {
+            const s = named orelse return;
+            if (!signatureValid(s, msg)) return;
+        }
+        if (named) |s| if (s.encrypt) return;
     }
-    const is_async = wire.get32(msg, 16) & proto.Flags.async_command != 0;
+    const is_async = flags & proto.Flags.async_command != 0;
     c.finishNotifies(.{ .cancel = .{
-        .session_id = sid,
         .is_async = is_async,
         .id = if (is_async) wire.get64(msg, 32) else wire.get64(msg, 24),
     } }, Status.cancelled);

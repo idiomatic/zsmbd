@@ -443,7 +443,7 @@ fn create(ctx: *Ctx, msg: []const u8, b: []const u8, out: *Buf) !Reply {
     try createResponse(out, action, info, attrsOf(info, o), fid);
     if (ctxs.mxac or ctxs.qfid) {
         const max_access = if (info.isDir() or info.mode & 0o222 != 0) max else max & ~(write_rights | Access.delete);
-        try createContexts(out, ctxs, max_access, info);
+        try createContexts(out, ctxs, max_access, info, ctx.tree.dev);
     }
     return .{ .status = Status.success, .fid = fid };
 }
@@ -483,7 +483,7 @@ fn createResponse(out: *Buf, action: u32, info: vfs.Info, attrs: u32, fid: FileI
     try out.u32_(0); // CreateContextsLength (patched)
 }
 
-fn createContexts(out: *Buf, ctxs: CreateCtxs, max_access: u32, info: vfs.Info) !void {
+fn createContexts(out: *Buf, ctxs: CreateCtxs, max_access: u32, info: vfs.Info, root_dev: u64) !void {
     const start = out.len();
     var prev: ?usize = null;
     inline for (.{ "MxAc", "QFid" }) |tag| {
@@ -505,9 +505,11 @@ fn createContexts(out: *Buf, ctxs: CreateCtxs, max_access: u32, info: vfs.Info) 
                 try out.u32_(Status.success);
                 try out.u32_(max_access);
             } else {
-                try out.u64_(info.ino);
-                try out.u64_(info.dev);
-                try out.zeros(16); // VolumeId
+                // The same file ID as directory listings and
+                // FileInternalInformation, on the share's volume.
+                try out.u64_(info.fileId(root_dev)); // DiskFileId
+                try out.u64_(root_dev); // VolumeId
+                try out.zeros(16); // Reserved
             }
             prev = at;
         }
@@ -1806,6 +1808,52 @@ test "byte-range locks" {
     try testing.expectEqual(Status.file_lock_conflict, try f.write(b.fid, 0, "x"));
     try testing.expectEqual(Status.success, try f.close(a.fid));
     try testing.expectEqual(Status.success, try f.write(b.fid, 0, "x"));
+}
+
+test "QFid carries the file ID of listings, on a nested mount too" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    // Pretend the share root is on another device, so the file sits on a
+    // file system mounted inside the share.
+    f.tree.dev +%= 1;
+    const gpa = testing.allocator;
+    var b = Buf.init(gpa);
+    defer b.deinit();
+    const name = "hal9000.txt";
+    try b.u16_(57);
+    try b.zeros(22);
+    try b.u32_(rw);
+    try b.u32_(0);
+    try b.u32_(share_all);
+    try b.u32_(Disposition.open_if);
+    try b.u32_(0);
+    try b.u16_(hdr + 56);
+    try b.u16_(@intCast(wire.utf16Len(name)));
+    try b.u32_(hdr + 80); // CreateContextsOffset
+    try b.u32_(24);
+    _ = try b.utf16(name);
+    while (b.len() < 80) try b.u8_(0);
+    try b.u32_(0); // Next
+    try b.u16_(16); // NameOffset
+    try b.u16_(4);
+    try b.u16_(0);
+    try b.u16_(0); // DataOffset
+    try b.u32_(0);
+    try b.bytes("QFid");
+    try b.zeros(4);
+    try testing.expectEqual(Status.success, try f.call(.create, b.items()));
+    const fid = FileId.get(f.body(), 64);
+    const ctx_at = wire.get32(f.body(), 80) - hdr;
+    const c = f.body()[ctx_at..];
+    try testing.expectEqualStrings("QFid", c[16..20]);
+    const data = c[wire.get16(c, 10)..];
+    const disk_id = wire.get64(data, 0);
+    try testing.expectEqual(f.tree.dev, wire.get64(data, 8));
+    try testing.expectEqual(Status.success, try f.queryInfo(fid, proto.InfoType.file, FileInfo.internal, 8));
+    try testing.expectEqual(wire.get64(f.body(), 8), disk_id);
+    try testing.expect(disk_id >> 63 == 1);
+    try testing.expectEqual(Status.success, try f.close(fid));
 }
 
 test "query info sizes and read-only shares" {

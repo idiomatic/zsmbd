@@ -690,7 +690,9 @@ inside must name the same session. Any failure closes the connection. A
 decrypted chain skips signature checks and is answered sealed with a copy of
 the session's encryption key (`Reply.seal`), even if the chain logged off.
 Plain requests on encrypting sessions get `STATUS_ACCESS_DENIED`; CANCEL is
-ignored. Threading rules for the handler are in section 9.
+ignored. A CANCEL is verified only when flagged signed, and finds its
+target by async or message ID on the connection, whatever session it names
+(MS-SMB2 3.3.5.16). Threading rules for the handler are in section 9.
 
 Request processing per frame:
 
@@ -979,8 +981,10 @@ a dot), and archive or normal for regular files. A 64-bit file ID is the
 inode number on the share root's device (kept in the tree at tree connect);
 on a filesystem mounted inside the share, it is a fixed hash of device and
 inode with the top bit set, so nested mounts (such as a child ZFS dataset,
-whose root has the same inode as its parent's) don't collide. The 128-bit
-ID of the `QFid` create context is device and inode.
+whose root has the same inode as its parent's) don't collide. The `QFid`
+create context carries the same ID, with the share root's device as its
+volume ID. A rename across devices is `STATUS_NOT_SAME_DEVICE`, so clients
+copy instead.
 
 There is a known residual race: a local process on the host could swap a
 directory for a symlink between resolution and open. zsmbd assumes the
