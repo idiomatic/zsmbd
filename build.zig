@@ -27,7 +27,10 @@ pub fn build(b: *std.Build) void {
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/nthash_wasm.zig"),
             .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .freestanding }),
-            .optimize = .ReleaseSmall,
+            // Safety checks trap instead of undefined behavior; stripped,
+            // since debug info would make it about 50 times larger.
+            .optimize = .ReleaseSafe,
+            .strip = true,
         }),
     });
     wasm.entry = .disabled;

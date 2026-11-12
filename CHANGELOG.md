@@ -5,6 +5,9 @@ the version lives in `build.zig.zon`, and each release is tagged `vX.Y.Z`.
 
 ## Unreleased
 
+### Changed
+- The web console's WebAssembly NT hasher is built ReleaseSafe (stripped, 11 KB instead of 6 KB), so a failed safety check traps instead of being undefined behavior; the page then drops it and has the server hash the password.
+
 ### Fixed
 - CANCEL was ignored unless signed when the session signs, and unless it named the target's session; MS-SMB2 3.3.5.16 verifies only a CANCEL flagged signed and finds the target on the connection. A client whose CANCEL was ignored waited forever for the notify's final response, a suspect in macOS unmount hangs reported by Humboldt.
 - The `QFid` create context carried the raw inode, not the file ID of directory listings, so on a filesystem mounted inside a share (a child ZFS dataset) macOS could take two files for one and drop one. It now carries the same ID, with the share root's device as its volume ID. Reported by Humboldt.

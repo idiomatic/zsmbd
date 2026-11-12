@@ -1021,7 +1021,8 @@ style only, same-origin `fetch`, no framing, and `'wasm-unsafe-eval'` so the
 page can instantiate the hashing module.
 
 `GET /nthash.wasm` serves `src/nthash_wasm.zig`. That is `crypto.ntHash`
-built by `build.zig` for `wasm32-freestanding` (ReleaseSmall, about 4 KB) and
+built by `build.zig` for `wasm32-freestanding` (ReleaseSafe, stripped, about
+11 KB) and
 embedded through a generated `nthash_wasm` module, so the browser computes
 NT hashes, and rates strength, with exactly the code the server uses. Its
 interface is minimal:

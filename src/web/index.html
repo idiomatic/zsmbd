@@ -158,10 +158,23 @@ function strengthWith(e, password) {
   return { bits: r & 0xffff, level: levels[r >>> 16] };
 }
 
+// Calls the module, which traps on a failed safety check; after a trap it is
+// dropped, and the server hashes from then on.
+function withHasher(f) {
+  if (!hasher) return null;
+  try {
+    return f(hasher);
+  } catch (e) {
+    hasher = null;
+    show($("hash-mode"), "Hashing in this browser failed (" + e.message + "); the password will be sent to the server, which hashes it.", "note warn");
+    return null;
+  }
+}
+
 function updateMeter() {
   const pw = $("smb-pw").value;
   const bar = $("smb-bar"), label = $("smb-strength");
-  const est = hasher && pw ? strengthWith(hasher, pw) : null;
+  const est = pw ? withHasher((e) => strengthWith(e, pw)) : null;
   if (!pw) { bar.style.width = "0"; bar.className = ""; label.textContent = ""; return; }
   if (!est) { bar.style.width = "0"; label.textContent = "Strength: not available in this browser"; return; }
   bar.className = est.level;
@@ -356,7 +369,7 @@ $("smb-form").addEventListener("submit", async (ev) => {
   const pw = $("smb-pw").value;
   if (pw !== $("smb-pw2").value) return show(msg, "The passwords don't match.", "err");
   const body = { name: $("smb-user").value };
-  const hash = hasher ? ntHashWith(hasher, pw) : null;
+  const hash = withHasher((e) => ntHashWith(e, pw));
   if (hash) body.nt_hash = hash; else body.smb_password = pw;
   try {
     const r = await api("PUT", "/api/users", body);
