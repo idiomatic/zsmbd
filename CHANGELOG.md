@@ -5,13 +5,24 @@ the version lives in `build.zig.zon`, and each release is tagged `vX.Y.Z`.
 
 ## Unreleased
 
+### Added
+- `zsmbt` suites `create`, `readwrite`, `dir`, `info`, `rename`, and `lock`.
+- `zsmbt` suite `notify`: CHANGE_NOTIFY and CANCEL, checking that each pending notify gets exactly one final response.
+- `zsmbt` suite `copychunk`: server-side copies, including between two shares of one session, and `--share2`, the second share those tests need (`--server` makes one).
+
 ### Changed
 - The web console's WebAssembly NT hasher is built ReleaseSafe (stripped, 11 KB instead of 6 KB), so a failed safety check traps instead of being undefined behavior; the page then drops it and has the server hash the password.
 
 ### Fixed
+- QUERY_DIRECTORY lists a directory only through a handle opened with `FILE_LIST_DIRECTORY` (MS-SMB2 3.3.5.18); it used to list through any directory handle, even one opened only to read attributes. Found by `zsmbt`.
+- QUERY_INFO of the basic, all, network-open, and attribute-tag classes needs `FILE_READ_ATTRIBUTES` on the handle (MS-SMB2 3.3.5.20.1). Found by `zsmbt`.
+- QUERY_INFO of a variable-size class (all, name, stream, volume, file system attribute) with a buffer smaller than its fixed part fails with `STATUS_INFO_LENGTH_MISMATCH` instead of returning a truncated structure. Found by `zsmbt`.
+- A rename with a nonzero `RootDirectory` fails with `STATUS_INVALID_PARAMETER` instead of ignoring it (MS-SMB2 3.3.5.21.1). Found by `zsmbt`.
+- A case-only rename (`name.txt` to `NAME.TXT`) on Linux, of a share on a case-insensitive file system, reported success and changed nothing; it now goes through a temporary name. Found by `zsmbt`.
 - CANCEL was ignored unless signed when the session signs, and unless it named the target's session; MS-SMB2 3.3.5.16 verifies only a CANCEL flagged signed and finds the target on the connection. A client whose CANCEL was ignored waited forever for the notify's final response, a suspect in macOS unmount hangs reported by Humboldt.
 - The `QFid` create context carried the raw inode, not the file ID of directory listings, so on a filesystem mounted inside a share (a child ZFS dataset) macOS could take two files for one and drop one. It now carries the same ID, with the share root's device as its volume ID. Reported by Humboldt.
 - A rename across filesystems inside a share failed with `STATUS_UNEXPECTED_IO_ERROR` (an I/O error on the Mac); it is now `STATUS_NOT_SAME_DEVICE`, which tells clients to copy instead. Reported by Humboldt.
+- `zsmbt` panicked instead of failing when a response never came: its socket timeout made reads fail with `EAGAIN`, which Debug builds treat as a bug. Reads now wait with `poll`.
 
 ## 0.2.2 (2026-11-11)
 

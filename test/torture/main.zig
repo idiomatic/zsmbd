@@ -12,6 +12,14 @@ const suites = .{
     @import("suites/negotiate.zig"),
     @import("suites/session.zig"),
     @import("suites/tcon.zig"),
+    @import("suites/create.zig"),
+    @import("suites/readwrite.zig"),
+    @import("suites/dir.zig"),
+    @import("suites/info.zig"),
+    @import("suites/rename.zig"),
+    @import("suites/lock.zig"),
+    @import("suites/copychunk.zig"),
+    @import("suites/notify.zig"),
 };
 
 const usage =
@@ -24,6 +32,7 @@ const usage =
     \\                     (zsmbd when --server starts it)
     \\  --user L%P         login for --target
     \\  --share NAME       a read-write disk share on --target (default: data)
+    \\  --share2 NAME      another one, for tests across shares (else skipped)
     \\  -f PATTERN         only tests that match (* and ?; a bare suite name
     \\                     matches all its tests)
     \\  --list             list the tests and exit
@@ -42,6 +51,7 @@ const Options = struct {
     profile: ?h.Profile = null,
     user: ?[]const u8 = null,
     share: []const u8 = "data",
+    share2: ?[]const u8 = null,
     filter: ?[]const u8 = null,
     list: bool = false,
     timeout_s: u32 = 5,
@@ -87,6 +97,9 @@ fn parseArgs(args: []const []const u8) Options {
         } else if (std.mem.eql(u8, a, "--share")) {
             i += 1;
             o.share = args[i];
+        } else if (std.mem.eql(u8, a, "--share2")) {
+            i += 1;
+            o.share2 = args[i];
         } else if (std.mem.eql(u8, a, "-f")) {
             i += 1;
             o.filter = args[i];
@@ -153,6 +166,9 @@ const Fixture = struct {
         const share_dir = try std.fmt.allocPrint(gpa, "{s}/data", .{dir});
         defer gpa.free(share_dir);
         try Io.Dir.cwd().createDirPath(io, share_dir);
+        const share2_dir = try std.fmt.allocPrint(gpa, "{s}/data2", .{dir});
+        defer gpa.free(share2_dir);
+        try Io.Dir.cwd().createDirPath(io, share2_dir);
         const log = try std.fmt.allocPrint(gpa, "{s}/server.log", .{dir});
         errdefer gpa.free(log);
         const log_file = try Io.Dir.cwd().createFile(io, log, .{});
@@ -162,10 +178,12 @@ const Fixture = struct {
         defer gpa.free(listen);
         const share_arg = try std.fmt.allocPrint(gpa, "data:{s}", .{share_dir});
         defer gpa.free(share_arg);
+        const share2_arg = try std.fmt.allocPrint(gpa, "data2:{s}", .{share2_dir});
+        defer gpa.free(share2_arg);
         const user_arg = try std.fmt.allocPrint(gpa, "hal:{s}", .{password});
         defer gpa.free(user_arg);
         var child = try std.process.spawn(io, .{
-            .argv = &.{ exe, "--db", "none", "serve", "--smb", listen, "--share", share_arg, "--smb-user", user_arg },
+            .argv = &.{ exe, "--db", "none", "serve", "--smb", listen, "--share", share_arg, "--share", share2_arg, "--smb-user", user_arg },
             .stdin = .ignore,
             .stdout = .ignore,
             .stderr = .{ .file = log_file },
@@ -228,7 +246,7 @@ fn run(init: std.process.Init) !u8 {
             std.debug.print("zsmbt: could not start {s}: {s}\n", .{ exe, @errorName(e) });
             return 1;
         };
-        env = .{ .gpa = gpa, .io = io, .addr = fixture.?.addr, .host = "127.0.0.1", .share = "data", .user = "hal", .password = fixture.?.password, .profile = .zsmbd, .timeout_s = o.timeout_s };
+        env = .{ .gpa = gpa, .io = io, .addr = fixture.?.addr, .host = "127.0.0.1", .share = "data", .share2 = "data2", .user = "hal", .password = fixture.?.password, .profile = .zsmbd, .timeout_s = o.timeout_s };
     } else {
         const target = o.target.?;
         const colon = std.mem.lastIndexOfScalar(u8, target, ':') orelse usageExit("--target is HOST:PORT");
@@ -241,6 +259,7 @@ fn run(init: std.process.Init) !u8 {
             .addr = net.IpAddress.resolve(io, target[0..colon], port) catch usageExit("cannot resolve --target"),
             .host = target[0..colon],
             .share = o.share,
+            .share2 = o.share2,
             .user = user[0..pct],
             .password = user[pct + 1 ..],
             .profile = o.profile.?,
@@ -254,7 +273,7 @@ fn run(init: std.process.Init) !u8 {
     var skipped: usize = 0;
     inline for (suites) |s| for (s.tests) |tc| {
         if (o.filter == null or globMatch(o.filter.?, tc.name)) {
-            var t = h.T.init(&env);
+            var t = h.T.init(&env, tc.name);
             defer t.deinit();
             if (tc.run(&t)) |_| {
                 pass += 1;

@@ -142,6 +142,11 @@ pub const Reply = struct {
     pub fn treeId(r: Reply) u32 {
         return get32(r.raw, 36);
     }
+    /// The async ID of a response flagged SMB2_FLAGS_ASYNC_COMMAND.
+    pub fn asyncId(r: Reply) ?u64 {
+        if (r.flags() & proto.Flags.async_command == 0) return null;
+        return get64(r.raw, 32);
+    }
     pub fn sessionId(r: Reply) u64 {
         return get64(r.raw, 40);
     }
@@ -217,6 +222,11 @@ pub const Client = struct {
     session_key: [16]u8 = @splat(0),
     signing_key: ?[16]u8 = null,
     trace: std.ArrayList(Trace) = .empty,
+    /// How long a read waits for data.
+    timeout_ms: i32,
+    /// Responses read while waiting for another request's, oldest first:
+    /// asynchronous final responses, mostly.
+    stash: std.ArrayList(Reply) = .empty,
 
     /// Connects to `addr`. Reads give up after `timeout_s` seconds.
     pub fn connect(gpa: Allocator, io: Io, addr: net.IpAddress, timeout_s: u32) !*Client {
@@ -224,10 +234,8 @@ pub const Client = struct {
         errdefer gpa.destroy(c);
         const stream = try addr.connect(io, .{ .mode = .stream });
         errdefer stream.close(io);
-        c.* = .{ .gpa = gpa, .io = io, .stream = stream, .reader = undefined };
+        c.* = .{ .gpa = gpa, .io = io, .stream = stream, .reader = undefined, .timeout_ms = @intCast(@min(timeout_s, std.math.maxInt(i32) / 1000) * 1000) };
         c.reader = stream.reader(io, &c.rbuf);
-        const tv = std.c.timeval{ .sec = @intCast(timeout_s), .usec = 0 };
-        std.posix.setsockopt(stream.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
         return c;
     }
 
@@ -235,6 +243,8 @@ pub const Client = struct {
         c.stream.close(c.io);
         for (c.trace.items) |t| c.gpa.free(t.bytes);
         c.trace.deinit(c.gpa);
+        for (c.stash.items) |r| r.deinit();
+        c.stash.deinit(c.gpa);
         c.gpa.destroy(c);
     }
 
@@ -266,16 +276,26 @@ pub const Client = struct {
         try w.interface.flush();
     }
 
+    /// Reads `buf` in full, waiting at most `timeout_ms` for each part.
+    /// (A socket timeout would make reads fail with EAGAIN, which the
+    /// standard library treats as a bug and panics on in Debug builds.)
     fn readAll(c: *Client, buf: []u8) ReadError!void {
-        c.reader.interface.readSliceAll(buf) catch |e| switch (e) {
-            error.EndOfStream => return error.ConnectionClosed,
-            // SO_RCVTIMEO surfaces as a timeout or, on some systems, as
-            // an unexpected errno (EAGAIN).
-            error.ReadFailed => return switch (c.reader.err orelse error.Unexpected) {
-                error.ConnectionTimedOut, error.Unexpected => error.Timeout,
-                else => error.ConnectionClosed,
-            },
-        };
+        var got: usize = 0;
+        while (got < buf.len) {
+            const r = &c.reader.interface;
+            if (r.bufferedLen() == 0) {
+                var fds = [_]std.posix.pollfd{.{ .fd = c.stream.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+                const ready = std.posix.poll(&fds, c.timeout_ms) catch return error.ConnectionClosed;
+                if (ready == 0) return error.Timeout;
+                r.fillMore() catch return error.ConnectionClosed;
+                continue;
+            }
+            const avail = r.buffered();
+            const n = @min(avail.len, buf.len - got);
+            @memcpy(buf[got..][0..n], avail[0..n]);
+            r.toss(n);
+            got += n;
+        }
     }
 
     /// The next frame, unchecked.
@@ -356,13 +376,60 @@ pub const Client = struct {
         @memcpy(frame[48..64], &sig);
     }
 
-    /// Sends `req` and waits for its response.
+    /// Sends `req` and waits for its response (an interim one included);
+    /// responses to other requests read meanwhile go to `stash`.
     pub fn call(c: *Client, req: Request) !Reply {
+        const id = req.message_id orelse c.next_id;
         const frame = try c.build(req);
         defer c.gpa.free(frame);
         if (c.credits > 0) c.credits -= 1;
         try c.sendRaw(frame);
-        return c.recv();
+        return c.recvFor(id, false);
+    }
+
+    /// The final (not STATUS_PENDING) response to message `id`, from the
+    /// stash or the connection.
+    pub fn final(c: *Client, id: u64) !Reply {
+        return c.recvFor(id, true);
+    }
+
+    fn recvFor(c: *Client, id: u64, final_only: bool) !Reply {
+        for (c.stash.items, 0..) |r, i| if (matches(r, id, final_only)) return c.stash.orderedRemove(i);
+        while (true) {
+            const r = try c.recv();
+            if (r.raw.len < hdr or matches(r, id, final_only)) return r;
+            c.stash.append(c.gpa, r) catch |e| {
+                r.deinit();
+                return e;
+            };
+        }
+    }
+
+    fn matches(r: Reply, id: u64, final_only: bool) bool {
+        return r.messageId() == id and !(final_only and r.status() == proto.Status.pending);
+    }
+
+    /// CANCEL of the request with message ID `msg_id` (and `async_id`,
+    /// when it went asynchronous). CANCEL has no response and spends no
+    /// message ID.
+    pub fn cancel(c: *Client, msg_id: u64, async_id: ?u64, o: CancelOptions) !void {
+        const frame = try c.build(.{
+            .command = @backingInt(proto.Command.cancel),
+            .credit_charge = 0,
+            .credits = 0,
+            .flags = if (async_id != null) proto.Flags.async_command else 0,
+            .message_id = msg_id,
+            .session_id = o.session_id orelse c.session_id,
+            .body = &.{ 4, 0, 0, 0 },
+            .sign = false,
+        });
+        defer c.gpa.free(frame);
+        if (async_id) |a| std.mem.writeInt(u64, frame[32..40], a, .little);
+        if (o.sign and c.signing_key != null) {
+            std.mem.writeInt(u32, frame[16..20], get32(frame, 16) | proto.Flags.signed, .little);
+            c.sign(frame);
+        }
+        try c.sendRaw(frame);
     }
 
     // ------------------------------------------------------------ NEGOTIATE
@@ -421,7 +488,7 @@ pub const Client = struct {
             }
         }
         b.set16(ctx_count, count);
-        return c.build(.{ .command = @intFromEnum(proto.Command.negotiate), .credits = 1, .credit_charge = 0, .message_id = o.message_id, .body = b.items() });
+        return c.build(.{ .command = @backingInt(proto.Command.negotiate), .credits = 1, .credit_charge = 0, .message_id = o.message_id, .body = b.items() });
     }
 
     /// Sends a NEGOTIATE for `o` and returns the response. On success it
@@ -493,7 +560,7 @@ pub const Client = struct {
         try b.u16_(@intCast(token.len));
         try b.u64_(0); // PreviousSessionId
         try b.bytes(token);
-        return c.build(.{ .command = @intFromEnum(proto.Command.session_setup), .session_id = session_id, .sign = false, .body = b.items() });
+        return c.build(.{ .command = @backingInt(proto.Command.session_setup), .session_id = session_id, .sign = false, .body = b.items() });
     }
 
     /// Logs on with NTLMv2 through SPNEGO. The result is the second
@@ -642,19 +709,221 @@ pub const Client = struct {
     pub fn treeConnectPath(c: *Client, path: []const u8) !Reply {
         const body = try treeConnectBody(c.gpa, path);
         defer c.gpa.free(body);
-        return c.call(.{ .command = @intFromEnum(proto.Command.tree_connect), .session_id = c.session_id, .body = body });
+        return c.call(.{ .command = @backingInt(proto.Command.tree_connect), .session_id = c.session_id, .body = body });
     }
 
     pub fn treeDisconnect(c: *Client, tree_id: u32) !Reply {
-        return c.call(.{ .command = @intFromEnum(proto.Command.tree_disconnect), .session_id = c.session_id, .tree_id = tree_id, .body = &.{ 4, 0, 0, 0 } });
+        return c.call(.{ .command = @backingInt(proto.Command.tree_disconnect), .session_id = c.session_id, .tree_id = tree_id, .body = &.{ 4, 0, 0, 0 } });
     }
 
     pub fn logoff(c: *Client) !Reply {
-        return c.call(.{ .command = @intFromEnum(proto.Command.logoff), .session_id = c.session_id, .body = &.{ 4, 0, 0, 0 } });
+        return c.call(.{ .command = @backingInt(proto.Command.logoff), .session_id = c.session_id, .body = &.{ 4, 0, 0, 0 } });
     }
 
     pub fn echo(c: *Client) !Reply {
-        return c.call(.{ .command = @intFromEnum(proto.Command.echo), .session_id = c.session_id, .body = &.{ 4, 0, 0, 0 } });
+        return c.call(.{ .command = @backingInt(proto.Command.echo), .session_id = c.session_id, .body = &.{ 4, 0, 0, 0 } });
+    }
+
+    // ------------------------------------------------------------ file commands
+
+    /// Sends a file command on `tree`, charged for `size` payload bytes
+    /// unless `charge` says otherwise.
+    fn fileCall(c: *Client, cmd: proto.Command, tree: u32, size: u64, charge: ?u16, body: []const u8) !Reply {
+        return c.call(.{
+            .command = @backingInt(cmd),
+            .session_id = c.session_id,
+            .tree_id = tree,
+            .credit_charge = charge orelse creditCharge(size),
+            .body = body,
+        });
+    }
+
+    /// CREATE of `name` (share-relative, backslashes) on `tree`.
+    pub fn create(c: *Client, tree: u32, name: []const u8, o: OpenOptions) !Reply {
+        var b = Msg.init(c.gpa);
+        defer b.deinit();
+        try b.u16_(57);
+        try b.u8_(0); // SecurityFlags
+        try b.u8_(0); // RequestedOplockLevel: none
+        try b.u32_(2); // ImpersonationLevel: impersonation
+        try b.u64_(0); // SmbCreateFlags
+        try b.u64_(0); // Reserved
+        try b.u32_(o.access);
+        try b.u32_(o.attributes);
+        try b.u32_(o.share);
+        try b.u32_(o.disposition);
+        try b.u32_(o.options);
+        try b.u16_(hdr + 56);
+        const len_pos = b.len();
+        try b.u16_(0);
+        try b.u32_(0); // CreateContextsOffset
+        try b.u32_(0); // CreateContextsLength
+        const n = try b.utf16(name);
+        b.set16(len_pos, @intCast(n));
+        if (n == 0) try b.u8_(0); // the buffer is at least one byte
+        return c.fileCall(.create, tree, 0, null, b.items());
+    }
+
+    /// CLOSE; `postquery` asks for the file's attributes in the response.
+    pub fn close(c: *Client, tree: u32, fid: FileId, postquery: bool) !Reply {
+        var b = Msg.init(c.gpa);
+        defer b.deinit();
+        try b.u16_(24);
+        try b.u16_(@intFromBool(postquery));
+        try b.u32_(0);
+        try fid.put(&b);
+        return c.fileCall(.close, tree, 0, null, b.items());
+    }
+
+    pub fn flush(c: *Client, tree: u32, fid: FileId) !Reply {
+        var b = Msg.init(c.gpa);
+        defer b.deinit();
+        try b.u16_(24);
+        try b.u16_(0);
+        try b.u32_(0);
+        try fid.put(&b);
+        return c.fileCall(.flush, tree, 0, null, b.items());
+    }
+
+    pub fn read(c: *Client, tree: u32, fid: FileId, off: u64, len: u32, o: ReadOptions) !Reply {
+        var b = Msg.init(c.gpa);
+        defer b.deinit();
+        try b.u16_(49);
+        try b.u8_(0); // Padding
+        try b.u8_(0); // Flags
+        try b.u32_(len);
+        try b.u64_(off);
+        try fid.put(&b);
+        try b.u32_(o.min);
+        try b.u32_(0); // Channel: none
+        try b.u32_(0); // RemainingBytes
+        try b.u16_(0);
+        try b.u16_(0);
+        try b.u8_(0); // Buffer
+        return c.fileCall(.read, tree, len, o.charge, b.items());
+    }
+
+    /// WRITE of `data` at `off` (all ones: the end of the file).
+    pub fn write(c: *Client, tree: u32, fid: FileId, off: u64, data: []const u8, o: WriteOptions) !Reply {
+        var b = Msg.init(c.gpa);
+        defer b.deinit();
+        try b.u16_(49);
+        try b.u16_(hdr + 48); // DataOffset
+        try b.u32_(@intCast(data.len));
+        try b.u64_(off);
+        try fid.put(&b);
+        try b.u32_(0); // Channel: none
+        try b.u32_(0); // RemainingBytes
+        try b.u16_(0);
+        try b.u16_(0);
+        try b.u32_(@intFromBool(o.write_through));
+        try b.bytes(data);
+        return c.fileCall(.write, tree, data.len, o.charge, b.items());
+    }
+
+    pub fn queryDirectory(c: *Client, tree: u32, fid: FileId, o: QueryDirOptions) !Reply {
+        var b = Msg.init(c.gpa);
+        defer b.deinit();
+        try b.u16_(33);
+        try b.u8_(o.class);
+        try b.u8_(o.flags);
+        try b.u32_(0); // FileIndex
+        try fid.put(&b);
+        try b.u16_(hdr + 32);
+        const len_pos = b.len();
+        try b.u16_(0);
+        try b.u32_(o.out_len);
+        const n = try b.utf16(o.pattern);
+        b.set16(len_pos, @intCast(n));
+        if (n == 0) try b.u8_(0);
+        return c.fileCall(.query_directory, tree, o.out_len, null, b.items());
+    }
+
+    pub fn queryInfo(c: *Client, tree: u32, fid: FileId, class: u8, o: QueryInfoOptions) !Reply {
+        var b = Msg.init(c.gpa);
+        defer b.deinit();
+        try b.u16_(41);
+        try b.u8_(o.info_type);
+        try b.u8_(class);
+        try b.u32_(o.out_len);
+        try b.u16_(0); // InputBufferOffset
+        try b.u16_(0);
+        try b.u32_(0); // InputBufferLength
+        try b.u32_(o.additional);
+        try b.u32_(0); // Flags
+        try fid.put(&b);
+        try b.u8_(0); // Buffer
+        return c.fileCall(.query_info, tree, o.out_len, null, b.items());
+    }
+
+    /// LOCK with `locks` as given.
+    pub fn lock(c: *Client, tree: u32, fid: FileId, locks: []const LockElement) !Reply {
+        var b = Msg.init(c.gpa);
+        defer b.deinit();
+        try b.u16_(48);
+        try b.u16_(@intCast(locks.len));
+        try b.u32_(0); // LockSequenceNumber and LockSequenceIndex
+        try fid.put(&b);
+        for (locks) |l| {
+            try b.u64_(l.off);
+            try b.u64_(l.len);
+            try b.u32_(l.flags);
+            try b.u32_(0);
+        }
+        // The structure ends in one element even when the count is zero.
+        if (locks.len == 0) try b.zeros(24);
+        return c.fileCall(.lock, tree, 0, null, b.items());
+    }
+
+    /// SET_INFO of a file information class.
+    pub fn setInfo(c: *Client, tree: u32, fid: FileId, class: u8, data: []const u8) !Reply {
+        var b = Msg.init(c.gpa);
+        defer b.deinit();
+        try b.u16_(33);
+        try b.u8_(proto.InfoType.file);
+        try b.u8_(class);
+        try b.u32_(@intCast(data.len));
+        try b.u16_(hdr + 32);
+        try b.u16_(0);
+        try b.u32_(0); // AdditionalInformation
+        try fid.put(&b);
+        try b.bytes(data);
+        return c.fileCall(.set_info, tree, data.len, null, b.items());
+    }
+
+    /// CHANGE_NOTIFY on directory `fid`; the reply is usually the interim
+    /// STATUS_PENDING one (wait for the final with `final`).
+    pub fn changeNotify(c: *Client, tree: u32, fid: FileId, o: NotifyOptions) !Reply {
+        var b = Msg.init(c.gpa);
+        defer b.deinit();
+        try b.u16_(32);
+        try b.u16_(@intFromBool(o.watch_tree));
+        try b.u32_(o.out_len);
+        try fid.put(&b);
+        try b.u32_(o.filter);
+        try b.u32_(0);
+        return c.fileCall(.change_notify, tree, o.out_len, null, b.items());
+    }
+
+    /// IOCTL of FSCTL `code` with `input`, accepting `max_out` bytes.
+    pub fn ioctl(c: *Client, tree: u32, fid: FileId, code: u32, input: []const u8, max_out: u32) !Reply {
+        var b = Msg.init(c.gpa);
+        defer b.deinit();
+        try b.u16_(57);
+        try b.u16_(0);
+        try b.u32_(code);
+        try fid.put(&b);
+        try b.u32_(if (input.len > 0) hdr + 56 else 0); // InputOffset
+        try b.u32_(@intCast(input.len));
+        try b.u32_(0); // MaxInputResponse
+        try b.u32_(0); // OutputOffset
+        try b.u32_(0); // OutputCount
+        try b.u32_(max_out);
+        try b.u32_(1); // Flags: SMB2_0_IOCTL_IS_FSCTL
+        try b.u32_(0);
+        try b.bytes(input);
+        if (input.len == 0) try b.u8_(0);
+        return c.fileCall(.ioctl, tree, @max(input.len, max_out), null, b.items());
     }
 
     // ------------------------------------------------------------ trace
@@ -667,7 +936,7 @@ pub const Client = struct {
                 try w.print("    {s} {d} bytes, not an SMB2 frame\n", .{ if (t.out) "->" else "<-", b.len });
                 continue;
             }
-            const cmd: proto.Command = @enumFromInt(get16(b, 12));
+            const cmd: proto.Command = @fromBackingInt(@intCast(get16(b, 12)));
             const st = get32(b, 8);
             try w.print("    {s} {s} id={d} credits={d} flags=0x{x} tree={d} session=0x{x}", .{
                 if (t.out) "->" else "<-",
@@ -683,6 +952,218 @@ pub const Client = struct {
         }
     }
 };
+
+// ---------------------------------------------------------------- file types
+
+pub const ReadOptions = struct {
+    min: u32 = 0,
+    /// Null: what the length needs.
+    charge: ?u16 = null,
+};
+
+pub const WriteOptions = struct {
+    write_through: bool = false,
+    /// Null: what the length needs.
+    charge: ?u16 = null,
+};
+
+pub const QueryDirOptions = struct {
+    class: u8 = proto.FileInfo.id_both_directory,
+    flags: u8 = 0,
+    pattern: []const u8 = "*",
+    out_len: u32 = 64 * 1024,
+};
+
+/// The credit charge a payload of `size` bytes needs: one per 64 KiB
+/// (MS-SMB2 3.1.5.2).
+pub fn creditCharge(size: u64) u16 {
+    return if (size == 0) 1 else @intCast((size - 1) / 65536 + 1);
+}
+
+pub const FileId = struct {
+    persistent: u64,
+    volatile_: u64,
+
+    /// All ones: "the file of the previous related request".
+    pub const none: FileId = .{ .persistent = std.math.maxInt(u64), .volatile_ = std.math.maxInt(u64) };
+
+    fn put(f: FileId, m: *Msg) !void {
+        try m.u64_(f.persistent);
+        try m.u64_(f.volatile_);
+    }
+};
+
+/// A CREATE request's parameters; the defaults open or create a file for
+/// reading and writing, sharing everything.
+pub const OpenOptions = struct {
+    access: u32 = proto.Access.file_generic_read | proto.Access.file_generic_write | proto.Access.delete,
+    attributes: u32 = 0,
+    share: u32 = proto.ShareAccess.read | proto.ShareAccess.write | proto.ShareAccess.delete,
+    disposition: u32 = proto.Disposition.open_if,
+    options: u32 = 0,
+};
+
+pub const QueryInfoOptions = struct {
+    info_type: u8 = proto.InfoType.file,
+    out_len: u32 = 64 * 1024,
+    /// AdditionalInformation: which parts of a security descriptor.
+    additional: u32 = 0,
+};
+
+pub const NotifyOptions = struct {
+    watch_tree: bool = false,
+    out_len: u32 = 4096,
+    /// FILE_NOTIFY_CHANGE_FILE_NAME, _DIR_NAME, _ATTRIBUTES, _SIZE, and
+    /// _LAST_WRITE.
+    filter: u32 = 0x1F,
+};
+
+pub const CancelOptions = struct {
+    /// Sign the CANCEL (when the client has a signing key).
+    sign: bool = true,
+    /// Null: the client's session.
+    session_id: ?u64 = null,
+};
+
+/// One SMB2_LOCK_ELEMENT (MS-SMB2 2.2.26.1).
+pub const LockElement = struct {
+    off: u64,
+    len: u64,
+    flags: u32,
+};
+
+/// One SRV_COPYCHUNK (MS-SMB2 2.2.31.1.1).
+pub const Chunk = struct {
+    src: u64,
+    dst: u64,
+    len: u32,
+};
+
+/// SRV_COPYCHUNK_COPY (MS-SMB2 2.2.31.1) of `chunks` from the open whose
+/// resume key is `key`.
+pub fn copyChunkInput(gpa: Allocator, key: []const u8, chunks: []const Chunk) ![]u8 {
+    var m = Msg.init(gpa);
+    errdefer m.deinit();
+    try m.bytes(key[0..24]);
+    try m.u32_(@intCast(chunks.len));
+    try m.u32_(0);
+    for (chunks) |k| {
+        try m.u64_(k.src);
+        try m.u64_(k.dst);
+        try m.u32_(k.len);
+        try m.u32_(0);
+    }
+    return m.toOwned();
+}
+
+/// The output of an IOCTL response (null if it lies outside the frame).
+pub fn ioctlOutput(r: Reply) ?[]const u8 {
+    const b = r.body();
+    if (b.len < 48) return null;
+    return r.at(get32(b, 32), get32(b, 36));
+}
+
+/// The data of a QUERY_INFO response (null if it lies outside the frame).
+pub fn infoData(r: Reply) ?[]const u8 {
+    const b = r.body();
+    if (b.len < 8) return null;
+    return r.at(get16(b, 2), get32(b, 4));
+}
+
+/// FILE_RENAME_INFORMATION_TYPE_2 (MS-FSCC 2.4.42.2) for `name`.
+pub fn renameInfo(gpa: Allocator, replace: bool, root_dir: u64, name: []const u8) ![]u8 {
+    var m = Msg.init(gpa);
+    errdefer m.deinit();
+    try m.u8_(@intFromBool(replace));
+    try m.zeros(7);
+    try m.u64_(root_dir);
+    try m.u32_(0); // FileNameLength
+    const n = try m.utf16(name);
+    m.set32(16, @intCast(n));
+    if (m.len() < 24) try m.zeros(24 - m.len());
+    return m.toOwned();
+}
+
+/// The fixed fields of a CREATE response (MS-SMB2 2.2.14).
+pub const Created = struct {
+    action: u32,
+    alloc: u64,
+    eof: u64,
+    attributes: u32,
+    fid: FileId,
+
+    pub fn parse(r: Reply) ?Created {
+        const b = r.body();
+        if (b.len < 88) return null;
+        return .{
+            .action = get32(b, 4),
+            .alloc = get64(b, 40),
+            .eof = get64(b, 48),
+            .attributes = get32(b, 56),
+            .fid = .{ .persistent = get64(b, 64), .volatile_ = get64(b, 72) },
+        };
+    }
+};
+
+/// One QUERY_DIRECTORY entry: the fields every class but
+/// FileNamesInformation shares (MS-FSCC 2.4).
+pub const DirEntry = struct {
+    name: []u8,
+    eof: u64 = 0,
+    attributes: u32 = 0,
+};
+
+/// Where a class's file name starts in each entry; null for classes this
+/// client doesn't decode.
+pub fn dirNameOffset(class: u8) ?usize {
+    return switch (class) {
+        proto.FileInfo.directory => 64,
+        proto.FileInfo.full_directory => 68,
+        proto.FileInfo.both_directory => 94,
+        proto.FileInfo.id_both_directory => 104,
+        proto.FileInfo.id_full_directory => 80,
+        proto.FileInfo.names => 12,
+        else => null,
+    };
+}
+
+pub const DirError = error{ BadDirEntry, OutOfMemory };
+
+/// The entries of a QUERY_DIRECTORY response, appended to `list` with names
+/// in UTF-8 allocated from `gpa`. Each entry must start 8-byte aligned and
+/// lie inside the buffer.
+pub fn parseDir(gpa: Allocator, r: Reply, class: u8, list: *std.ArrayList(DirEntry)) DirError!void {
+    const b = r.body();
+    if (b.len < 8) return error.BadDirEntry;
+    const buf = r.at(get16(b, 2), get32(b, 4)) orelse return error.BadDirEntry;
+    const name_off = dirNameOffset(class) orelse return error.BadDirEntry;
+    const len_off: usize = if (class == proto.FileInfo.names) 8 else 60;
+    var pos: usize = 0;
+    while (true) {
+        if (pos % 8 != 0 or pos + name_off > buf.len) return error.BadDirEntry;
+        const e = buf[pos..];
+        const n = get32(e, len_off);
+        if (n % 2 != 0 or n > e.len - name_off) return error.BadDirEntry;
+        const units = try gpa.alloc(u16, n / 2);
+        defer gpa.free(units);
+        for (units, 0..) |*u, i| u.* = get16(e, name_off + 2 * i);
+        const name = std.unicode.utf16LeToUtf8Alloc(gpa, units) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.BadDirEntry,
+        };
+        errdefer gpa.free(name);
+        var d: DirEntry = .{ .name = name };
+        if (class != proto.FileInfo.names) {
+            d.eof = get64(e, 40);
+            d.attributes = get32(e, 56);
+        }
+        try list.append(gpa, d);
+        const next = get32(e, 0);
+        if (next == 0) return;
+        if (next < name_off or next > e.len) return error.BadDirEntry;
+        pos += next;
+    }
+}
 
 /// The body of a TREE_CONNECT request for `path`.
 pub fn treeConnectBody(gpa: Allocator, path: []const u8) ![]u8 {
@@ -816,6 +1297,47 @@ test "DER lengths" {
     m.list.clearRetainingCapacity();
     try der(&m, 0x04, big);
     try std.testing.expectEqualSlices(u8, &.{ 0x04, 0x82, 0x01, 0x2c }, m.items()[0..4]);
+}
+
+test "parseDir follows NextEntryOffset and refuses misaligned entries" {
+    const gpa = std.testing.allocator;
+    var m = Msg.init(gpa);
+    defer m.deinit();
+    try m.zeros(hdr);
+    try m.u16_(9);
+    try m.u16_(hdr + 8);
+    try m.u32_(0); // OutputBufferLength (set below)
+    const base = m.len();
+    // FileNamesInformation: "ab", then "c" 16 bytes on.
+    try m.u32_(16);
+    try m.u32_(0);
+    try m.u32_(4);
+    _ = try m.utf16("ab");
+    try m.u32_(0);
+    try m.u32_(0);
+    try m.u32_(2);
+    _ = try m.utf16("c");
+    m.set32(hdr + 4, @intCast(m.len() - base));
+    const r: Reply = .{ .gpa = gpa, .raw = m.items() };
+
+    var list: std.ArrayList(DirEntry) = .empty;
+    defer {
+        for (list.items) |e| gpa.free(e.name);
+        list.deinit(gpa);
+    }
+    try parseDir(gpa, r, proto.FileInfo.names, &list);
+    try std.testing.expectEqual(@as(usize, 2), list.items.len);
+    try std.testing.expectEqualStrings("ab", list.items[0].name);
+    try std.testing.expectEqualStrings("c", list.items[1].name);
+
+    m.set32(base, 14);
+    try std.testing.expectError(error.BadDirEntry, parseDir(gpa, r, proto.FileInfo.names, &list));
+}
+
+test "creditCharge counts 64 KiB units" {
+    try std.testing.expectEqual(@as(u16, 1), creditCharge(0));
+    try std.testing.expectEqual(@as(u16, 1), creditCharge(65536));
+    try std.testing.expectEqual(@as(u16, 2), creditCharge(65537));
 }
 
 test "NegTokenInit starts with the SPNEGO OID" {

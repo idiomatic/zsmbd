@@ -919,8 +919,10 @@ Commands:
 - **QUERY_DIRECTORY** snapshots the directory's names on the first call (or
   on `restart_scans`), filters them with `vfs.wildcardMatch` (which
   understands the DOS wildcards `<`, `>`, and `"`), stats each entry, and
-  fills as many entries as fit in the output buffer. `.` and `..` are
-  synthesized (`..` of the share root reports the root itself). A symlink
+  fills as many entries as fit in the output buffer. It needs
+  `FILE_LIST_DIRECTORY` on the handle (`STATUS_ACCESS_DENIED` otherwise).
+  `.` and `..` are synthesized (`..` of the share root reports the root
+  itself). A symlink
   entry is resolved like a path and is left out when it leaves the share. The
   information classes clients actually use are supported: directory, full,
   both, ID-both, ID-full, and names.
@@ -931,12 +933,21 @@ Commands:
   open, attribute tag, stream, and normalized name), the file system classes
   (volume, size, full size, device, attribute, and sector size, from
   `vfs.volInfo`), and a synthesized security descriptor that grants Everyone
-  what the tree allows. SET_INFO handles times, size (end of file and
+  what the tree allows. The attribute classes (basic, all, network open,
+  attribute tag) need `FILE_READ_ATTRIBUTES` on the handle. A buffer too
+  small for a class's fixed part gets `STATUS_INFO_LENGTH_MISMATCH`; a
+  variable-size class (all, name, normalized name, stream, volume, file
+  system attribute) given at least that much gets what fits and
+  `STATUS_BUFFER_OVERFLOW`. SET_INFO handles times, size (end of file and
   allocation), disposition, and rename (including replace-if-exists), and
   accepts attribute changes for the read-only bit, which maps to the owner
   write permission. Security descriptor changes are accepted and ignored.
-  Renames refuse a target that is a directory or open, and a directory with
-  anything open beneath it; a case-only rename is allowed. Deleting a
+  Renames name the target from the share root (a nonzero `RootDirectory` is
+  `STATUS_INVALID_PARAMETER`); they refuse a target that is a directory or
+  open, and a directory with anything open beneath it; a case-only rename
+  is allowed, and goes through a temporary name, since on a case-insensitive
+  file system Linux's rename(2) between two spellings of one file does
+  nothing. Deleting a
   non-empty directory fails with `STATUS_DIRECTORY_NOT_EMPTY`. The share root
   can be neither renamed nor deleted.
 - **IOCTL** answers validate-negotiate-info, pipe transceive (for `IPC$`),
@@ -1342,7 +1353,9 @@ Supported build targets are macOS and Linux on x86_64 and aarch64.
   protocol test client: it speaks SMB 3.1.1 over TCP, with its own encoders
   (it shares only `smb/proto.zig` and `shared/crypto.zig`), and checks the
   replies of a `zsmbd` it starts or of a server given with `--target` and a
-  `--profile`. Suites: `negotiate`, `session`, and `tcon`. CI runs it on
+  `--profile`. Suites: `negotiate`, `session`, `tcon`, `create`,
+  `readwrite`, `dir`, `info`, `rename`, `lock`, `copychunk`, and
+  `notify`. CI runs it on
   every job.
 - Interoperability testing uses the real clients. Linux (`smbclient` and the
   kernel's `mount -t cifs` with `vers=3.1.1`) is automated in
@@ -1370,7 +1383,7 @@ Supported build targets are macOS and Linux on x86_64 and aarch64.
 | `web.Live` over `server.Server` | Written: activity, kick, and settings reload, with unit tests and a live run (a raw TCP client listed, kicked, and gone; a settings save reloaded), and a macOS `mount_smbfs` session and tree appeared and vanished on unmount. |
 | `web/index.html` | Sign-in and SMB password form; the rest is still to come. |
 | Linux interop | `test/interop/run.sh` passes on Fedora and Alpine (aarch64, checked locally): `smbclient` and the kernel CIFS client, with signing, encryption, guests, and the control socket. It found, and now guards, two kernel-client bugs. |
-| `zsmbt` | `test/torture`: the client, runner, and the `negotiate`, `session`, and `tcon` suites (26 tests, passing); a changed server status fails the matching test. File operations, raw mode, encryption, and hostile input are still to come. |
+| `zsmbt` | `test/torture`: the client, runner, and the `negotiate`, `session`, `tcon`, `create`, `readwrite`, `dir`, `info`, `rename`, `lock`, `copychunk`, and `notify` suites (168 tests, passing on macOS, and on Fedora and Alpine, aarch64, checked locally); a changed server status fails the matching test. It found four departures from MS-SMB2, now fixed: listing and attribute queries through handles without the right access, short buffers for variable-size QUERY_INFO classes, and a rename's `RootDirectory` being ignored. On Linux it also found case-only renames doing nothing on a case-insensitive file system, now fixed. Its `notify` suite guards CANCEL, which ignored unsigned requests and those naming no session, leaving a client waiting forever (a suspect in macOS unmount hangs found by Humboldt). Raw mode, compounds and credits, encryption, and hostile input are still to come. |
 | CI | Build, unit tests, Linux type checks, a coverage-guided fuzz run, and the Linux interop tests, on Fedora and Alpine (x86_64 and aarch64) and macOS. The interop tests run there too. Windows is tried by hand (row above). |
 
 Planned order of work:

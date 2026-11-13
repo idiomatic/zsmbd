@@ -883,7 +883,9 @@ fn queryDirectory(ctx: *Ctx, msg: []const u8, b: []const u8, out: *Buf) !Reply {
     const flags = b[3];
     const o = lookup(ctx, b, 8) orelse return st(Status.file_closed);
     const out_len = @min(wire.get32(b, 28), max_io_size);
-    if (o.kind != .dir or o.fd < 0) return st(Status.invalid_parameter);
+    if (o.kind != .dir) return st(Status.invalid_parameter);
+    // FILE_LIST_DIRECTORY is FILE_READ_DATA's bit.
+    if (o.access & Access.read_data == 0 or o.fd < 0) return st(Status.access_denied);
     const fixed = dirEntryFixed(class) orelse return st(Status.invalid_info_class);
 
     const restart = flags & (proto.QueryDirFlags.restart_scans | proto.QueryDirFlags.reopen) != 0;
@@ -984,14 +986,30 @@ fn queryInfo(ctx: *Ctx, b: []const u8, out: *Buf) !Reply {
     try out.u16_(hdr + 8);
     try out.u32_(0); // OutputBufferLength (patched)
     const base = out.len();
-    var variable = false;
+    // The fixed part of a variable-size class; a buffer that holds it gets
+    // as much of the rest as fits.
+    var fixed_part: ?usize = null;
     switch (info_type) {
         proto.InfoType.file => {
-            variable = class == FileInfo.all or class == FileInfo.stream or class == FileInfo.normalized_name or class == FileInfo.name;
+            fixed_part = switch (class) {
+                FileInfo.all => 100,
+                FileInfo.stream => 24,
+                FileInfo.normalized_name, FileInfo.name => 4,
+                else => null,
+            };
+            const attr_class = switch (class) {
+                FileInfo.basic, FileInfo.all, FileInfo.network_open, FileInfo.attribute_tag => true,
+                else => false,
+            };
+            if (attr_class and o.access & Access.read_attributes == 0) return st(Status.access_denied);
             if (try queryFile(ctx, o, class, out)) |s| return st(s);
         },
         proto.InfoType.filesystem => {
-            variable = class == FsInfo.volume or class == FsInfo.attribute;
+            fixed_part = switch (class) {
+                FsInfo.volume => 18,
+                FsInfo.attribute => 12,
+                else => null,
+            };
             if (try queryFs(ctx, o, class, out)) |s| return st(s);
         },
         proto.InfoType.security => {
@@ -1011,7 +1029,7 @@ fn queryInfo(ctx: *Ctx, b: []const u8, out: *Buf) !Reply {
     var n = out.len() - base;
     var status = Status.success;
     if (n > out_len) {
-        if (!variable) return st(Status.info_length_mismatch);
+        if (out_len < fixed_part orelse n) return st(Status.info_length_mismatch);
         out.list.shrinkRetainingCapacity(base + out_len);
         n = out_len;
         status = Status.buffer_overflow;
@@ -1286,6 +1304,8 @@ fn rename(ctx: *Ctx, o: *Open, data: []const u8) !?u32 {
     const gpa = ctx.gpa();
     const srv = ctx.srv();
     if (data.len < 20) return Status.info_length_mismatch;
+    // SMB2 names the target from the share root (MS-SMB2 3.3.5.21.1).
+    if (wire.get64(data, 8) != 0) return Status.invalid_parameter;
     const replace = data[0] != 0;
     if (o.access & Access.delete == 0) return Status.access_denied;
     if (o.rel_path.len == 0) return Status.access_denied;
@@ -1304,6 +1324,7 @@ fn rename(ctx: *Ctx, o: *Open, data: []const u8) !?u32 {
     defer gpa.free(old_path);
     const self = o.node.?.key;
     var target: [:0]u8 = undefined;
+    var case_only = false;
     if (res.info) |ti| {
         if (ti.dev == self.dev and ti.ino == self.ino) {
             // The same file under another spelling: a case-only rename.
@@ -1312,6 +1333,7 @@ fn rename(ctx: *Ctx, o: *Open, data: []const u8) !?u32 {
                 gpa.free(target);
                 return null;
             }
+            case_only = true;
         } else {
             if (!replace) return Status.object_name_collision;
             if (ti.isDir()) return Status.access_denied;
@@ -1333,7 +1355,7 @@ fn rename(ctx: *Ctx, o: *Open, data: []const u8) !?u32 {
             const p = np.*.path;
             if (p.len > old_path.len and std.mem.startsWith(u8, p, old_path) and p[old_path.len] == '/') return Status.access_denied;
         }
-        try vfs.rename(old_path, target);
+        if (case_only) try renameCase(gpa, old_path, target, o.volatile_id) else try vfs.rename(old_path, target);
         srv.renameNodes(old_path, target);
     }
     const rel = try gpa.dupe(u8, new_rel);
@@ -1342,6 +1364,20 @@ fn rename(ctx: *Ctx, o: *Open, data: []const u8) !?u32 {
     parentChanged(ctx, old_path);
     if (!std.mem.eql(u8, vfs.dirname(old_path), vfs.dirname(target))) parentChanged(ctx, target);
     return null;
+}
+
+/// Renames `old` to `new`, which differ only in case, through a temporary
+/// name beside them. Where both spellings reach the same file (a
+/// case-insensitive file system on Linux), rename(2) of one to the other
+/// succeeds without doing anything.
+fn renameCase(gpa: Allocator, old: [:0]const u8, new: [:0]const u8, id: u64) !void {
+    const tmp = try std.fmt.allocPrintSentinel(gpa, "{s}/.zsmbd-rename-{x}", .{ vfs.dirname(new), id }, 0);
+    defer gpa.free(tmp);
+    try vfs.rename(old, tmp);
+    vfs.rename(tmp, new) catch |e| {
+        vfs.rename(tmp, old) catch {};
+        return e;
+    };
 }
 
 // ---------------------------------------------------------------- IOCTL
@@ -1860,12 +1896,19 @@ test "query info sizes and read-only shares" {
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
-    const a = try f.create("hal9000.txt", rw, share_all, Disposition.create, 0);
+    const a = try f.create("hal9000.txt", rw | Access.read_attributes, share_all, Disposition.create, 0);
     try testing.expectEqual(Status.success, try f.write(a.fid, 0, "I'm sorry, Dave."));
     try testing.expectEqual(Status.success, try f.queryInfo(a.fid, proto.InfoType.file, FileInfo.standard, 24));
     try testing.expectEqual(@as(u64, 16), wire.get64(f.body(), 8 + 8));
     try testing.expectEqual(Status.info_length_mismatch, try f.queryInfo(a.fid, proto.InfoType.file, FileInfo.basic, 8));
     try testing.expectEqual(Status.buffer_overflow, try f.queryInfo(a.fid, proto.InfoType.file, FileInfo.all, 100));
+    // Below the fixed part, a variable-size class fails like a fixed one.
+    try testing.expectEqual(Status.info_length_mismatch, try f.queryInfo(a.fid, proto.InfoType.file, FileInfo.all, 99));
+    // Attribute classes need FILE_READ_ATTRIBUTES; standard information doesn't.
+    const d = try f.create("hal9000.txt", Access.read_data, share_all, Disposition.open, 0);
+    try testing.expectEqual(Status.access_denied, try f.queryInfo(d.fid, proto.InfoType.file, FileInfo.basic, 40));
+    try testing.expectEqual(Status.success, try f.queryInfo(d.fid, proto.InfoType.file, FileInfo.standard, 24));
+    try testing.expectEqual(Status.success, try f.close(d.fid));
     try testing.expectEqual(Status.success, try f.queryInfo(a.fid, proto.InfoType.filesystem, FsInfo.full_size, 32));
     try testing.expect(wire.get64(f.body(), 8) > 0);
     try testing.expectEqual(Status.success, try f.queryInfo(a.fid, proto.InfoType.security, 0, 4096));
