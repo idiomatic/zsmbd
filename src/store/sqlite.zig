@@ -38,7 +38,6 @@ extern "c" fn sqlite3_column_bytes(stmt: *sqlite3_stmt, col: c_int) c_int;
 extern "c" fn sqlite3_column_int64(stmt: *sqlite3_stmt, col: c_int) i64;
 extern "c" fn sqlite3_changes(db: *sqlite3) c_int;
 
-
 const Stmt = struct {
     s: *sqlite3_stmt,
 

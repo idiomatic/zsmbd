@@ -403,8 +403,7 @@ fn serve(c: *Cli) !void {
             const added = addLogin(c, &spec, opt, value);
             maskSecret(value);
             added catch |e| return badSpec(opt, e);
-        } else
-            return error.Usage;
+        } else return error.Usage;
     }
     if (secrets) std.debug.print(
         \\zsmbd: warning: logins on the command line are readable by other users of this host
@@ -514,14 +513,14 @@ const Shutdown = struct {
     }
 
     fn handler(sig: std.posix.SIG) callconv(.c) void {
-        const b = [1]u8{@intCast(@intFromEnum(sig))};
+        const b = [1]u8{@intCast(@backingInt(sig))};
         _ = std.c.write(pipe[1], &b, 1);
     }
 
     fn wait(srv: *smbd.Server) void {
         var b: [1]u8 = undefined;
         while (std.c.read(pipe[0], &b, 1) != 1) {}
-        std.log.info("zsmbd: {s}: stopping (again to quit at once)", .{if (b[0] == @intFromEnum(std.posix.SIG.INT)) "SIGINT" else "SIGTERM"});
+        std.log.info("zsmbd: {s}: stopping (again to quit at once)", .{if (b[0] == @backingInt(std.posix.SIG.INT)) "SIGINT" else "SIGTERM"});
         srv.stop();
     }
 };

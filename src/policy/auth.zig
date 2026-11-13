@@ -13,7 +13,6 @@ const strength = @import("strength.zig");
 /// OWASP-recommended argon2id baseline: t=2, m=19 MiB, p=1.
 const argon_params = argon2.Params.fromLimits(2, 19 * 1024 * 1024);
 
-
 pub fn hashPassword(gpa: Allocator, io: Io, password: []const u8) ![]u8 {
     var buf: [128]u8 = undefined;
     const s = try argon2.strHash(password, .{ .allocator = gpa, .params = argon_params, .mode = .argon2id }, &buf, io);

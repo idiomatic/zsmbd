@@ -36,7 +36,7 @@ export fn strength(len: usize) u32 {
     if (len > input.len) return 0;
     defer std.crypto.secureZero(u8, input[0..len]);
     const e = strength_mod.estimate(input[0..len]);
-    return @min(e.bits, 0xffff) | @as(u32, @intFromEnum(e.level)) << 16;
+    return @min(e.bits, 0xffff) | @as(u32, @backingInt(e.level)) << 16;
 }
 
 test "nt_hash matches the server's NT hash" {
@@ -53,5 +53,5 @@ test "strength matches the server's estimate" {
     const r = strength(pw.len);
     const e = strength_mod.estimate(pw);
     try std.testing.expectEqual(e.bits, r & 0xffff);
-    try std.testing.expectEqual(@intFromEnum(e.level), r >> 16);
+    try std.testing.expectEqual(@backingInt(e.level), r >> 16);
 }

@@ -64,8 +64,8 @@ pub fn parse(line: []const u8) ?Request {
         const name = arg[sp + 1 ..];
         if (name.len == 0) return null;
         const kick: Kick = if (std.mem.eql(u8, arg[0..sp], "writable")) .writable //
-        else if (std.mem.eql(u8, arg[0..sp], "guests")) .guests //
-        else return null;
+            else if (std.mem.eql(u8, arg[0..sp], "guests")) .guests //
+            else return null;
         return .{ .share = .{ .name = name, .kick = kick } };
     }
     if (std.mem.eql(u8, l[0..space], "user")) return .{ .user = arg };

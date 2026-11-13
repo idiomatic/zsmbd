@@ -26,9 +26,9 @@ pub const Estimate = struct {
 
 /// Lowercase bases that are rated weak, even with digits or symbols appended.
 const common = [_][]const u8{
-    "password", "passw0rd", "123456",  "12345678", "qwerty", "qwertyuiop", "abc123",
-    "letmein",  "welcome",  "admin",   "iloveyou", "monkey", "dragon",     "football",
-    "baseball", "sunshine", "princess", "secret",  "changeme", "trustno1", "111111",
+    "password", "passw0rd", "123456",   "12345678", "qwerty",   "qwertyuiop", "abc123",
+    "letmein",  "welcome",  "admin",    "iloveyou", "monkey",   "dragon",     "football",
+    "baseball", "sunshine", "princess", "secret",   "changeme", "trustno1",   "111111",
 };
 
 fn isCommon(pw: []const u8) bool {

@@ -91,7 +91,7 @@ pub fn wildcardResponse(c: *Conn, out: *Buf) !void {
     try out.u16_(hdr);
     try out.u16_(0); // CreditCharge
     try out.u32_(Status.success);
-    try out.u16_(@intFromEnum(proto.Command.negotiate));
+    try out.u16_(@backingInt(proto.Command.negotiate));
     try out.u16_(credits);
     try out.u32_(proto.Flags.server_to_redir);
     try out.zeros(4 + 8 + 4 + 4 + 8 + 16); // NextCommand through Signature

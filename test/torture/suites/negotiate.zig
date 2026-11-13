@@ -25,7 +25,7 @@ fn basic(t: *T) !void {
     const r = try c.negotiate(.{});
     defer r.deinit();
     try t.expectStatus(St.success, r.status());
-    try t.expectEq(@as(u16, @intFromEnum(proto.Command.negotiate)), r.command(), "command");
+    try t.expectEq(@as(u16, @backingInt(proto.Command.negotiate)), r.command(), "command");
     try t.expectEq(@as(u64, 0), r.messageId(), "message ID");
     try t.expect(r.flags() & proto.Flags.server_to_redir != 0, "response flag not set", .{});
     try t.expect(r.credits() >= 1, "no credits granted", .{});
@@ -129,7 +129,7 @@ fn smb1Upgrade(t: *T) !void {
     const r = try c.recv();
     defer r.deinit();
     try t.expectStatus(St.success, r.status());
-    try t.expectEq(@as(u16, @intFromEnum(proto.Command.negotiate)), r.command(), "command");
+    try t.expectEq(@as(u16, @backingInt(proto.Command.negotiate)), r.command(), "command");
     try t.expectEq(proto.Dialect.wildcard, cl.get16(r.raw, cl.hdr + 4), "dialect");
 
     const r2 = try c.negotiate(.{ .message_id = 1 });

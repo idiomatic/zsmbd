@@ -161,7 +161,7 @@ pub fn negTokenResp(gpa: Allocator, state: NegState, include_mech: bool, token: 
         parts.deinit(gpa);
     }
     {
-        const e = try tlv(gpa, 0x0a, &.{&[_]u8{@intFromEnum(state)}});
+        const e = try tlv(gpa, 0x0a, &.{&[_]u8{@backingInt(state)}});
         defer gpa.free(e);
         try parts.append(gpa, try tlv(gpa, 0xa0, &.{e}));
     }

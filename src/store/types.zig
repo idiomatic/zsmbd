@@ -78,4 +78,3 @@ pub fn freeUsers(gpa: Allocator, users: []User) void {
     for (users) |u| gpa.free(u.name);
     gpa.free(users);
 }
-

@@ -226,7 +226,7 @@ pub const Conn = struct {
         try b.u16_(64); // StructureSize
         try b.u16_(0); // CreditCharge
         try b.u32_(status);
-        try b.u16_(@intFromEnum(Command.change_notify));
+        try b.u16_(@backingInt(Command.change_notify));
         try b.u16_(0); // CreditResponse: credits were granted with the interim
         try b.u32_(proto.Flags.server_to_redir | proto.Flags.async_command);
         try b.u32_(0); // NextCommand
@@ -548,7 +548,7 @@ fn walkChain(c: *Conn, frame: []const u8, out: *Buf, enc_sid: ?u64) !bool {
     var off: usize = 0;
     while (try nextInChain(frame, off)) |msg| : (off += msg.len) {
         _ = c.srv.stats.requests.fetchAdd(1, .monotonic);
-        const cmd: Command = @enumFromInt(wire.get16(msg, 12));
+        const cmd: Command = @fromBackingInt(@intCast(wire.get16(msg, 12)));
         const flags = wire.get32(msg, 16);
         if (flags & proto.Flags.server_to_redir != 0) return error.Malformed;
         if (enc_sid) |sid| if (flags & proto.Flags.related_operations == 0 and wire.get64(msg, 40) != sid) return error.SessionMismatch;
@@ -830,7 +830,7 @@ pub fn testHeader(b: []u8, cmd: Command, msg_id: u64, next: u32, flags: u32) voi
     @memset(b[0..hdr], 0);
     @memcpy(b[0..4], &proto.protocol_id);
     wire.put16(b, 4, hdr);
-    wire.put16(b, 12, @intFromEnum(cmd));
+    wire.put16(b, 12, @backingInt(cmd));
     wire.put16(b, 14, 1); // CreditRequest
     wire.put32(b, 16, flags);
     wire.put32(b, 20, next);

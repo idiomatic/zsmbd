@@ -138,7 +138,7 @@ fn hostLog(ctx: ?*anyopaque, level: smbd.Level, conn_id: u64, kind: []const u8, 
     const f = h.host.log orelse return;
     var kb: [32]u8 = undefined;
     var mb: [256]u8 = undefined;
-    f(h.host.ctx, @intFromEnum(level), conn_id, cString(&kb, kind), cString(&mb, msg));
+    f(h.host.ctx, @backingInt(level), conn_id, cString(&kb, kind), cString(&mb, msg));
 }
 
 /// `s`, truncated to fit `buf`, with a NUL.

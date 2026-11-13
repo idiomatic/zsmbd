@@ -81,7 +81,7 @@ fn unsignedRequest(t: *T) !void {
     const c = try t.session();
     const body = try cl.treeConnectBody(t.gpa, "\\\\x\\IPC$");
     defer t.gpa.free(body);
-    const r = try c.call(.{ .command = @intFromEnum(proto.Command.tree_connect), .session_id = c.session_id, .sign = false, .body = body });
+    const r = try c.call(.{ .command = @backingInt(proto.Command.tree_connect), .session_id = c.session_id, .sign = false, .body = body });
     defer r.deinit();
     try t.expectStatus(St.access_denied, r.status());
 }
@@ -90,7 +90,7 @@ fn badSignature(t: *T) !void {
     const c = try t.session();
     const body = try cl.treeConnectBody(t.gpa, "\\\\x\\IPC$");
     defer t.gpa.free(body);
-    const frame = try c.build(.{ .command = @intFromEnum(proto.Command.tree_connect), .session_id = c.session_id, .body = body });
+    const frame = try c.build(.{ .command = @backingInt(proto.Command.tree_connect), .session_id = c.session_id, .body = body });
     defer t.gpa.free(frame);
     frame[50] ^= 0x01;
     try c.sendRaw(frame);
