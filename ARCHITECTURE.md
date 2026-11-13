@@ -1361,7 +1361,7 @@ Supported build targets are macOS and Linux on x86_64 and aarch64.
 | `nthash_wasm` | Written; unit-tested natively, and checked in a browser against server-side hashing. |
 | `smb/server.zig` | Written; exercised through the `files.zig` tests and a start-and-stop test over TCP. `serve` runs it through libsmbd's `start` and `wait`. |
 | libsmbd (`src/smbd.zig`, `smb/host.zig`) | Written: the `smbd` module, a `Host` interface, and `start`/`adopt`/`stop`/`wait`; zsmbd is its one user, checked with macOS `mount_smbfs`, the web console's activity view, and a control-socket kick. |
-| libsmbd C interface (`smbd_c.zig`, `include/smbd.h`) | Written; `test/c/smoke.c` runs it from C against the static library, and it was checked once by hand against the shared one. The header also compiles as C99 and C++17. A pluggable file system is not planned yet. |
+| libsmbd C interface (`smbd_c.zig`, `include/smbd.h`) | Written; `test/c/smoke.c` runs it from C against the static library, and it was checked once by hand against the shared one. The header also compiles as C99 and C++17. A pluggable file system is proposed in [DEVELOPMENT.md](DEVELOPMENT.md). |
 | `smb/conn.zig` | `Conn` core and the request loop (framing, chains, credits, ECHO, LOGOFF, TREE_DISCONNECT, CANCEL, dispatch), signature verification, and decryption, unit-tested and fuzzed; tried with Linux clients (test/interop). |
 | `smb/handshake.zig` | NEGOTIATE, the SMB1 upgrade, SESSION_SETUP, and TREE_CONNECT, unit-tested (SESSION_SETUP against an in-test NTLMv2 client) and fuzzed; not yet tried with real clients. |
 | `smb/files.zig` | Written and unit-tested; macOS 15 `mount_smbfs` mounts a read-only share, lists it, and reads files byte-identical. |

@@ -352,6 +352,7 @@ paste into an existing line.
 ## Documentation
 
 - [ARCHITECTURE.md](ARCHITECTURE.md): design, modules, and status.
+- [DEVELOPMENT.md](DEVELOPMENT.md): plans not yet built.
 - [AGENTS.md](AGENTS.md): requirements and decisions.
 - [SECURITY.md](SECURITY.md): attack surface and secrets.
 - [src/smb/README.md](src/smb/README.md): libsmbd, the embeddable server.
