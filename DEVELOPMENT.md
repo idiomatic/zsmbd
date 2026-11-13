@@ -31,6 +31,15 @@ Tried by hand (ARCHITECTURE.md section 13). Not yet tried: guests
 (Windows refuses insecure guest logons by default), port 445, and
 Office-style locking.
 
+#### Access checks added for MS-SMB2
+
+QUERY_DIRECTORY now needs `FILE_LIST_DIRECTORY`, and QUERY_INFO's
+attribute classes need `FILE_READ_ATTRIBUTES`. Linux's kernel client and
+`smbclient` pass [test/interop](test/interop/README.md) with them;
+macOS Finder and `mount_smbfs` and Windows Explorer have not been tried
+since. A client that opens a file write-only and then reads its
+attributes through that handle would now see `STATUS_ACCESS_DENIED`.
+
 #### macOS: named streams and AAPL
 
 Decides whether named streams (in `user.*` xattrs) and Apple's SMB
@@ -175,6 +184,68 @@ with its capture. Then:
 * C5 shows copy-chunk: record the method.
 * Any checksum mismatch, or C3 or C4 failing: a zsmbd bug.
 
+First run (Humboldt, 2026-11-11, zsmbd 0.2.1 and 0.2.2): the relay's
+tap saw no IOCTLs and no `AAPL` context in any case or with any method,
+so every copy went through the Mac. That doesn't call for the `AAPL`
+prototype, which needs macOS to send `AAPL` first. Before the rerun:
+
+* Confirm the tap decodes create contexts: `MxAc` and `QFid`, which
+  zsmbd answers, should appear. If they don't, the "no `AAPL`" result
+  stands unverified.
+* Run on zsmbd with `7b0fd77` or later (CANCEL, `QFid`, and
+  `STATUS_NOT_SAME_DEVICE`), and record the version.
+
+Oddities from the first run, each needing evidence before zsmbd acts:
+
+* Files at `tank`'s root seemed to vanish. Likely the file-ID
+  collisions across datasets fixed in 0.2.2; compare `ls -la` on the
+  Mac with `ls -lai` in the zfs VM.
+* `e1/src/tagged` became a directory after a failed `ditto`. Compare
+  `ls -li` in the ext4 VM with the Mac's view, before and after a
+  remount: a file in the VM means the Mac cached a reused inode's old
+  type (see "File ID generations").
+* `ditto` fails on its `.BC.T_*` temporary files ("Operation not
+  permitted" on ext4, "Attribute not found" on ZFS), and `cp -c` reports
+  "fchmod failed: No such file or directory" though the data matches.
+  zsmbd stores no extended attributes, so these come from its replies:
+  send the last 20 or so requests before each error (command, path,
+  CREATE disposition and options, info class, status).
+
+#### macOS: unmount hang (Humboldt)
+
+Humboldt saw `umount` of one share over seven nested file systems stay
+in uninterruptible wait, with libsmbd alive, and a kernel panic after
+the VM was killed under the stuck mount (its notes:
+`docs/zsmbd-unmount-hang.draft.md` in Humboldt). The prime suspect,
+CANCEL dropped unless signed and naming the target's session, is fixed
+in `7b0fd77` and guarded by `zsmbt`'s `notify` suite; CLOSE,
+TREE_DISCONNECT, LOGOFF, and connection loss already completed pending
+notifies, and every request of a compound is answered.
+
+To close it: Humboldt reruns the single-share scenario on `7b0fd77` or
+later with its tap listing requests that have no final response. If
+`umount` still hangs, that list names the request; turn it into a
+`zsmbt` test. Not yet ruled out: a request blocked in a syscall on a
+file system the guest is unmounting.
+
+### File ID generations
+
+A file deleted outside SMB frees its inode, a new file or directory
+reuses it, and macOS keeps the old file's type under that file ID.
+Folding the inode's generation into the 64-bit ID (`FS_IOC_GETVERSION`
+on Linux; `st_gen` on macOS, root only) would give the new file a new
+ID. Decide how the ID stays stable, and what file systems without
+generations get.
+
+### CHANGE_NOTIFY reply order
+
+A notify's interim `STATUS_PENDING` goes out with its frame's other
+responses, after the whole chain is processed, while its completion is
+written at once. A completion during that window (a later request in
+the same compound, or another connection's change) reaches the client
+before the interim. Send completions only after the interim, for
+example by holding them until the frame's responses are written.
+
 ### zsmbt
 
 Remaining work on [test/torture](test/torture/README.md), in order:
@@ -194,6 +265,35 @@ Remaining work on [test/torture](test/torture/README.md), in order:
 | `ioctl` | `FSCTL_VALIDATE_NEGOTIATE_INFO`, `srvsvc` calls |
 | `confine` | `..`, absolute paths, backslashes, symlinks in and out of the share, case-folding collisions |
 | `refuse` | Leases, oplocks, durable handles, streams, DFS, multichannel: each gets its documented status |
+
+Departures from MS-SMB2 noticed while writing the file suites, neither
+tested nor fixed:
+
+* QUERY_DIRECTORY clamps an `OutputBufferLength` above `MaxTransactSize`
+  where 3.3.5.18 says it SHOULD fail with `STATUS_INVALID_PARAMETER`.
+* `FilePositionInformation` reports the handle's position where
+  3.3.5.20.1 says the server SHOULD report zero.
+* A `STATUS_INFO_LENGTH_MISMATCH` error body has `ByteCount` 0 where
+  3.3.5.20.1 says it MUST be 8 on 3.1.1 (an empty error context).
+
+The tests that skip under `--profile samba` and `--profile windows`, and
+the expectations they leave in place, have not been run against either
+server.
+
+### Unit-test flake
+
+zsmbd's main test binary (CLI, policy, store, web, control socket)
+sometimes fails under `zig build test` with only `failed command: ...
+--listen=-`, naming no test: twice in fresh Fedora containers, once on
+macOS. Run directly it has never failed, with the failing seeds or as
+twelve parallel copies under CPU load, so the cause is likely in how a
+test meets the build runner's `--listen` protocol on stdin and stdout,
+not in a test's logic. Find it before CI trips on it.
+
+Reproducing on Linux from a Mac: Apple's `container` needs `-m 8G` (the
+default 1 GB thrashes while compiling), and `--cap-add ALL` for the
+kernel CIFS tests. A share on the bind-mounted APFS volume is
+case-insensitive, unlike CI's.
 
 ### Known SMB exploits
 
