@@ -291,21 +291,6 @@ The tests that skip under `--profile samba` and `--profile windows`, and
 the expectations they leave in place, have not been run against either
 server.
 
-### Unit-test flake
-
-zsmbd's main test binary (CLI, policy, store, web, control socket)
-sometimes fails under `zig build test` with only `failed command: ...
---listen=-`, naming no test: twice in fresh Fedora containers, once on
-macOS. Run directly it has never failed, with the failing seeds or as
-twelve parallel copies under CPU load, so the cause is likely in how a
-test meets the build runner's `--listen` protocol on stdin and stdout,
-not in a test's logic. Find it before CI trips on it.
-
-Reproducing on Linux from a Mac: Apple's `container` needs `-m 8G` (the
-default 1 GB thrashes while compiling), and `--cap-add ALL` for the
-kernel CIFS tests. A share on the bind-mounted APFS volume is
-case-insensitive, unlike CI's.
-
 ### Known SMB exploits
 
 Show, and keep showing, that the publicly documented attacks on other

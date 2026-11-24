@@ -24,6 +24,7 @@ the version lives in `build.zig.zon`, and each release is tagged `vX.Y.Z`.
 - A rename across filesystems inside a share failed with `STATUS_UNEXPECTED_IO_ERROR` (an I/O error on the Mac); it is now `STATUS_NOT_SAME_DEVICE`, which tells clients to copy instead. Reported by Humboldt.
 - A related CLOSE after a failed request in a compound (a name probe answered `STATUS_NO_SUCH_FILE`, a refused delete) closed the handle but reported the failure, so macOS closed it again and got `STATUS_FILE_CLOSED`: an extra round trip on each of the many lookups Finder makes. It now reports its own status, as Samba does. Found with macOS 27.2.
 - A CHANGE_NOTIFY completed while its frame was still being answered (by a later request in the same compound, or by another connection's change) could reach the client before its interim `STATUS_PENDING`. Completions now wait until the frame's responses are written.
+- `zig build test` printed the warnings that tests of bad input expect, under the build runner's misleading `failed command:` label, though every test passed; those tests now silence them.
 - `zsmbt` panicked instead of failing when a response never came: its socket timeout made reads fail with `EAGAIN`, which Debug builds treat as a bug. Reads now wait with `poll`.
 
 ## 0.2.2 (2026-11-11)

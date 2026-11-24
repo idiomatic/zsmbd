@@ -25,6 +25,10 @@ module, and a privileged container (`--privileged`, or `--cap-add ALL` for
 Apple's `container`). Without them the group is skipped, or fails when
 `INTEROP_REQUIRE_KERNEL=1`, as in CI.
 
+From a Mac, Apple's `container` needs `-m 8G` (the default 1 GB thrashes
+while compiling). A share on a bind-mounted APFS volume is
+case-insensitive, unlike CI's.
+
 Output is one `PASS` or `FAIL` line per test with the tail of its output,
 then a summary; the server log is printed after a failure. The exit status
 is 1 on any failure.

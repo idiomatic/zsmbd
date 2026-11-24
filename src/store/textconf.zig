@@ -398,6 +398,10 @@ const tmpPath = tf.tmpPath;
 const readBack = tf.readBack;
 
 test "settings and shares keep hand edits" {
+    // A broken file is logged as a warning, which here is expected.
+    const saved = std.testing.log_level;
+    std.testing.log_level = .err;
+    defer std.testing.log_level = saved;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "zsmbd.conf", .data =

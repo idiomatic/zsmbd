@@ -236,6 +236,10 @@ const tmpPath = tf.tmpPath;
 const readBack = tf.readBack;
 
 test "users file round trip and outside edits" {
+    // A broken file is logged as a warning, which here is expected.
+    const saved = std.testing.log_level;
+    std.testing.log_level = .err;
+    defer std.testing.log_level = saved;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var buf: [std.fs.max_path_bytes]u8 = undefined;

@@ -205,6 +205,10 @@ test "share specs" {
 }
 
 test "login lines and merging by service" {
+    // Malformed lines are logged as warnings, which here are expected.
+    const saved = std.testing.log_level;
+    std.testing.log_level = .err;
+    defer std.testing.log_level = saved;
     var s: Spec = .init(testing.allocator);
     defer s.deinit();
     try s.addLine("hal:" ++ hash_a ++ ":");
@@ -243,6 +247,10 @@ test "passwords are hashed, merged, and checked for reuse" {
 }
 
 test "applied entries shadow stored ones and change like stored ones" {
+    // Shadowing is logged as a warning, which here is expected.
+    const saved = std.testing.log_level;
+    std.testing.log_level = .err;
+    defer std.testing.log_level = saved;
     var db = try store.Db.open(testing.io, ":memory:");
     defer db.close();
     try db.putShare(.{ .name = "docs", .path = "/tmp" });
