@@ -732,7 +732,11 @@ Responses are padded to 8 bytes, linked, and then each is signed.
 Asynchronous operations: only CHANGE_NOTIFY goes asynchronous. It gets an
 interim `STATUS_PENDING` response with an async ID; CANCEL, CLOSE of the
 directory handle, tree disconnect, logoff, or connection teardown completes it
-with `STATUS_CANCELLED` or `STATUS_NOTIFY_CLEANUP`. Byte-range locks that
+with `STATUS_CANCELLED` or `STATUS_NOTIFY_CLEANUP`. The interim goes out
+with its frame's other responses, so a completion that comes while the
+frame is still being answered (a later request in the same compound, or
+another connection's change) is held until they are written, and never
+overtakes its interim. Byte-range locks that
 would block are refused immediately (`STATUS_LOCK_NOT_GRANTED`) rather than
 queued; clients retry.
 

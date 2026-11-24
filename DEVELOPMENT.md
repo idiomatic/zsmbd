@@ -257,15 +257,6 @@ on Linux; `st_gen` on macOS, root only) would give the new file a new
 ID. Decide how the ID stays stable, and what file systems without
 generations get.
 
-### CHANGE_NOTIFY reply order
-
-A notify's interim `STATUS_PENDING` goes out with its frame's other
-responses, after the whole chain is processed, while its completion is
-written at once. A completion during that window (a later request in
-the same compound, or another connection's change) reaches the client
-before the interim. Send completions only after the interim, for
-example by holding them until the frame's responses are written.
-
 ### zsmbt
 
 Remaining work on [test/torture](test/torture/README.md), in order:

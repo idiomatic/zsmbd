@@ -117,6 +117,10 @@ pub const Notify = struct {
     signing_key: [16]u8,
     encrypt: bool,
     enc_key: [16]u8,
+    /// Queued by the frame being answered, whose interim response is not
+    /// yet written; a completion meanwhile waits in `done`.
+    held: bool = false,
+    done: ?u32 = null,
 };
 
 /// The connection core that `state.zig` and `files.zig` rely on: identity,
@@ -167,6 +171,7 @@ pub const Conn = struct {
         defer c.notify_mutex.unlock(c.srv.io);
         var q = n;
         q.async_id = c.next_async;
+        q.held = true;
         try c.notifies.append(c.gpa, q);
         c.next_async += 1;
         return q.async_id;
@@ -203,19 +208,49 @@ pub const Conn = struct {
             defer c.notify_mutex.unlock(c.srv.io);
             var i: usize = 0;
             while (i < c.notifies.items.len) {
-                const n = c.notifies.items[i];
-                const hit = switch (m) {
+                const n = &c.notifies.items[i];
+                const hit = n.done == null and switch (m) {
                     .handle => |v| n.volatile_id == v,
                     .cancel => |k| k.id == if (k.is_async) n.async_id else n.msg_id,
                     .path => |p| std.mem.eql(u8, n.dir_path, p) or (n.watch_tree and std.mem.startsWith(u8, p, n.dir_path) and p.len > n.dir_path.len and p[n.dir_path.len] == '/'),
                 };
-                if (hit) {
-                    done.append(c.gpa, n) catch break;
+                if (hit and n.held) {
+                    n.done = status;
+                    i += 1;
+                } else if (hit) {
+                    done.append(c.gpa, n.*) catch break;
                     _ = c.notifies.swapRemove(i);
                 } else i += 1;
             }
         }
         for (done.items) |n| c.sendAsync(n, status) catch {};
+    }
+
+    /// The frame's responses, interim ones included, are written: send the
+    /// completions that came meanwhile, so none overtakes its interim.
+    pub fn releaseNotifies(c: *Conn) void {
+        var done: std.ArrayList(Notify) = .empty;
+        defer {
+            for (done.items) |n| c.gpa.free(n.dir_path);
+            done.deinit(c.gpa);
+        }
+        {
+            c.notify_mutex.lockUncancelable(c.srv.io);
+            defer c.notify_mutex.unlock(c.srv.io);
+            var i: usize = 0;
+            while (i < c.notifies.items.len) {
+                const n = &c.notifies.items[i];
+                n.held = false;
+                if (n.done != null) {
+                    done.append(c.gpa, n.*) catch {
+                        i += 1;
+                        continue;
+                    };
+                    _ = c.notifies.swapRemove(i);
+                } else i += 1;
+            }
+        }
+        for (done.items) |n| c.sendAsync(n, n.done.?) catch {};
     }
 
     /// Send the final response of an asynchronous CHANGE_NOTIFY.
@@ -453,6 +488,7 @@ pub fn serve(c: *Conn) void {
                 return;
             };
         }
+        c.releaseNotifies();
         if (!reply.keep) return;
     }
 }
@@ -1175,6 +1211,70 @@ test "a related CLOSE after a failure still closes the handle" {
         }
         try testing.expectEqual(@as(u32, 0), t.conn.opens.map.count());
     }
+}
+
+test "a notify completed in its own compound waits for the interim" {
+    var t: TestConn = undefined;
+    try t.init();
+    defer t.deinit();
+    const s = try t.addSession(false);
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(testing.io, &buf);
+    const root = try gpa.dupeSentinel(u8, buf[0..n], 0);
+    const tree = try gpa.create(Tree);
+    tree.* = .{ .id = 3, .session_id = 7, .share = try gpa.dupe(u8, "data"), .root = root, .dev = (try vfs.statPath(root)).dev, .ipc = false, .read_only = false, .connected_ms = 0 };
+    freeTree(gpa, s.trees.get(3).?);
+    try s.trees.put(gpa, 3, tree);
+    t.conn.credits.high = 8;
+
+    var create: Buf = .init(gpa);
+    defer create.deinit();
+    try create.u16_(57);
+    try create.zeros(22);
+    try create.u32_(proto.Access.read_data); // FILE_LIST_DIRECTORY
+    try create.u32_(0);
+    try create.u32_(7);
+    try create.u32_(1); // open
+    try create.u32_(proto.CreateOptions.directory_file);
+    try create.u16_(hdr + 56);
+    try create.u16_(0);
+    try create.u32_(0);
+    try create.u32_(0);
+    try create.u8_(0);
+    var notify: [32]u8 = @splat(0xFF);
+    wire.put16(&notify, 0, 32);
+    wire.put16(&notify, 2, 0);
+    wire.put32(&notify, 4, 4096);
+    wire.put32(&notify, 24, 0x17); // name, attributes, size, last write
+    wire.put32(&notify, 28, 0);
+    var close_body: [24]u8 = @splat(0xFF);
+    wire.put16(&close_body, 0, 24);
+    wire.put16(&close_body, 2, 0);
+    wire.put32(&close_body, 4, 0);
+
+    var f: Buf = .init(gpa);
+    defer f.deinit();
+    var last: ?usize = null;
+    try chainAppend(&f, &last, .create, 0, create.items());
+    try chainAppend(&f, &last, .change_notify, 1, &notify);
+    try chainAppend(&f, &last, .close, 2, &close_body);
+    var out: Buf = .init(gpa);
+    defer out.deinit();
+    // Nothing is written while the chain runs (the test connection has no
+    // socket); the CLOSE's cleanup waits for the interim.
+    _ = try processChain(t.conn, f.items(), &out);
+    const second = wire.get32(out.items(), 20);
+    const third = second + wire.get32(out.items(), second + 20);
+    try testing.expectEqual(Status.success, statusAt(&out, 0));
+    try testing.expectEqual(Status.pending, statusAt(&out, second));
+    try testing.expectEqual(Status.success, statusAt(&out, third));
+    try testing.expectEqual(@as(usize, 1), t.conn.notifies.items.len);
+    const held = t.conn.notifies.items[0];
+    try testing.expect(held.held);
+    try testing.expectEqual(@as(?u32, Status.notify_cleanup), held.done);
 }
 
 /// `msg` sealed in a transform frame for session `sid`.
