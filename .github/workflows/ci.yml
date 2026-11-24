@@ -98,17 +98,20 @@ jobs:
       - name: Coverage-guided fuzzing
         # Zig 0.17 ends its fuzz report with a bogus "corrupted coverage
         # file" error, so judge the run by its crash markers instead.
+        # 100K takes about 6 minutes; the weekly run stops after 5 hours,
+        # inside the job limit of 6, and then has no report.
         run: |
-          zig build test --fuzz=${{ github.event_name == 'schedule' && '20M' || '100K' }} > fuzz.log 2>&1 || true
+          s=0
+          timeout -k 1m 5h zig build test --fuzz=${{ github.event_name == 'schedule' && '20M' || '100K' }} > fuzz.log 2>&1 || s=$?
           tail -n 30 fuzz.log
-          grep -q "FUZZING REPORT" fuzz.log
           if grep -E "exited with code|panic|leaked|input saved" fuzz.log; then exit 1; fi
+          [ "$s" = 124 ] || grep -q "FUZZING REPORT" fuzz.log
       - name: Keep crashing inputs
         if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: fuzz-crashes
-          path: .zig-cache/f/
+          path: .zig-cache/f/crash*
           if-no-files-found: ignore
 
   # Release archives for a vX.Y.Z tag, two per platform (zsmbd, and

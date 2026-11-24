@@ -14,6 +14,7 @@ the version lives in `build.zig.zon`, and each release is tagged `vX.Y.Z`.
 - The web console's WebAssembly NT hasher is built ReleaseSafe (stripped, 11 KB instead of 6 KB), so a failed safety check traps instead of being undefined behavior; the page then drops it and has the server hash the password.
 
 ### Fixed
+- The weekly CI fuzz run (`--fuzz=20M`, about 20 hours) ran into the job's 6-hour limit and failed every time; it now stops after 5 hours and passes if nothing crashed, and a failure keeps only the crashing inputs, not the whole corpus.
 - QUERY_DIRECTORY lists a directory only through a handle opened with `FILE_LIST_DIRECTORY` (MS-SMB2 3.3.5.18); it used to list through any directory handle, even one opened only to read attributes. Found by `zsmbt`.
 - QUERY_INFO of the basic, all, network-open, and attribute-tag classes needs `FILE_READ_ATTRIBUTES` on the handle (MS-SMB2 3.3.5.20.1). Found by `zsmbt`.
 - QUERY_INFO of a variable-size class (all, name, stream, volume, file system attribute) with a buffer smaller than its fixed part fails with `STATUS_INFO_LENGTH_MISMATCH` instead of returning a truncated structure. Found by `zsmbt`.
