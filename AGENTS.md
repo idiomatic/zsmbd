@@ -5,7 +5,7 @@
 * Hosts: recent Linux and macOS. Clients: recent Linux, Windows, and macOS.
 * Embedded admin web server: settings, shares (names and directory paths), user credentials, and live activity.
 * libsmbd: the SMB server is also an embeddable Zig module (`smbd`, root `src/smbd.zig`; guide [src/smb/README.md](src/smb/README.md)), and zsmbd is its host.
-* All code in Zig 0.17.0 or later; this is non-negotiable.
+* All code in Zig 0.17+; this is non-negotiable.
 * SQLite may store data (hashed passwords, configuration).
 * Markdown code blocks are at most 60 columns wide (due to a Claude desktop app bug).
 * Keep this file, [README.md](README.md), [ARCHITECTURE.md](ARCHITECTURE.md), and [CHANGELOG.md](CHANGELOG.md) current with each change.
@@ -51,4 +51,4 @@
 * Any web login may be deleted or lose its password, the last included; the console then stops (after replying) and ends the user's sessions, whether the change came from the console or the control socket. `web start` brings it back, making `admin` first if no web login exists (its password is in the reply).
 
 ## Status
-* See [ARCHITECTURE.md](ARCHITECTURE.md) section 13; unbuilt plans are in [DEVELOPMENT.md](DEVELOPMENT.md), and leave it once built. Next: interoperability tests with a macOS client VM (Windows 11 tried by hand), then the browser UI.
+* See [ARCHITECTURE.md](ARCHITECTURE.md) section 13; unbuilt plans are in [DEVELOPMENT.md](DEVELOPMENT.md), and leave it once built. macOS 27.2 and Windows 11 clients are tried by hand. Next: the browser UI.

@@ -642,10 +642,11 @@ fn signatureValid(s: *const Session, msg: []const u8) bool {
 fn handle(c: *Conn, cmd: Command, msg: []const u8, chain: *Chain, out: *Buf) !Result {
     const related = wire.get32(msg, 16) & proto.Flags.related_operations != 0;
     if (related and chain.first) return .{ .status = Status.invalid_parameter };
-    if (related and chain.status != Status.success) {
-        if (cmd == .close) if (chain.fid) |f| if (chain.session) |s| if (chain.tree) |t| files.closeRelated(c, s.id, t, f);
-        return .{ .status = chain.status };
-    }
+    // A related request fails with its predecessor's status, except a CLOSE
+    // of a handle that a later request failed on: it still closes, and
+    // reports its own status, as Samba does. Linux's kernel client never
+    // closes the handle again; macOS does only after a failed CLOSE.
+    if (related and chain.status != Status.success and (cmd != .close or chain.fid == null)) return .{ .status = chain.status };
     if (requiredCharge(cmd, msg[hdr..]) > @max(wire.get16(msg, 6), 1)) return .{ .status = Status.invalid_parameter };
 
     switch (cmd) {
@@ -701,7 +702,8 @@ fn handle(c: *Conn, cmd: Command, msg: []const u8, chain: *Chain, out: *Buf) !Re
 
     var ctx: files.Ctx = .{ .conn = c, .session = s, .tree = t, .related = if (related) chain.fid else null };
     const r = files.dispatch(&ctx, cmd, msg, out);
-    if (r.fid) |f| chain.fid = f;
+    // A failed CREATE leaves no handle for the requests after it.
+    if (cmd == .create) chain.fid = r.fid;
     return .{ .status = r.status, .session = s, .notify = r.notify, .disconnect = r.disconnect };
 }
 
@@ -1089,6 +1091,90 @@ test "related requests inherit the session and stop after a failure" {
     try testing.expectEqual(@as(u32, 80), second);
     try testing.expectEqual(Status.network_name_deleted, statusAt(&out, second));
     try testing.expectEqual(@as(u32, 1), t.conn.sessions.count());
+}
+
+/// Append `cmd` with `body` to the chain in `b`, linking it from the last.
+fn chainAppend(b: *Buf, last: *?usize, cmd: Command, id: u64, body: []const u8) !void {
+    try b.alignTo(8);
+    if (last.*) |l| wire.put32(b.items(), l + 20, @intCast(b.len() - l));
+    const at = b.len();
+    try b.zeros(hdr);
+    testHeader(b.items()[at..], cmd, id, 0, if (last.* == null) 0 else proto.Flags.related_operations);
+    wire.put64(b.items(), at + 40, 7);
+    wire.put32(b.items(), at + 36, 3);
+    try b.bytes(body);
+    last.* = at;
+}
+
+test "a related CLOSE after a failure still closes the handle" {
+    var t: TestConn = undefined;
+    try t.init();
+    defer t.deinit();
+    _ = try t.addSession(false);
+    t.conn.credits.high = 8;
+    const gpa = testing.allocator;
+    var create: Buf = .init(gpa);
+    defer create.deinit();
+    var query: Buf = .init(gpa);
+    defer query.deinit();
+    var close_body: [24]u8 = @splat(0xFF);
+    wire.put16(&close_body, 0, 24);
+    wire.put16(&close_body, 2, 0);
+    wire.put32(&close_body, 4, 0);
+
+    // CREATE a pipe, QUERY_DIRECTORY on it (fails), related CLOSE.
+    for ([_][]const u8{ "srvsvc", "skynet" }, 0..) |name, round| {
+        create.clear();
+        try create.u16_(57);
+        try create.zeros(22);
+        try create.u32_(proto.Access.read_data);
+        try create.u32_(0);
+        try create.u32_(7); // share all
+        try create.u32_(1); // open
+        try create.u32_(0);
+        try create.u16_(hdr + 56);
+        try create.u16_(@intCast(wire.utf16Len(name)));
+        try create.u32_(0);
+        try create.u32_(0);
+        _ = try create.utf16(name);
+        query.clear();
+        try query.u16_(33);
+        try query.u8_(37);
+        try query.u8_(0);
+        try query.u32_(0);
+        try query.bytes(&@as([16]u8, @splat(0xFF)));
+        try query.u16_(hdr + 32);
+        try query.u16_(2);
+        try query.u32_(4096);
+        _ = try query.utf16("*");
+
+        var f: Buf = .init(gpa);
+        defer f.deinit();
+        var last: ?usize = null;
+        const id: u64 = round * 3;
+        try chainAppend(&f, &last, .create, id, create.items());
+        try chainAppend(&f, &last, .query_directory, id + 1, query.items());
+        try chainAppend(&f, &last, .close, id + 2, &close_body);
+        var out: Buf = .init(gpa);
+        defer out.deinit();
+        _ = try processChain(t.conn, f.items(), &out);
+        const o = out.items();
+        const second = wire.get32(o, 20);
+        const third = second + wire.get32(o, second + 20);
+        const created = statusAt(&out, 0);
+        if (round == 0) {
+            // The handle stays open past the failed query, then closes.
+            try testing.expectEqual(Status.success, created);
+            try testing.expect(statusAt(&out, second) != Status.success);
+            try testing.expectEqual(Status.success, statusAt(&out, third));
+        } else {
+            // A failed CREATE leaves no handle: everything after fails alike.
+            try testing.expect(created != Status.success);
+            try testing.expectEqual(created, statusAt(&out, second));
+            try testing.expectEqual(created, statusAt(&out, third));
+        }
+        try testing.expectEqual(@as(u32, 0), t.conn.opens.map.count());
+    }
 }
 
 /// `msg` sealed in a transform frame for session `sid`.

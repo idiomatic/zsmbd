@@ -35,10 +35,30 @@ Office-style locking.
 
 QUERY_DIRECTORY now needs `FILE_LIST_DIRECTORY`, and QUERY_INFO's
 attribute classes need `FILE_READ_ATTRIBUTES`. Linux's kernel client and
-`smbclient` pass [test/interop](test/interop/README.md) with them;
-macOS Finder and `mount_smbfs` and Windows Explorer have not been tried
-since. A client that opens a file write-only and then reads its
-attributes through that handle would now see `STATUS_ACCESS_DENIED`.
+`smbclient` pass [test/interop](test/interop/README.md) with them, and
+macOS 27.2 Finder and `mount_smbfs` never saw `STATUS_ACCESS_DENIED`;
+Windows Explorer has not been tried since. A client that opens a file
+write-only and then reads its attributes through that handle would now
+see `STATUS_ACCESS_DENIED`.
+
+#### macOS client oddities
+
+Seen on macOS 27.2 with `mount_smbfs`, each refused in the client with
+no request on the wire; compare with Samba before acting:
+
+* After a listing, `rm` of a name typed precomposed (NFC, `café`) fails
+  with "No such file or directory"; without a listing first, or through
+  Finder, it works. The client sends NFC, and zsmbd stores and lists the
+  name as sent.
+* `fcntl` byte-range locks fail with `ENOTSUP`; `flock` sends LOCK and
+  works.
+* One Finder eject took 11 s; with the same windows open, two more took
+  0.2 s.
+
+Testing in a VM: the first access to a network volume by a process
+raises a privacy prompt ("would like to access files on a network
+volume") and blocks until it is answered, so allow it before
+scripting.
 
 #### macOS: named streams and AAPL
 

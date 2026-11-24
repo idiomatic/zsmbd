@@ -612,16 +612,6 @@ pub fn closeOpen(conn: *Conn, o: *Open) void {
     gpa.destroy(o);
 }
 
-/// Closes the handle a failed compound chain left open. A related CLOSE
-/// after a failure is itself failed, so without this the kernel client's
-/// rmdir (open, set-info, close) of a non-empty directory leaks the handle
-/// and its delete-pending state blocks the real delete later.
-pub fn closeRelated(conn: *Conn, session_id: u64, tree: *Tree, fid: FileId) void {
-    const o = conn.opens.map.get(fid.volatile_) orelse return;
-    if (o.persistent_id != fid.persistent or o.session_id != session_id or o.tree != tree) return;
-    closeOpen(conn, o);
-}
-
 /// Close every open of a session and/or tree (null matches any), for
 /// TREE_DISCONNECT, LOGOFF, and connection teardown.
 pub fn closeAll(conn: *Conn, session_id: ?u64, tree: ?*Tree) void {
@@ -1778,13 +1768,6 @@ test "directories, rename, and non-empty delete" {
     const x = try f.create("perihelion\\art.txt", rw | Access.delete, share_all, Disposition.create, 0);
     try testing.expectEqual(Status.success, x.status);
     try testing.expectEqual(Status.directory_not_empty, try f.setInfo(d.fid, FileInfo.disposition, &.{1}));
-    // The failed compound's related CLOSE is itself failed; the server still
-    // releases the handle.
-    const d2 = try f.create("perihelion", Access.read_data | Access.delete, share_all, Disposition.open, CreateOptions.directory_file);
-    try testing.expectEqual(Status.success, d2.status);
-    try testing.expectEqual(Status.directory_not_empty, try f.setInfo(d2.fid, FileInfo.disposition, &.{1}));
-    closeRelated(f.conn, f.session.id, &f.tree, d2.fid);
-    try testing.expectEqual(Status.file_closed, try f.close(d2.fid));
 
     const gpa = testing.allocator;
     var b = Buf.init(gpa);

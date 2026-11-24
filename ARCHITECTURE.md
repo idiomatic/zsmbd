@@ -721,7 +721,12 @@ gets `STATUS_INVALID_PARAMETER`. CANCEL spends no ID.
 
 Compound chains: each message must be 8-byte aligned and inside the frame.
 A related request inherits the previous one's session, tree, and file ID; it
-is invalid first in a chain, and it fails with its predecessor's status.
+is invalid first in a chain, and it fails with its predecessor's status. The
+exception is a CLOSE whose handle a CREATE in the chain opened: it closes
+the handle and reports its own status, as Samba does. Linux's kernel client
+never closes such a handle again (a non-empty `rmdir` would leave its
+delete-pending handle behind), and macOS closes it again only after a failed
+CLOSE, an extra round trip on each of its many name probes.
 Responses are padded to 8 bytes, linked, and then each is signed.
 
 Asynchronous operations: only CHANGE_NOTIFY goes asynchronous. It gets an
@@ -1377,8 +1382,8 @@ Supported build targets are macOS and Linux on x86_64 and aarch64.
 | libsmbd C interface (`smbd_c.zig`, `include/smbd.h`) | Written; `test/c/smoke.c` runs it from C against the static library, and it was checked once by hand against the shared one. The header also compiles as C99 and C++17. A pluggable file system is proposed in [DEVELOPMENT.md](DEVELOPMENT.md). |
 | `smb/conn.zig` | `Conn` core and the request loop (framing, chains, credits, ECHO, LOGOFF, TREE_DISCONNECT, CANCEL, dispatch), signature verification, and decryption, unit-tested and fuzzed; tried with Linux clients (test/interop). |
 | `smb/handshake.zig` | NEGOTIATE, the SMB1 upgrade, SESSION_SETUP, and TREE_CONNECT, unit-tested (SESSION_SETUP against an in-test NTLMv2 client) and fuzzed; not yet tried with real clients. |
-| `smb/files.zig` | Written and unit-tested; macOS 15 `mount_smbfs` mounts a read-only share, lists it, and reads files byte-identical. |
-| macOS 15 interop | Keys and signatures verified independently from a capture. `smbutil view` lists shares through `srvsvc` on port 445; on any other port it fails ("Broken pipe", RPC error `0x16c9a042`) because macOS's RPC layer dials 445 for the pipe. |
+| `smb/files.zig` | Written and unit-tested; tried with Linux, macOS, and Windows clients (rows below). |
+| macOS interop | macOS 15: keys and signatures verified independently from a capture. `smbutil view` lists shares through `srvsvc` on port 445; on any other port it fails ("Broken pipe", RPC error `0x16c9a042`) because macOS's RPC layer dials 445 for the pipe. macOS 27.2 (a terrarium VM, `serve --smb ADDR:4450`, signing required), with captures: `mount_smbfs` and Finder's Connect to Server (NetFS). Shell: list, `ls -l`, 20 MB reads and writes byte-identical, mkdir, append, rename (also case-only), case-insensitive lookup, refused rmdir of a non-empty directory, a 200-character name, `cp -R`, `ditto`, `rsync -a`, `rm -rf`, `cp -c`, `chmod 444` refusing writes, `flock`, a read-only share, and `df`. Finder: icon and list views of 200 files, delete, Duplicate, New Folder, Get Info, a 300-file copy with a tagged 30 MB file (identical, the tag kept in a `._` file), and eject. No `STATUS_ACCESS_DENIED` anywhere, so the access checks `zsmbt` found are safe for Finder. It found the related CLOSE after a failed request reporting failure while closing the handle (now fixed). Client-side oddities are in [DEVELOPMENT.md](DEVELOPMENT.md). |
 | Windows 11 interop | Tried by hand on build 26300 (arm64, a terrarium VM) against `serve --smb 0.0.0.0:4450`, mapped with `net use ... /TCPPORT:4450` or `New-SmbMapping -TcpPort` (a mapping belongs to one logon session). SMB 3.1.1 with signing, and with encryption after `set encrypt yes` and a restart (Windows reconnected by itself). PowerShell: list, read, write, append, mkdir, copy, rename (also case-only), 12 MB round trips with matching hashes, the read-only attribute, setting times, recursive delete, free space, a Unicode name, a dot-file shown hidden, and robocopy of 60 files whose second pass skips all. Explorer: browsing, a new folder, and a file made over another connection appearing at once (CHANGE_NOTIFY). Revocation: `share readonly` dropped the client, which came back read-only (writes and deletes refused), and clearing the user's SMB password in the console dropped it and refused its logon. SIGTERM with Windows connected stopped cleanly. No server errors. Not yet tried: guests (Windows refuses insecure guest logons by default), port 445, and Office-style locking. |
 | `web.Live` over `server.Server` | Written: activity, kick, and settings reload, with unit tests and a live run (a raw TCP client listed, kicked, and gone; a settings save reloaded), and a macOS `mount_smbfs` session and tree appeared and vanished on unmount. |
 | `web/index.html` | Sign-in and SMB password form; the rest is still to come. |
@@ -1388,7 +1393,5 @@ Supported build targets are macOS and Linux on x86_64 and aarch64.
 
 Planned order of work:
 
-1. Run interoperability tests against Windows and macOS clients (Linux is
-   automated).
-2. Finish the browser UI (activity table, kick, shares, users,
+1. Finish the browser UI (activity table, kick, shares, users,
    settings); share changes for connected clients.
