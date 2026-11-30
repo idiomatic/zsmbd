@@ -72,9 +72,6 @@ group. Bugs marked "reproduced" were run; the rest were read from code.
 
 #### Security: host
 
-* **Medium.** Web sessions survive `user passwd --web`, hand edits of
-  the users file, and CLI changes that miss the socket; expiry slides.
-  Remember the web hash in the session and check it in `sessionUser`.
 * **Medium.** The web console has no connection cap (a thread each), no
   read timeout (slowloris), unlimited parallel argon2id (19 MiB each:
   500 logins ≈ 9.5 GB), a login delay that only slows one connection,
@@ -103,8 +100,7 @@ group. Bugs marked "reproduced" were run; the rest were read from code.
   whole process ([control.zig](src/control/control.zig)).
 * **Info.** `x86_64_v2+aes+avx` releases SIGILL on AVX-less NAS CPUs
   (Goldmont); `--web 0.0.0.0` doesn't warn that it is plain HTTP;
-  [SECURITY.md](SECURITY.md) overstates session ending and the login
-  delay.
+  [SECURITY.md](SECURITY.md) overstates the login delay.
 
 #### Bugs: host
 

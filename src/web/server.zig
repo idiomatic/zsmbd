@@ -61,7 +61,15 @@ pub const Live = struct {
     }
 };
 
-const WebSession = struct { user: []u8, expires_ms: i64 };
+/// `password` fingerprints the user's web password hash at sign-in, so a
+/// session ends once that password changes, however it changed.
+const WebSession = struct { user: []u8, expires_ms: i64, password: [32]u8 };
+
+fn passwordPrint(web_hash: []const u8) [32]u8 {
+    var out: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(web_hash, &out, .{});
+    return out;
+}
 
 /// A listening console: its socket and whether it is being stopped.
 const Running = struct {
@@ -203,7 +211,7 @@ pub const Admin = struct {
 
     // ------------------------------------------------------------ sessions
 
-    fn newSession(a: *Admin, user: []const u8) ![64]u8 {
+    fn newSession(a: *Admin, user: []const u8, web_hash: []const u8) ![64]u8 {
         var raw: [32]u8 = undefined;
         a.io.random(&raw);
         const token = std.fmt.bytesToHex(raw, .lower);
@@ -214,7 +222,7 @@ pub const Admin = struct {
         a.mutex.lockUncancelable(a.io);
         defer a.mutex.unlock(a.io);
         a.pruneLocked();
-        try a.sessions.put(a.gpa, key, .{ .user = u, .expires_ms = a.nowMs() + session_ttl_ms });
+        try a.sessions.put(a.gpa, key, .{ .user = u, .expires_ms = a.nowMs() + session_ttl_ms, .password = passwordPrint(web_hash) });
         return token;
     }
 
@@ -232,15 +240,28 @@ pub const Admin = struct {
         }
     }
 
-    /// Returns a copy of the logged-in user's name and extends the session.
+    /// Returns a copy of the logged-in user's name and extends the session,
+    /// or ends it if the user is gone or has another web password now (a
+    /// change from the CLI, a hand edit, or another process).
     fn sessionUser(a: *Admin, gpa: Allocator, token: []const u8) !?[]u8 {
-        a.mutex.lockUncancelable(a.io);
-        defer a.mutex.unlock(a.io);
-        const s = a.sessions.getPtr(token) orelse return null;
-        const now = a.nowMs();
-        if (s.expires_ms < now) return null;
-        s.expires_ms = now + session_ttl_ms;
-        return try gpa.dupe(u8, s.user);
+        const user, const password = blk: {
+            a.mutex.lockUncancelable(a.io);
+            defer a.mutex.unlock(a.io);
+            const s = a.sessions.getPtr(token) orelse return null;
+            const now = a.nowMs();
+            if (s.expires_ms < now) return null;
+            s.expires_ms = now + session_ttl_ms;
+            break :blk .{ try gpa.dupe(u8, s.user), s.password };
+        };
+        const current = try a.db.userAuth(a.gpa, user);
+        defer if (current) |u| u.free(a.gpa);
+        const same = if (current) |u| u.web_hash.len > 0 and std.crypto.timing_safe.eql([32]u8, passwordPrint(u.web_hash), password) else false;
+        if (!same) {
+            a.endSession(token);
+            gpa.free(user);
+            return null;
+        }
+        return user;
     }
 
     fn endSession(a: *Admin, token: []const u8) void {
@@ -404,7 +425,9 @@ pub const Admin = struct {
             return respondError(req, .unauthorized, "wrong user name or password, or no web console access");
         };
         defer a.gpa.free(name);
-        const token = try a.newSession(name);
+        const u = try a.db.userAuth(a.gpa, name) orelse return respondError(req, .unauthorized, "wrong user name or password, or no web console access");
+        defer u.free(a.gpa);
+        const token = try a.newSession(name, u.web_hash);
         const cookie = try std.fmt.allocPrint(arena, "{s}={s}; HttpOnly; SameSite=Strict; Path=/; Max-Age={d}", .{ cookie_name, token, @divTrunc(session_ttl_ms, 1000) });
         const json = try std.json.Stringify.valueAlloc(arena, .{ .user = name }, .{});
         return req.respond(json, .{ .extra_headers = &.{
@@ -692,4 +715,26 @@ test "a loopback console answers only to loopback names" {
     try std.testing.expect(isLoopback(try net.IpAddress.parse("::1", 8445)));
     try std.testing.expect(!isLoopback(try net.IpAddress.parse("0.0.0.0", 8445)));
     try std.testing.expect(!isLoopback(try net.IpAddress.parse("192.168.64.1", 8445)));
+}
+
+test "a session ends when its user's web password changes elsewhere" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var db = try Db.open(io, ":memory:");
+    defer db.close();
+    try auth.addUser(io, &db, "hal");
+    _ = try auth.grantPasswords(gpa, io, &db, "hal", .{ .web = "perihelion-one" });
+    var a: Admin = .{ .gpa = gpa, .io = io, .db = &db };
+    defer a.sessions.deinit(gpa);
+    defer a.clearSessionsLocked();
+    const hash = (try db.userAuth(gpa, "hal")).?;
+    const token = try a.newSession("hal", hash.web_hash);
+    hash.free(gpa);
+
+    const u = (try a.sessionUser(gpa, &token)).?;
+    gpa.free(u);
+    // As `zsmbd user passwd --web hal` does, with no word to the console.
+    _ = try auth.grantPasswords(gpa, io, &db, "hal", .{ .web = "perihelion-two" });
+    try std.testing.expectEqual(null, try a.sessionUser(gpa, &token));
+    try std.testing.expectEqual(@as(u32, 0), a.sessions.count());
 }

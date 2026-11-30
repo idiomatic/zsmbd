@@ -1072,7 +1072,10 @@ interface is minimal:
   256-bit random session token held in memory and set as `zsmbd_session`
   with `HttpOnly; SameSite=Strict`. Sessions expire after 12 hours of
   inactivity (sliding expiry) and are dropped when their user is deleted,
-  given a new web password, or has it cleared. Restarting the server logs everyone
+  given a new web password, or has it cleared, however the change was made:
+  each request checks the user's current web password hash against a
+  SHA-256 fingerprint taken at sign-in, so a CLI change that never reached
+  the control socket, or a hand edit of the users file, ends them too. Restarting the server logs everyone
   out.
 - **CSRF**: every POST, PUT, and DELETE must carry `X-Zsmbd: 1`. Browsers
   will not add a custom header to a cross-origin request without a CORS
