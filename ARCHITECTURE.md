@@ -1184,6 +1184,10 @@ to new connections, unless the change asks for a kick (`share readwrite
 then also picks, for `writable`, the connections with a tree opened read-only
 on a share now writable, or, for `guests`, those with an anonymous session
 on a share now open to guests (a refused guest has no tree to find it by).
+Settings tighten too: `Server.setConfig` (on a console save, or `set`
+through the control socket) picks with `staleOnSettings` the connections
+whose anonymous session reached a share once `signing_required` turns on,
+and every connection with a session once `encrypt` does, and drops them.
 The kick is not stored. The response of `PUT` and `DELETE /api/shares` reports
 `disconnected`, and the Shares panel asks first, counting connections from
 `/api/activity`. `reconcileUser` drops a user's connections when they lost

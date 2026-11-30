@@ -224,7 +224,32 @@ pub const Server = struct {
         const old = srv.cfg;
         srv.cfg = .{ .server_name = name, .workgroup = wg, .signing_required = cfg.signing_required, .encrypt = cfg.encrypt };
         srv.unlock();
-        old.free(srv.gpa);
+        defer old.free(srv.gpa);
+        // A tightened setting shuts out clients that met the old one, so
+        // they reconnect under the new: guests on shares once signing is
+        // required, and every signed-in client once encryption is.
+        const ids = srv.staleOnSettings(srv.gpa, !old.signing_required and cfg.signing_required, !old.encrypt and cfg.encrypt) catch return;
+        defer srv.gpa.free(ids);
+        const n = srv.kickAll(ids);
+        if (n > 0) srv.log(0, "smb", "settings tightened: {d} connection(s) dropped", .{n});
+    }
+
+    /// Connections a tightened setting shuts out: with `signing`, those
+    /// whose anonymous session reached a share; with `encryption`, every one
+    /// with a session. Caller frees the slice.
+    pub fn staleOnSettings(srv: *Server, gpa: Allocator, signing: bool, encryption: bool) ![]u64 {
+        srv.lock();
+        defer srv.unlock();
+        var ids: std.ArrayList(u64) = .empty;
+        errdefer ids.deinit(gpa);
+        for (srv.watch.items) |w| {
+            const stale = if (w.tree_id == 0)
+                encryption
+            else
+                signing and !std.ascii.eqlIgnoreCase(w.name, "IPC$") and srv.sessionIsAnonymous(w.conn_id, w.session_id);
+            if (stale and std.mem.indexOfScalar(u64, ids.items, w.conn_id) == null) try ids.append(gpa, w.conn_id);
+        }
+        return ids.toOwnedSlice(gpa);
     }
 
     /// Copy of the current configuration; caller frees with Config.free.
@@ -929,6 +954,18 @@ test "which connections a changed share leaves stale" {
     try testing.expectEqualSlices(u64, &.{1}, guests_closed); // the usual noguest rule
     // Nothing is registered as a live connection, so nothing is dropped.
     try testing.expectEqual(@as(usize, 0), srv.reconcileShare("data", .none));
+
+    // Tightened settings: requiring signing shuts out the guest on Data
+    // (connection 1); requiring encryption, everyone with a session.
+    const signing = try srv.staleOnSettings(gpa, true, false);
+    defer gpa.free(signing);
+    try testing.expectEqualSlices(u64, &.{1}, signing);
+    const sealing = try srv.staleOnSettings(gpa, false, true);
+    defer gpa.free(sealing);
+    try testing.expectEqualSlices(u64, &.{ 1, 2, 3 }, sealing);
+    const neither = try srv.staleOnSettings(gpa, false, false);
+    defer gpa.free(neither);
+    try testing.expectEqual(@as(usize, 0), neither.len);
 
     const art = try srv.connectionsOfUser(gpa, "ART");
     defer gpa.free(art);

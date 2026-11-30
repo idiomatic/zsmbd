@@ -55,8 +55,6 @@ group. Bugs marked "reproduced" were run; the rest were read from code.
   user who can write the store's directory can bind it first, so
   `serve` runs without one and the CLI gets forged replies. Check
   `peerUid` in `notify`.
-* **Low.** Tightening `signing_required` or `encrypt` drops no one:
-  anonymous and unencrypted sessions keep working until they reconnect.
 * **Low.** Secrets linger: the CLI's stdin buffer, web request buffers
   and arenas; argv is masked after the store opens and, for
   `--web-user`, after an argon2 hash; Ctrl-C at the prompt leaves echo
