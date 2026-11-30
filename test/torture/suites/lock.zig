@@ -103,6 +103,9 @@ fn unlock(t: *T) !void {
     try expectLock(sh, St.success, o.a, &.{.{ .off = 0, .len = 10, .flags = LF.unlock }});
     try expectLock(sh, St.success, o.b, &.{range});
     try t.expectStatus(St.file_lock_conflict, try readStatus(sh, o.a, 0, 1));
+    // FAIL_IMMEDIATELY on an unlock may be ignored (3.3.5.14.1).
+    try expectLock(sh, St.success, o.b, &.{.{ .off = 0, .len = 10, .flags = LF.unlock | LF.fail_immediately }});
+    try t.expectStatus(St.success, try readStatus(sh, o.a, 0, 1));
 }
 
 /// An unlock must name a lock of the same handle exactly.

@@ -41,8 +41,6 @@ group. Bugs marked "reproduced" were run; the rest were read from code.
   check it is under the tree's root.
 * **Low.** Rename reads `n.path` outside the server lock and uses it
   inside ([files.zig](src/smb/files.zig) `rename`).
-* **Low.** LOGOFF in a compound clears `chain.session` but not
-  `chain.tree` and `chain.fid`; nothing dereferences them today.
 * **Low.** User and workstation names from AUTHENTICATE reach the log
   raw (newlines, ANSI escapes); escape control characters in `logAt`.
 * **Low.** SMB logons are unthrottled, and an unknown user returns
@@ -124,9 +122,6 @@ group. Bugs marked "reproduced" were run; the rest were read from code.
   `RENAME_EXCL`.
 * **Low.** A rename updates only the renaming handle's `rel_path` and
   not pending `Notify.dir_path`s.
-* **Low.** An unlock with `FAIL_IMMEDIATELY` is refused (MS-SMB2
-  3.3.5.14.1 allows ignoring it).
-* **Low.** Leaks on error paths in `queryDirectory` and `vfs.resolve`.
 * **Low.** `..` of a directory reached through a symlink to the share
   root reports the share's parent.
 * **Suspicions.** A truncating CREATE of a read-only-attribute file

@@ -539,7 +539,11 @@ pub fn resolve(gpa: Allocator, root: []const u8, rel: []const u8) Error!Resolved
         var cand = try joinZ(gpa, cur, comp);
         var st = lstatPath(cand) catch |e| switch (e) {
             error.NotFound => blk: {
-                if (try findCaseless(gpa, cur, comp)) |real| {
+                const found = findCaseless(gpa, cur, comp) catch |x| {
+                    gpa.free(cand);
+                    return x;
+                };
+                if (found) |real| {
                     defer gpa.free(real);
                     gpa.free(cand);
                     cand = try joinZ(gpa, cur, real);
@@ -570,7 +574,10 @@ pub fn resolve(gpa: Allocator, root: []const u8, rel: []const u8) Error!Resolved
             }
             gpa.free(cand);
             cand = rp;
-            st = try statPath(cand);
+            st = statPath(cand) catch |x| {
+                gpa.free(cand);
+                return x;
+            };
         };
         gpa.free(cur);
         cur = cand;

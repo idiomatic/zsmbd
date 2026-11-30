@@ -837,7 +837,11 @@ fn handle(c: *Conn, cmd: Command, msg: []const u8, chain: *Chain, out: *Buf) !Re
         const key = s.signing_key;
         const signs = s.sign;
         logoff(c, s);
+        // Its trees and handles are gone too; a related request after this
+        // must not reach them.
         chain.session = null;
+        chain.tree = null;
+        chain.fid = null;
         return .{ .status = Status.success, .key = key, .sign = signs };
     }
 

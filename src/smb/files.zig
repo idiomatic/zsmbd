@@ -782,7 +782,9 @@ fn lock(ctx: *Ctx, b: []const u8, out: *Buf) !Reply {
         const len = wire.get64(e, 8);
         const f = wire.get32(e, 16);
         if (unlocking) {
-            if (f != proto.LockFlags.unlock) return st(Status.invalid_parameter);
+            // MS-SMB2 3.3.5.14.1: only SHARED or EXCLUSIVE is wrong on an
+            // unlock; FAIL_IMMEDIATELY may be ignored.
+            if (f & ~proto.LockFlags.fail_immediately != proto.LockFlags.unlock) return st(Status.invalid_parameter);
             const k = for (n.locks.items, 0..) |l, k| {
                 if (l.owner == o and l.off == off and l.len == len) break k;
             } else return st(Status.range_not_locked);
@@ -897,14 +899,13 @@ fn queryDirectory(ctx: *Ctx, msg: []const u8, b: []const u8, out: *Buf) !Reply {
         errdefer gpa.free(pattern);
         const listed = try vfs.listDir(gpa, o.fd);
         defer gpa.free(listed);
+        // The names move into `names` below; until then they are ours.
+        errdefer for (listed) |x| gpa.free(x);
         var names = try gpa.alloc([]u8, listed.len + 2);
         errdefer gpa.free(names);
         names[0] = try gpa.dupe(u8, ".");
-        names[1] = gpa.dupe(u8, "..") catch |e| {
-            gpa.free(names[0]);
-            for (listed) |x| gpa.free(x);
-            return e;
-        };
+        errdefer gpa.free(names[0]);
+        names[1] = try gpa.dupe(u8, "..");
         @memcpy(names[2..], listed);
         if (o.dir_names) |old| vfs.freeList(gpa, old);
         gpa.free(o.dir_pattern);
@@ -1835,7 +1836,9 @@ test "byte-range locks" {
     try testing.expectEqual(Status.success, try f.read(b.fid, 6, 4));
     try testing.expectEqual(Status.lock_not_granted, try f.lockRange(b.fid, 5, 1, proto.LockFlags.shared));
     try testing.expectEqual(Status.range_not_locked, try f.lockRange(b.fid, 2, 4, proto.LockFlags.unlock));
-    try testing.expectEqual(Status.success, try f.lockRange(a.fid, 2, 4, proto.LockFlags.unlock));
+    // FAIL_IMMEDIATELY on an unlock is ignored; SHARED is not.
+    try testing.expectEqual(Status.invalid_parameter, try f.lockRange(a.fid, 2, 4, proto.LockFlags.unlock | proto.LockFlags.shared));
+    try testing.expectEqual(Status.success, try f.lockRange(a.fid, 2, 4, proto.LockFlags.unlock | proto.LockFlags.fail_immediately));
     try testing.expectEqual(Status.success, try f.read(b.fid, 0, 4));
     // Closing a handle releases its locks.
     try testing.expectEqual(Status.success, try f.lockRange(a.fid, 0, 10, proto.LockFlags.shared));
