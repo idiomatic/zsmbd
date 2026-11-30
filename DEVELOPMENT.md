@@ -62,9 +62,10 @@ group. Bugs marked "reproduced" were run; the rest were read from code.
 
 #### Design
 
-* **Stringly typed:** `smbd_activity_json` (C hosts parse JSON to find
-  connection IDs for `smbd_kick`); `Server.writeActivity` carries the
-  web API's schema. Return an `Activity` snapshot; let `web/` serialize.
+* **Stringly typed:** `Server.writeActivity` carries the web API's
+  schema; return an `Activity` snapshot and let `web/` serialize it.
+  (`smbd_activity_json` stays JSON for C hosts, an accepted exception
+  noted in [AGENTS.md](AGENTS.md).)
 * **Boolean blindness:** `Location.users` plus `users_stdin`, and
   `db_given`, `db_none`, and `memory_only` in `main` (`Db.users_in` is
   an enum now); `--web`/`--both` compared as strings;
@@ -83,10 +84,6 @@ group. Bugs marked "reproduced" were run; the rest were read from code.
   listener if its self-connect fails); `Shutdown`'s raw thread and pipe
   (spins on a 0 read; no `CLOEXEC`); all of `vfs.zig`'s file I/O (no
   cancellation; `EINTR` handled unevenly).
-* **Dependencies:** `main`, `cli`, and `web` import `store/` directly,
-  and `control` imports it for `Kick`; AGENTS.md lists none of these
-  edges. State that the arrows are transitive, or move `Kick` and route
-  through the listed edges.
 * **Dead code:** `Open.fileIdMatches`, `Access.any_write`,
   `OpenMode.write`, the `*_ms` timestamps, unread `Negotiated` fields,
   `Pipe.bound`, `completeNotifies`'s `origin`,
@@ -103,13 +100,6 @@ group. Bugs marked "reproduced" were run; the rest were read from code.
 
 #### Documents
 
-* AGENTS.md: the flags sentence appears
-  twice; the admin-bootstrap condition is inexact (the code keys on an
-  in-memory store or `--users -`); the keep-current list omits
-  DEVELOPMENT.md and SECURITY.md; zsmbt also compiles `shared/wire.zig`
-  through `crypto.zig`; requirements only README states (SQLite 3.24,
-  glibc 2.34 and macOS 13 floors, `--version`); `zig build check` also
-  builds zsmbt and libsmbd, and CI also checks `x86_64-macos`.
 * ARCHITECTURE.md: control imports `store/` (§3 says std only);
   "zsmbd is its one user" (Humboldt embeds libsmbd); `handshake.zig`
   "not yet tried with real clients" and SECURITY.md "No real clients
