@@ -12,10 +12,13 @@
 //!     settings     reload the settings
 //!     web start [[ADDR:]PORT]   start the web console
 //!     web stop     stop the web console
+//!     list users   the users `serve` sees, ephemeral ones included
+//!     list shares  the shares likewise
 //!
 //!     ok N         done; N connections were dropped
 //!     msg TEXT     done; TEXT is for the person at the CLI
 //!     err TEXT     refused
+//!     list N       then N lines, as `user list` or `share list` prints them
 //!
 //! The server never trusts the line for what changed: it re-reads the store.
 //! This component imports nothing from `smb/`; `Hooks` are how `serve` wires
@@ -40,13 +43,22 @@ pub const Request = union(enum) {
     /// The address argument, if any.
     web_start: ?[]const u8,
     web_stop,
+    list: List,
 };
+
+/// What `list` asks for.
+pub const List = enum { users, shares };
+
+/// Longest `list` reply accepted, lines included.
+pub const max_list = 1024 * 1024;
 
 /// One request line, without its newline; null when it isn't a command.
 pub fn parse(line: []const u8) ?Request {
     const l = std.mem.trimEnd(u8, line, "\r");
     if (std.mem.eql(u8, l, "settings")) return .settings;
     if (std.mem.eql(u8, l, "web stop")) return .web_stop;
+    if (std.mem.eql(u8, l, "list users")) return .{ .list = .users };
+    if (std.mem.eql(u8, l, "list shares")) return .{ .list = .shares };
     if (std.mem.eql(u8, l, "web start")) return .{ .web_start = null };
     if (std.mem.startsWith(u8, l, "web start ")) {
         const arg = l[10..];
@@ -77,14 +89,18 @@ pub const Reply = union(enum) {
     /// Done, with a message for the person at the CLI.
     text: []const u8,
     err: []const u8,
+    /// Lines, each ending in a newline, owned by the caller of `handle`.
+    lines: []u8,
 };
 
-/// `ok N\n` or `err TEXT\n` in `buf`.
+/// `ok N\n`, `msg TEXT\n`, or `err TEXT\n` in `buf`; for `lines`, the
+/// `list N\n` line that comes before them.
 pub fn formatReply(buf: []u8, r: Reply) []const u8 {
     return switch (r) {
         .ok => |n| std.fmt.bufPrint(buf, "ok {d}\n", .{n}) catch "err reply\n",
         .text => |t| std.fmt.bufPrint(buf, "msg {s}\n", .{oneLine(t)}) catch "err reply\n",
         .err => |t| std.fmt.bufPrint(buf, "err {s}\n", .{t}) catch "err reply\n",
+        .lines => |l| std.fmt.bufPrint(buf, "list {d}\n", .{std.mem.count(u8, l, "\n")}) catch "err reply\n",
     };
 }
 
@@ -101,6 +117,13 @@ pub fn parseReply(line: []const u8) ?Reply {
     return null;
 }
 
+/// The count of a `list N` reply line.
+fn parseListHead(line: []const u8) ?usize {
+    const l = std.mem.trimEnd(u8, line, "\r\n");
+    if (!std.mem.startsWith(u8, l, "list ")) return null;
+    return std.fmt.parseInt(usize, l[5..], 10) catch null;
+}
+
 /// What `serve` does for each request; `ctx` is passed back. Each action
 /// returns how many connections it dropped.
 pub const Hooks = struct {
@@ -108,16 +131,22 @@ pub const Hooks = struct {
     share: *const fn (ctx: ?*anyopaque, name: []const u8, kick: Kick) usize,
     user: *const fn (ctx: ?*anyopaque, name: []const u8) usize,
     settings: *const fn (ctx: ?*anyopaque) void,
-    /// Starts (with an optional address) or stops the web console; the
-    /// reply text, if any, is written to `buf`.
-    web: *const fn (ctx: ?*anyopaque, start: bool, addr: ?[]const u8, buf: []u8) Reply,
+    /// Starts the web console (at an optional address); the reply text, if
+    /// any, is written to `buf`.
+    web_start: *const fn (ctx: ?*anyopaque, addr: ?[]const u8, buf: []u8) Reply,
+    web_stop: *const fn (ctx: ?*anyopaque, buf: []u8) Reply,
+    /// The users and the shares `serve` sees, as lines (allocated with
+    /// `gpa`).
+    users: *const fn (ctx: ?*anyopaque, gpa: Allocator) anyerror![]u8,
+    shares: *const fn (ctx: ?*anyopaque, gpa: Allocator) anyerror![]u8,
 };
 
 /// Room for the longest reply line.
 pub const reply_max = 320;
 
-/// Runs one request line against the hooks.
-pub fn handle(h: Hooks, line: []const u8, buf: []u8) Reply {
+/// Runs one request line against the hooks. `lines` replies are allocated
+/// with `gpa`, which the caller frees them with.
+pub fn handle(h: Hooks, gpa: Allocator, line: []const u8, buf: []u8) Reply {
     const req = parse(line) orelse return .{ .err = "unknown command" };
     return switch (req) {
         .share => |s| .{ .ok = h.share(h.ctx, s.name, s.kick) },
@@ -126,8 +155,12 @@ pub fn handle(h: Hooks, line: []const u8, buf: []u8) Reply {
             h.settings(h.ctx);
             break :blk .{ .ok = 0 };
         },
-        .web_start => |addr| h.web(h.ctx, true, addr, buf),
-        .web_stop => h.web(h.ctx, false, null, buf),
+        .web_start => |addr| h.web_start(h.ctx, addr, buf),
+        .web_stop => h.web_stop(h.ctx, buf),
+        .list => |what| .{ .lines = (switch (what) {
+            .users => h.users(h.ctx, gpa),
+            .shares => h.shares(h.ctx, gpa),
+        }) catch |e| return .{ .err = @errorName(e) } },
     };
 }
 
@@ -267,13 +300,15 @@ fn serveOne(l: *Listener, stream: net.Stream) void {
     var text: [reply_max]u8 = undefined;
     var r = stream.reader(l.io, &rbuf);
     const reply: Reply = if (r.interface.takeDelimiter('\n')) |maybe|
-        (if (maybe) |line| handle(l.hooks, line, &text) else Reply{ .err = "empty request" })
+        (if (maybe) |line| handle(l.hooks, l.gpa, line, &text) else Reply{ .err = "empty request" })
     else |_|
         Reply{ .err = "bad request" };
+    defer if (reply == .lines) l.gpa.free(reply.lines);
     var out: [reply_max + 8]u8 = undefined;
     var wbuf: [reply_max + 8]u8 = undefined;
     var w = stream.writer(l.io, &wbuf);
     w.interface.writeAll(formatReply(&out, reply)) catch return;
+    if (reply == .lines) w.interface.writeAll(reply.lines) catch return;
     w.interface.flush() catch {};
 }
 
@@ -322,7 +357,53 @@ pub fn notify(io: Io, path: []const u8, line: []const u8, buf: []u8) Result {
         .ok => |n| .{ .done = n },
         .text => |t| .{ .text = keep(buf, t) },
         .err => |t| .{ .refused = keep(buf, t) },
+        .lines => .{ .failed = "unreadable reply" },
     };
+}
+
+pub const ListResult = union(enum) {
+    /// The lines, each ending in a newline; the caller frees them.
+    lines: []u8,
+    /// No server is running (so nothing is ephemeral).
+    no_server,
+    denied,
+    /// Anything else, as text (static, or in the caller's buffer).
+    failed: []const u8,
+};
+
+/// Asks the server at `path` for its users or shares.
+pub fn fetchList(io: Io, gpa: Allocator, path: []const u8, what: List, buf: []u8) ListResult {
+    const ua = net.UnixAddress.init(path) catch return .{ .failed = "the control path is too long" };
+    const stream = ua.connect(io) catch |e| return switch (e) {
+        error.FileNotFound, error.ConnectionRefused, error.NotDir => .no_server,
+        error.AccessDenied, error.PermissionDenied => .denied,
+        else => .{ .failed = @errorName(e) },
+    };
+    defer stream.close(io);
+    const uid = peerUid(stream.socket.handle) orelse return .{ .failed = "could not tell who owns the control socket" };
+    if (uid != std.c.geteuid() and uid != 0) return .{ .failed = "the control socket belongs to another user; not asking it" };
+    setTimeouts(stream.socket.handle);
+    var wbuf: [32]u8 = undefined;
+    var w = stream.writer(io, &wbuf);
+    w.interface.print("list {s}\n", .{@tagName(what)}) catch return .{ .failed = "could not send" };
+    w.interface.flush() catch return .{ .failed = "could not send" };
+    var rbuf: [reply_max + 8]u8 = undefined;
+    var r = stream.reader(io, &rbuf);
+    const head = (r.interface.takeDelimiter('\n') catch return .{ .failed = "no reply (timed out?)" }) orelse return .{ .failed = "no reply" };
+    const count = parseListHead(head) orelse {
+        if (parseReply(head)) |reply| if (reply == .err) return .{ .failed = keep(buf, reply.err) };
+        return .{ .failed = "unreadable reply" };
+    };
+    var lines: std.ArrayList(u8) = .empty;
+    // Every return below but the last is a failure that drops the lines.
+    defer lines.deinit(gpa);
+    for (0..count) |_| {
+        const line = (r.interface.takeDelimiter('\n') catch return .{ .failed = "reply cut short" }) orelse return .{ .failed = "reply cut short" };
+        if (lines.items.len + line.len + 1 > max_list) return .{ .failed = "reply too long" };
+        lines.appendSlice(gpa, line) catch return .{ .failed = "out of memory" };
+        lines.append(gpa, '\n') catch return .{ .failed = "out of memory" };
+    }
+    return .{ .lines = lines.toOwnedSlice(gpa) catch return .{ .failed = "out of memory" } };
 }
 
 fn keep(buf: []u8, t: []const u8) []const u8 {
@@ -403,12 +484,20 @@ const Count = struct {
     fn settings(ctx: ?*anyopaque) void {
         from(ctx).reloads += 1;
     }
-    fn web(_: ?*anyopaque, start: bool, addr: ?[]const u8, buf: []u8) Reply {
-        if (!start) return .{ .text = "stopped" };
+    fn webStart(_: ?*anyopaque, addr: ?[]const u8, buf: []u8) Reply {
         return .{ .text = std.fmt.bufPrint(buf, "up on {s}", .{addr orelse "?"}) catch "?" };
     }
+    fn webStop(_: ?*anyopaque, _: []u8) Reply {
+        return .{ .text = "stopped" };
+    }
+    fn listUsers(_: ?*anyopaque, gpa: Allocator) anyerror![]u8 {
+        return gpa.dupe(u8, "hal\tsmb\nart\tweb\tephemeral\n");
+    }
+    fn listShares(_: ?*anyopaque, gpa: Allocator) anyerror![]u8 {
+        return gpa.dupe(u8, "");
+    }
     fn hooks(c: *Count) Hooks {
-        return .{ .ctx = c, .share = share, .user = user, .settings = settings, .web = web };
+        return .{ .ctx = c, .share = share, .user = user, .settings = settings, .web_start = webStart, .web_stop = webStop, .users = listUsers, .shares = listShares };
     }
 };
 
@@ -416,17 +505,17 @@ test "requests run the hooks" {
     var c: Count = .{};
     const h = c.hooks();
     var hb: [reply_max]u8 = undefined;
-    try testing.expectEqual(@as(usize, 2), handle(h, "share docs", &hb).ok);
+    try testing.expectEqual(@as(usize, 2), handle(h, testing.allocator, "share docs", &hb).ok);
     try testing.expectEqualStrings("docs", c.last[0..c.last_len]);
     try testing.expectEqual(Kick.none, c.kick);
-    try testing.expectEqual(@as(usize, 2), handle(h, "share-kick guests docs", &hb).ok);
+    try testing.expectEqual(@as(usize, 2), handle(h, testing.allocator, "share-kick guests docs", &hb).ok);
     try testing.expectEqual(Kick.guests, c.kick);
-    try testing.expectEqual(@as(usize, 1), handle(h, "user art", &hb).ok);
-    try testing.expectEqual(@as(usize, 0), handle(h, "settings", &hb).ok);
-    try testing.expectEqualStrings("unknown command", handle(h, "reboot", &hb).err);
-    try testing.expectEqualStrings("up on 127.0.0.1:9", handle(h, "web start 127.0.0.1:9", &hb).text);
-    try testing.expectEqualStrings("up on ?", handle(h, "web start", &hb).text);
-    try testing.expectEqualStrings("stopped", handle(h, "web stop", &hb).text);
+    try testing.expectEqual(@as(usize, 1), handle(h, testing.allocator, "user art", &hb).ok);
+    try testing.expectEqual(@as(usize, 0), handle(h, testing.allocator, "settings", &hb).ok);
+    try testing.expectEqualStrings("unknown command", handle(h, testing.allocator, "reboot", &hb).err);
+    try testing.expectEqualStrings("up on 127.0.0.1:9", handle(h, testing.allocator, "web start 127.0.0.1:9", &hb).text);
+    try testing.expectEqualStrings("up on ?", handle(h, testing.allocator, "web start", &hb).text);
+    try testing.expectEqualStrings("stopped", handle(h, testing.allocator, "web stop", &hb).text);
     try testing.expectEqual(@as(usize, 2), c.shares);
     try testing.expectEqual(@as(usize, 1), c.users);
     try testing.expectEqual(@as(usize, 1), c.reloads);
@@ -478,6 +567,12 @@ test "a client reaches a listening server; stale sockets are replaced" {
     try testing.expectEqual(@as(usize, 0), notify(testing.io, path, "settings", &nb).done);
     try testing.expect(notify(testing.io, path, "reboot", &nb) == .refused);
     try testing.expectEqualStrings("up on 8445", notify(testing.io, path, "web start 8445", &nb).text);
+    const users = fetchList(testing.io, testing.allocator, path, .users, &nb).lines;
+    defer testing.allocator.free(users);
+    try testing.expectEqualStrings("hal\tsmb\nart\tweb\tephemeral\n", users);
+    const shares = fetchList(testing.io, testing.allocator, path, .shares, &nb).lines;
+    defer testing.allocator.free(shares);
+    try testing.expectEqualStrings("", shares);
     try testing.expectEqualStrings("stopped", notify(testing.io, path, "web stop", &nb).text);
     try testing.expectEqual(@as(usize, 1), c.reloads);
 
@@ -505,10 +600,11 @@ test "fuzz: control requests and replies" {
             if (parse(in)) |req| switch (req) {
                 .share => |s| try testing.expect(s.name.len > 0 and s.name.len <= 128),
                 .user => |name| try testing.expect(name.len > 0 and name.len <= 128),
-                .settings, .web_stop => {},
+                .settings, .web_stop, .list => {},
                 .web_start => |a| if (a) |x| try testing.expect(x.len > 0 and x.len <= 64),
             };
             _ = parseReply(in);
+            _ = parseListHead(in);
         }
-    }.one, &.{ "share docs", "share-kick writable Team files", "user hal\r", "settings", "ok 12\n", "err nope" });
+    }.one, &.{ "share docs", "share-kick writable Team files", "user hal\r", "settings", "list users", "ok 12\n", "err nope", "list 3\n" });
 }

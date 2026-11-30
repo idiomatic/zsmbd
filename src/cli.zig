@@ -236,10 +236,10 @@ fn userCmd(c: *Cli) !void {
     const sub = try c.need();
     if (std.mem.eql(u8, sub, "list")) {
         if (c.next() != null) return error.Usage;
+        if (try listFromServe(c, .users)) return;
         const users = try c.db.listUsers(c.gpa);
         defer db_mod.freeUsers(c.gpa, users);
-        for (users) |u| try c.out.print("{s}\t{s}{s}\n", .{ u.name, auth.accessName(u.has_smb, u.has_web), if (u.ephemeral) "\tephemeral" else "" });
-        return;
+        return writeUsers(c.out, users);
     }
     // One LOGIN; `passwd` and `nopasswd` also take --web or --both, before
     // or after it.
@@ -313,14 +313,10 @@ fn shareCmd(c: *Cli) !void {
     const sub = try c.need();
     if (std.mem.eql(u8, sub, "list")) {
         if (c.next() != null) return error.Usage;
+        if (try listFromServe(c, .shares)) return;
         const shares = try c.db.listShares(c.gpa);
         defer db_mod.freeShares(c.gpa, shares);
-        for (shares) |s| {
-            try c.out.print("{s}\t{s}{s}{s}{s}", .{ s.name, s.path, if (s.read_only) "\tread-only" else "", if (s.guest_ok) "\tguest" else "", if (s.ephemeral) "\tephemeral" else "" });
-            if (s.comment.len > 0) try c.out.print("\t# {s}", .{s.comment});
-            try c.out.writeAll("\n");
-        }
-        return;
+        return writeShares(c.out, shares);
     }
     // `readwrite` and `guest` take --kick (before or after SHARE): once
     // the change is made, drop the clients still acting on the old rules.
@@ -365,6 +361,40 @@ fn shareCmd(c: *Cli) !void {
         try c.db.putShare(share);
     }
     tell(c, if (!kick) "share" else if (std.mem.eql(u8, sub, "guest")) "share-kick guests" else "share-kick writable", name);
+}
+
+/// One user per line: name, access, and `ephemeral` for one given to
+/// `serve` (only a running `serve` knows those).
+fn writeUsers(w: *Io.Writer, users: []const db_mod.User) !void {
+    for (users) |u| try w.print("{s}\t{s}{s}\n", .{ u.name, auth.accessName(u.has_smb, u.has_web), if (u.ephemeral) "\tephemeral" else "" });
+}
+
+/// One share per line: name, path, flags, and the comment.
+fn writeShares(w: *Io.Writer, shares: []const db_mod.Share) !void {
+    for (shares) |s| {
+        try w.print("{s}\t{s}{s}{s}{s}", .{ s.name, s.path, if (s.read_only) "\tread-only" else "", if (s.guest_ok) "\tguest" else "", if (s.ephemeral) "\tephemeral" else "" });
+        if (s.comment.len > 0) try w.print("\t# {s}", .{s.comment});
+        try w.writeAll("\n");
+    }
+}
+
+/// Prints the list of a running `serve` on this store, which includes its
+/// ephemeral entries (hiding the stored ones they shadow), and returns
+/// true; false when none answers, and the store's own list will do.
+fn listFromServe(c: *Cli, what: control.List) !bool {
+    const path = c.control orelse return false;
+    var buf: [control.reply_max]u8 = undefined;
+    switch (control.fetchList(c.io, c.gpa, path, what, &buf)) {
+        .lines => |l| {
+            defer c.gpa.free(l);
+            try c.out.writeAll(l);
+            return true;
+        },
+        .no_server => return false,
+        .denied => std.debug.print("zsmbd: warning: a running server wasn't asked (permission denied on {s}); its ephemeral entries aren't shown\n", .{path}),
+        .failed => |why| std.debug.print("zsmbd: warning: a running server wasn't asked ({s}); its ephemeral entries aren't shown\n", .{why}),
+    }
+    return false;
 }
 
 /// Tells a running `serve` on this store (through its control socket) about
@@ -515,7 +545,7 @@ fn serve(c: *Cli) !void {
 
     var control_socket: ?*control.Listener = null;
     if (c.control) |path| {
-        if (control.Listener.start(c.gpa, c.io, path, .{ .ctx = &sv, .share = ctlShare, .user = ctlUser, .settings = ctlSettings, .web = ctlWeb })) |l| {
+        if (control.Listener.start(c.gpa, c.io, path, .{ .ctx = &sv, .share = ctlShare, .user = ctlUser, .settings = ctlSettings, .web_start = ctlWebStart, .web_stop = ctlWebStop, .users = ctlUsers, .shares = ctlShares })) |l| {
             control_socket = l;
             std.log.info("zsmbd: control socket {s}", .{path});
         } else |e| std.log.warn("no control socket at {s}: {s}; CLI changes reach clients on their next connection", .{ path, @errorName(e) });
@@ -637,9 +667,30 @@ fn ctlSettings(ctx: ?*anyopaque) void {
 
 /// `web start [[ADDR:]PORT]` and `web stop`. Starting with no web login
 /// makes the ephemeral or stored `admin`, whose password goes in the reply.
-fn ctlWeb(ctx: ?*anyopaque, start: bool, arg: ?[]const u8, buf: []u8) control.Reply {
+fn ctlUsers(ctx: ?*anyopaque, gpa: Allocator) anyerror![]u8 {
+    const users = try serving(ctx).c.db.listUsers(gpa);
+    defer db_mod.freeUsers(gpa, users);
+    var out: Io.Writer.Allocating = .init(gpa);
+    errdefer out.deinit();
+    try writeUsers(&out.writer, users);
+    return out.toOwnedSlice();
+}
+
+fn ctlShares(ctx: ?*anyopaque, gpa: Allocator) anyerror![]u8 {
+    const shares = try serving(ctx).c.db.listShares(gpa);
+    defer db_mod.freeShares(gpa, shares);
+    var out: Io.Writer.Allocating = .init(gpa);
+    errdefer out.deinit();
+    try writeShares(&out.writer, shares);
+    return out.toOwnedSlice();
+}
+
+fn ctlWebStop(ctx: ?*anyopaque, _: []u8) control.Reply {
+    return .{ .text = if (serving(ctx).admin.stop()) "web console stopped" else "web console was not running" };
+}
+
+fn ctlWebStart(ctx: ?*anyopaque, arg: ?[]const u8, buf: []u8) control.Reply {
     const s = serving(ctx);
-    if (!start) return .{ .text = if (s.admin.stop()) "web console stopped" else "web console was not running" };
     if (s.admin.isRunning()) return .{ .err = "the web console is already running" };
     const addr = if (arg) |a|
         parseAddr(a, "127.0.0.1") catch return .{ .err = "expected [ADDR:]PORT" }

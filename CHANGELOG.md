@@ -6,6 +6,7 @@ the version lives in `build.zig.zon`, and each release is tagged `vX.Y.Z`.
 ## Unreleased
 
 ### Added
+- `user list` and `share list` show a running `serve`'s ephemeral users and shares (marked `ephemeral`, hiding the stored entries they shadow), through the control socket's new `list users` and `list shares`. Before, the CLI never saw them, and its `ephemeral` mark never printed.
 - `zsmbt` suites `create`, `readwrite`, `dir`, `info`, `rename`, and `lock`.
 - `zsmbt` suite `notify`: CHANGE_NOTIFY and CANCEL, checking that each pending notify gets exactly one final response.
 - `zsmbt` suite `copychunk`: server-side copies, including between two shares of one session, and `--share2`, the second share those tests need (`--server` makes one).

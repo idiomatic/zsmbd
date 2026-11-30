@@ -1217,7 +1217,7 @@ access that tightened (the rule of the previous section).
   a regular file at the path is never touched. The file is removed on a
   normal exit.
 - **What.** One request line per connection (at most 256 bytes, 2 s
-  timeouts), one reply line:
+  timeouts), one reply line (and, for `list`, the lines it counts):
 
   ```
   share NAME      -> ok N | err TEXT
@@ -1226,6 +1226,8 @@ access that tightened (the rule of the previous section).
   settings        -> ok 0 | err TEXT
   web start [[ADDR:]PORT] -> msg TEXT | err TEXT
   web stop        -> msg TEXT
+  list users      -> list N, then N lines
+  list shares     -> list N, then N lines
   ```
 
   `N` is the number of connections dropped. The request names what changed
@@ -1236,7 +1238,11 @@ access that tightened (the rule of the previous section).
   user's connections only if they lost their SMB password or were deleted.
   `web` starts or stops the console (`Admin.start`/`stop`; a new listener
   thread per start, `generation` ending old keep-alive connections); an
-  omitted address reuses `Admin.last_addr`. New verbs (a log level,
+  omitted address reuses `Admin.last_addr`. `list` replies with the lines
+  `user list` or `share list` would print from `serve`'s own store, which
+  holds its ephemeral entries, so the CLI shows them (marked `ephemeral`)
+  while a `serve` runs; the CLI checks that the socket is its user's or
+  root's before believing it. New verbs (a log level,
   shutdown) would be added to `parse` and `Hooks`.
 - **Lifetime.** The listener serves requests one at a time in an `std.Io`
   task. `Listener.stop` cancels it (after the request in progress), removes

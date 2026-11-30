@@ -73,7 +73,7 @@ group. Bugs marked "reproduced" were run; the rest were read from code.
   `Watch` rows told apart by `tree_id == 0`; `sign`/`encrypt` bools
   where a protection union fits; `openFile(create, excl, trunc)`;
   `client: bool` in NTLM key derivation; `is_write` in `lockConflict`.
-* **Control flags:** control `Hooks.web(start: bool)`; web
+* **Control flags:** web
   `changeUser(create, no_smb, no_web)`; `revokePasswords(smb, web)`;
   `warnGuestSigning(?name)`; `printUsage(?cmd)`; `files.closeAll` and
   `dropWatch` with null meaning all; `vfs.unlink(is_dir)`;
@@ -90,8 +90,7 @@ group. Bugs marked "reproduced" were run; the rest were read from code.
 * **Dead code:** `Open.fileIdMatches`, `Access.any_write`,
   `OpenMode.write`, the `*_ms` timestamps, unread `Negotiated` fields,
   `Pipe.bound`, `completeNotifies`'s `origin`,
-  `handshake.signingRequired`, the CLI's "ephemeral" list marks (the
-  CLI never sees ephemeral entries), `check_mod` duplicating `mod`.
+  `handshake.signingRequired`, `check_mod` duplicating `mod`.
 * **Long functions:** `files.create`, `files.rename`, and the
   `Result.sign`/`key`/`session` interplay in `walkChain` and `handle`.
 * Case folding is ASCII only (`é` and `É` differ).
@@ -111,8 +110,7 @@ group. Bugs marked "reproduced" were run; the rest were read from code.
   call them read-only; stale comments in
   [store.zig](src/store/store.zig) and
   [store/ephemeral.zig](src/store/ephemeral.zig) say the same.
-* AGENTS.md: "`user list` and `share list` mark ephemeral entries"
-  contradicts "The CLI can't reach them"; the flags sentence appears
+* AGENTS.md: the flags sentence appears
   twice; the admin-bootstrap condition is inexact (the code keys on an
   in-memory store or `--users -`); the keep-current list omits
   DEVELOPMENT.md and SECURITY.md; zsmbt also compiles `shared/wire.zig`
