@@ -223,10 +223,20 @@ pub const Server = struct {
         try srv.group.concurrent(srv.io, acceptLoop, .{ srv, listener });
     }
 
+    const accept_backoff_ms = 100;
+
     fn acceptLoop(srv: *Server, listener: *Io.net.Server) void {
         while (true) {
             const stream = listener.accept(srv.io) catch |e| switch (e) {
                 error.Canceled, error.SocketNotListening => return,
+                // These persist while the listener stays readable, so
+                // retrying at once would spin; wait for descriptors or
+                // memory to come back.
+                error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded, error.SystemResources, error.NetworkDown => {
+                    srv.logAt(.warn, 0, "smb", "accept: {s}; retrying in {d} ms", .{ @errorName(e), accept_backoff_ms });
+                    srv.io.sleep(.fromMilliseconds(accept_backoff_ms), .awake) catch return;
+                    continue;
+                },
                 else => {
                     srv.logAt(.warn, 0, "smb", "accept: {s}", .{@errorName(e)});
                     continue;

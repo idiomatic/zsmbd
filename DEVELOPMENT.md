@@ -148,8 +148,6 @@ group. Bugs marked "reproduced" were run; the rest were read from code.
   `foo`, and renaming `foo` while `FOO/x` is open passes the
   open-beneath check and leaves that node's path stale. Key both on
   `(dev, ino)`, or canonicalize the spelling.
-* **Medium.** The accept loop spins on `EMFILE`/`ENFILE`; back off
-  through `io`.
 * **Low.** An encrypted CHANGE_NOTIFY's completion goes out unsealed on
   a session that doesn't require encryption (MS-SMB2 3.3.4.1.4).
 * **Low.** TREE_CONNECT leaks the resolved root when the share path is
