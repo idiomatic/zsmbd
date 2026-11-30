@@ -339,8 +339,8 @@ paste into an existing line.
 
 ## Security
 
-- NT hashes are password-equivalent. zsmbd writes the users file with mode
-  0600 and warns when others can read it; protect the database the same way.
+- NT hashes are password-equivalent. zsmbd writes the users file, and creates
+  a new database, with mode 0600, and warns when others can read either.
 - The web console listens on localhost by default and has no TLS. To reach it
   remotely, use an SSH tunnel (`ssh -L 8445:127.0.0.1:8445 HOST`) or a TLS
   proxy.

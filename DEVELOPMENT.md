@@ -82,10 +82,6 @@ group. Bugs marked "reproduced" were run; the rest were read from code.
 
 #### Security: host
 
-* **High.** The SQLite database (NT hashes, argon2id hashes) is created
-  with the umask, typically 0644, and never narrowed
-  ([sqlite.zig](src/store/sqlite.zig) `open`). Create it 0600, `fchmod`
-  it and its `-wal` and `-shm`, and warn as `checkPrivate` does.
 * **Medium.** Web sessions survive `user passwd --web`, hand edits of
   the users file, and CLI changes that miss the socket; expiry slides.
   Remember the web hash in the session and check it in `sessionUser`.
@@ -120,8 +116,8 @@ group. Bugs marked "reproduced" were run; the rest were read from code.
   whole process ([control.zig](src/control/control.zig)).
 * **Info.** `x86_64_v2+aes+avx` releases SIGILL on AVX-less NAS CPUs
   (Goldmont); `--web 0.0.0.0` doesn't warn that it is plain HTTP;
-  [SECURITY.md](SECURITY.md) overstates the database mode, session
-  ending, and the login delay.
+  [SECURITY.md](SECURITY.md) overstates session ending and the login
+  delay.
 
 #### Bugs: host
 

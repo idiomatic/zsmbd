@@ -2,6 +2,7 @@
 //! Callers serialize access (Db.mutex); SQLite's full mutex is a backstop.
 
 const std = @import("std");
+const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const types = @import("types.zig");
 const Error = types.Error;
@@ -92,7 +93,11 @@ pub const Sqlite = struct {
         \\  guest_ok INTEGER NOT NULL DEFAULT 0);
     ;
 
-    pub fn open(path: [:0]const u8) Error!Sqlite {
+    /// The database holds NT hashes, which are password-equivalent, so a new
+    /// one is created 0600 (SQLite gives its journal the same mode), and an
+    /// existing one that others can read gets a warning.
+    pub fn open(io: Io, path: [:0]const u8) Error!Sqlite {
+        if (!std.mem.eql(u8, path, ":memory:") and path.len > 0) private(io, path);
         var h: ?*sqlite3 = null;
         if (sqlite3_open_v2(path, &h, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, null) != SQLITE_OK) {
             if (h) |x| _ = sqlite3_close_v2(x);
@@ -105,6 +110,17 @@ pub const Sqlite = struct {
             return error.Sqlite;
         }
         return db;
+    }
+
+    fn private(io: Io, path: []const u8) void {
+        const cwd = Io.Dir.cwd();
+        if (cwd.createFile(io, path, .{ .exclusive = true, .permissions = .fromMode(0o600) })) |f| {
+            f.close(io);
+            return;
+        } else |e| if (e != error.PathAlreadyExists) return; // SQLite reports it
+        const st = cwd.statFile(io, path, .{}) catch return;
+        if (@hasDecl(Io.File.Permissions, "toMode") and st.permissions.toMode() & 0o077 != 0)
+            std.log.warn("{s} is readable by other users; it holds password hashes (chmod 600)", .{path});
     }
 
     pub fn close(db: *Sqlite) void {
@@ -247,3 +263,17 @@ pub const Sqlite = struct {
         return try db.execArgs("DELETE FROM shares WHERE name=?", .{name}) > 0;
     }
 };
+
+test "a new database is private to its owner" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const p = try @import("textfile.zig").tmpPath(&tmp, &buf, "zsmbd.db");
+    var zbuf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&zbuf, "{s}", .{p}, 0);
+    var db = try Sqlite.open(testing.io, path);
+    db.close();
+    const st = try tmp.dir.statFile(testing.io, "zsmbd.db", .{});
+    try testing.expectEqual(@as(std.posix.mode_t, 0o600), st.permissions.toMode() & 0o777);
+}

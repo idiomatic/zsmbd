@@ -65,7 +65,7 @@ pub const Db = struct {
         errdefer d.close();
         // With `--users -` the users are ephemeral, so the layer holds them.
         if (loc.users_stdin) d.ephemeral = try ephemeral.Ephemeral.create(gpa);
-        if (loc.usesSqlite()) d.sqlite = try Sqlite.open(loc.db orelse return error.Store);
+        if (loc.usesSqlite()) d.sqlite = try Sqlite.open(io, loc.db orelse return error.Store);
         if (loc.config) |p| d.conf = try textconf.Conf.open(gpa, io, p);
         if (loc.users) |p| d.users = try textusers.Users.open(gpa, io, p);
         return d;
@@ -73,7 +73,7 @@ pub const Db = struct {
 
     /// Everything in one SQLite database (tests use ":memory:").
     pub fn open(io: Io, path: [:0]const u8) Error!Db {
-        return .{ .sqlite = try Sqlite.open(path), .io = io };
+        return .{ .sqlite = try Sqlite.open(io, path), .io = io };
     }
 
     pub fn close(db: *Db) void {

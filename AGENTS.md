@@ -35,7 +35,7 @@
 * Users have an SMB password (NT hash), a web password (argon2id), both (optional), or neither; each opens one service. No role is stored; smb, web, both, and none are display names only.
 * Users with both passwords should keep them separate and get a hygiene warning on every change, and a stronger one when the two passwords match.
 * Password strength is reported, never enforced; only empty passwords are refused.
-* NT hashes are password-equivalent: the users file is written with mode 0600, and zsmbd warns when others can read it.
+* NT hashes are password-equivalent: the users file is written, and a new database created, with mode 0600, and zsmbd warns when others can read either.
 * Plain-text files: the config file is `key = value` settings, then a `[name]` share section per share with `path`, `comment`, `read_only`, and `guest_ok`; the users file is one `name:nt_hash:web_hash` line per user, a blank hash disabling that service. `#` and `;` start whole-line comments, which zsmbd's edits keep. Hand edits apply without a restart (settings excepted); a file that doesn't parse is reported with its line number.
 * SMB passwords cross the network only from the CLI (stdin) or the web console, which hashes them in the browser with WebAssembly and falls back to server hashing.
 * CLI commands: `serve`, `user` (`list`, `add`, `passwd`, `nopasswd`, `del`), `share` (`list`, `add`, `comment`, `readonly`, `readwrite [--kick]`, `guest [--kick]`, `noguest`, `del`), `web start|stop`, `get`, `set`, `hash`, `help`; `--web` or `--both` selects the password a `user` or `hash` command acts on (flags before or after LOGIN; `user add` sets none). Each command's synopsis is in [README.md](README.md).
