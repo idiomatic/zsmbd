@@ -30,18 +30,12 @@ group. Bugs marked "reproduced" were run; the rest were read from code.
 
 #### Security: SMB
 
-* **Low.** No per-address connection cap: one host can take all 1024
-  connections, sending a frame every minute to keep each before signing
-  in, and in-progress sessions never expire.
 * **Low–medium.** `Node.path` is the last opener's path
   ([server.zig](src/smb/server.zig) `getNode`), and delete-on-close,
   rename, `setTimesPath`, `chmodPath`, and `statOpen` use it: with hard
   links or bind mounts shared between shares, a client acts on the
   other share's path (even a read-only one). Keep the path per open, or
   check it is under the tree's root.
-* **Low.** CPU amplification for signed-in users: `wildcardMatch` with
-  a 1 KiB pattern over a large directory; `findCaseless` lists the
-  directory on every miss.
 * **Info.** Random (not counter) AES nonces; keys copied into `Notify`
   and NTLM intermediates on the stack aren't zeroed; SET_INFO's
   BufferLength isn't charged credits; a CANCEL naming an unknown session

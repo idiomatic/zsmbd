@@ -699,8 +699,8 @@ chains, credits, ECHO, LOGOFF, TREE_DISCONNECT, CANCEL, and dispatch to
 `files.zig`; NEGOTIATE, SESSION_SETUP, and TREE_CONNECT are in `handshake.zig`. Anything
 before NEGOTIATE, a second NEGOTIATE, or a NEGOTIATE inside a compound
 closes the connection. Before any sign-in a client can hold little: at most
-1024 connections in all (`Server.max_connections`; more are closed at
-once), a frame buffer that grows only as the payload arrives (at most twice
+1024 connections in all (`Server.max_connections`) and 256 from one
+address (`max_host_connections`; more are closed at once), a frame buffer that grows only as the payload arrives (at most twice
 what was sent), at most 64 sessions per connection, and per in-progress
 session at most 1 KiB each of NTLM NEGOTIATE and SPNEGO mechTypes, kept for
 the MICs. Until a session signs in (or a guest reaches a share), each frame

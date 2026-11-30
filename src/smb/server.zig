@@ -87,6 +87,14 @@ const Watch = struct {
     since_ms: i64,
 };
 
+/// Whether two peers are the same host (the port aside).
+fn sameHost(a: Io.net.IpAddress, b: Io.net.IpAddress) bool {
+    return switch (a) {
+        .ip4 => |x| b == .ip4 and std.mem.eql(u8, &x.bytes, &b.ip4.bytes),
+        .ip6 => |x| b == .ip6 and std.mem.eql(u8, &x.bytes, &b.ip6.bytes),
+    };
+}
+
 /// `s` made safe to log: client-chosen names (user, workstation) could hold
 /// newlines or terminal escapes that forge log lines, so control characters
 /// become `?`; and a message cut at the buffer's end loses its partial last
@@ -147,6 +155,8 @@ pub const Server = struct {
     stopping: bool = false,
     /// `max_connections`, lowered by tests.
     conn_limit: usize = max_connections,
+    /// `max_host_connections`, lowered by tests.
+    host_conn_limit: usize = max_host_connections,
     /// How long a failed logon (a wrong password or unknown user) waits
     /// before its answer (shortened by tests).
     logon_delay: Io.Duration = .fromMilliseconds(500),
@@ -266,6 +276,9 @@ pub const Server = struct {
     /// Each connection is a task with its own buffers, so their number is
     /// capped; a client past it is refused at once.
     pub const max_connections = 1024;
+    /// Connections from one address, so one host can't take them all. A
+    /// client uses one or two; NAT or a VM host can put many behind one.
+    pub const max_host_connections = 256;
 
     fn acceptLoop(srv: *Server, listener: *Io.net.Server) void {
         var last_refusal_ms: i64 = std.math.minInt(i64) / 2;
@@ -313,6 +326,11 @@ pub const Server = struct {
         defer srv.unlock();
         if (srv.stopping) return error.Stopped;
         if (srv.conns.items.len >= srv.conn_limit) return error.TooManyConnections;
+        var same_host: usize = 0;
+        for (srv.conns.items) |x| {
+            if (sameHost(x.stream.socket.address, stream.socket.address)) same_host += 1;
+        }
+        if (same_host >= srv.host_conn_limit) return error.TooManyConnections;
         try srv.conns.append(srv.gpa, c);
         errdefer _ = srv.conns.pop();
         try srv.group.concurrent(srv.io, conn_mod.serve, .{c});
@@ -728,7 +746,17 @@ test "stop ends a host-adopted connection's task" {
     const client = try listener.socket.address.connect(io, .{ .mode = .stream });
     defer client.close(io);
     try srv.adopt(try listener.accept(io));
-    // Past the limit, a client is refused and its socket left to the host.
+    // Past a limit, a client is refused and its socket left to the host:
+    // one from the same address, then one at all.
+    srv.host_conn_limit = 1;
+    {
+        const again = try listener.socket.address.connect(io, .{ .mode = .stream });
+        defer again.close(io);
+        const refused = try listener.accept(io);
+        defer refused.close(io);
+        try testing.expectError(error.TooManyConnections, srv.adopt(refused));
+    }
+    srv.host_conn_limit = Server.max_host_connections;
     srv.conn_limit = 1;
     const extra = try listener.socket.address.connect(io, .{ .mode = .stream });
     defer extra.close(io);

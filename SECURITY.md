@@ -9,7 +9,7 @@ issue.
 
 | # | Boundary | Attacker | Guarded by | Tests |
 |---|---|---|---|---|
-| 1 | SMB requests from the network | anyone who can reach port 445 | `wire.slice` (bounds-checked reads; `error.Malformed`), `files.dispatch`; at most 1024 connections; 60 s to send each frame before signing in, to finish a frame, and to take a write; frame buffers grow as the payload arrives; NTLM NEGOTIATE and mechTypes at most 1 KiB | `files.zig`: unit tests, `fuzz: file commands`; `readFrame grows its buffer as the payload arrives`, `a client that never signs in is dropped after the timeout`, `stop ends a host-adopted connection's task`, `an oversized NEGOTIATE is refused rather than kept` |
+| 1 | SMB requests from the network | anyone who can reach port 445 | `wire.slice` (bounds-checked reads; `error.Malformed`), `files.dispatch`; at most 1024 connections, 256 from one address; 60 s to send each frame before signing in, to finish a frame, and to take a write; frame buffers grow as the payload arrives; NTLM NEGOTIATE and mechTypes at most 1 KiB | `files.zig`: unit tests, `fuzz: file commands`; `readFrame grows its buffer as the payload arrives`, `a client that never signs in is dropped after the timeout`, `stop ends a host-adopted connection's task`, `an oversized NEGOTIATE is refused rather than kept` |
 | 2 | Client paths → host paths | authenticated SMB users | `vfs.normalize` (rejects `..`, `:`, control and Windows-illegal characters), `vfs.resolve` (symlinks only inside the share root) | `vfs.zig`: `normalize`, `fuzz: normalize`; `files.zig`: `names that leave the share are refused` |
 | 3 | Client wildcard patterns | authenticated SMB users | `vfs.wildcardMatch`: linear-time table, input capped at 1024 bytes | `fuzz: wildcardMatch agrees with the reference matcher`, `wildcardMatch is fast on backtracking patterns` |
 | 4 | Client offsets and sizes | authenticated SMB users | `vfs.checkRange` (≤ `maxInt(i64)` before any `off_t` cast); READ and WRITE ≤ 4 MiB; copy chunk limits | `client offsets beyond off_t are refused, not trapped`, `fuzz: file commands` |
@@ -66,6 +66,14 @@ Fuzzing found, and these were fixed:
   in a `[global]` section.
 
 ## Known gaps
+
+- **Directory work for signed-in users.** A wildcard pattern of up to 1024
+  bytes costs its length times each name's per entry, and a lookup that
+  misses lists the directory to try other spellings (`findCaseless`). Both
+  are linear and need a session; a cache would trade memory for them.
+- **In-progress sessions don't expire.** A connection keeps up to 64, each
+  holding at most 2 KiB, while it sends a frame a minute; the connection
+  caps bound the total.
 
 - **No TLS on the admin server.** It listens on 127.0.0.1 by default; NT
   hashes and session cookies cross plain HTTP otherwise.
