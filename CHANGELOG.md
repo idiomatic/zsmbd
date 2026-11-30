@@ -3,7 +3,7 @@
 All notable changes to zsmbd. Versions follow [Semantic Versioning](https://semver.org/);
 the version lives in [build.zig.zon](build.zig.zon), and each release is tagged `vX.Y.Z`.
 
-## Unreleased
+## 0.3.0 (2026-11-30)
 
 ### Added
 - `user list` and `share list` show a running `serve`'s ephemeral users and shares, marked `ephemeral` and hiding the stored entries they shadow (control socket: `list users`, `list shares`).

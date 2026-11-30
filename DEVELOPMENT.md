@@ -314,7 +314,7 @@ copy went through the Mac. The `AAPL` prototype waits until macOS sends
 
 * Confirm the tap decodes create contexts: `MxAc` and `QFid`, which
   zsmbd answers, should appear; if not, "no `AAPL`" is unverified.
-* Run a zsmbd release after 0.2.2 (with `8d38c66`: CANCEL, `QFid`, and
+* Run zsmbd 0.3.0 or later (with `8d38c66`: CANCEL, `QFid`, and
   `STATUS_NOT_SAME_DEVICE`), and record the version.
 
 Oddities from the first run, each needing evidence before zsmbd acts:
@@ -344,8 +344,8 @@ in `8d38c66` and guarded by `zsmbt`'s `notify` suite; CLOSE,
 TREE_DISCONNECT, LOGOFF, and connection loss already completed pending
 notifies, and every request of a compound is answered.
 
-To close it: Humboldt reruns the single-share scenario on a release
-after 0.2.2, its tap listing requests with no final response. If
+To close it: Humboldt reruns the single-share scenario on zsmbd
+0.3.0 or later, its tap listing requests with no final response. If
 `umount` still hangs, that list names the request; make it a `zsmbt`
 test. Not yet ruled out: a request blocked in a syscall on a file
 system the guest is unmounting.
