@@ -14,6 +14,7 @@ the version lives in `build.zig.zon`, and each release is tagged `vX.Y.Z`.
 - The web console's WebAssembly NT hasher is built ReleaseSafe (stripped, 11 KB instead of 6 KB), so a failed safety check traps instead of being undefined behavior; the page then drops it and has the server hash the password.
 
 ### Fixed
+- A `--config` or `--users` file that doesn't parse crashed zsmbd at startup with a double free (undefined behavior in release builds) instead of reporting the bad line and exiting 1.
 - The web console's Read-only and Allow guests switches always failed ("kick must be ...") unless the user agreed to disconnect clients: the page sent `kick: ""`, which the API refused. The page now sends `"none"`, and the API takes a missing `kick` as `"none"` too. Broken since 0.2.0.
 - An anonymous client could pin a CPU and grow memory without limit through the `srvsvc` pipe: each PDU was removed from the front of the input (copying the rest), and every response was queued with no cap, so 4 MiB of 16-byte PDUs cost about 5×10¹¹ bytes of copying. The input is now parsed in one pass, requests are refused before a bind and once 256 KiB of responses wait unread.
 - A new SQLite database, which holds NT hashes (password-equivalent), was created with the umask's mode, usually readable by every local user. zsmbd now creates it with mode 0600 (SQLite gives its journal the same mode) and warns when an existing one is readable by others, as it does for the users file.

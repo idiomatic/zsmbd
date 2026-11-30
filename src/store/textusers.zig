@@ -34,8 +34,11 @@ pub const Users = struct {
 
     pub fn open(gpa: Allocator, io: Io, path: []const u8) Error!*Users {
         const u = try gpa.create(Users);
-        errdefer gpa.destroy(u);
-        u.* = .{ .file = try File.open(gpa, io, path) };
+        // Once `file` is open, `close` frees `u` too.
+        u.* = .{ .file = File.open(gpa, io, path) catch |e| {
+            gpa.destroy(u);
+            return e;
+        } };
         errdefer u.close();
         try u.refresh();
         if (u.file.broken) return error.Store;
@@ -305,4 +308,16 @@ test "fuzz: users file parsing" {
             for (users.items) |u| try testing.expect(u.name.len > 0);
         }
     }.one, &.{ "# h\nhal:00112233445566778899aabbccddeeff:\nadmin::$argon2id$x\n", "art:00112233445566778899AABBCCDDEEFF:$a\n" });
+}
+
+test "a file that doesn't parse fails to open" {
+    // Its errors are logged as warnings, which here are expected.
+    const saved = std.testing.log_level;
+    std.testing.log_level = .err;
+    defer std.testing.log_level = saved;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "users", .data = "hal:nothex:\n" });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    try testing.expectError(error.Store, Users.open(testing.allocator, testing.io, try tmpPath(&tmp, &buf, "users")));
 }

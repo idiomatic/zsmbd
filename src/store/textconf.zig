@@ -35,8 +35,11 @@ pub const Conf = struct {
 
     pub fn open(gpa: Allocator, io: Io, path: []const u8) Error!*Conf {
         const c = try gpa.create(Conf);
-        errdefer gpa.destroy(c);
-        c.* = .{ .file = try File.open(gpa, io, path) };
+        // Once `file` is open, `close` frees `c` too.
+        c.* = .{ .file = File.open(gpa, io, path) catch |e| {
+            gpa.destroy(c);
+            return e;
+        } };
         errdefer c.close();
         try c.refresh();
         if (c.file.broken) return error.Store;
@@ -500,4 +503,16 @@ test "fuzz: configuration parsing and editing" {
             try testing.expectEqualStrings("PERIHELION", wg);
         }
     }.one, &.{ "# c\nworkgroup = HOME\n\n[data]\npath = /srv\nread_only = yes\n", "[global]\nserver_name=X\n[hal]\npath=/a\ncomment = c\n", "a=b\n[x]\npath=/\n" });
+}
+
+test "a file that doesn't parse fails to open" {
+    // Its errors are logged as warnings, which here are expected.
+    const saved = std.testing.log_level;
+    std.testing.log_level = .err;
+    defer std.testing.log_level = saved;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "zsmbd.conf", .data = "not a setting\n" });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    try testing.expectError(error.Store, Conf.open(testing.allocator, testing.io, try tmpPath(&tmp, &buf, "zsmbd.conf")));
 }

@@ -114,11 +114,6 @@ group. Bugs marked "reproduced" were run; the rest were read from code.
 
 #### Bugs: host
 
-* **High, reproduced.** A config or users file that doesn't parse
-  crashes with a double free: `open` in
-  [textconf.zig](src/store/textconf.zig) and
-  [textusers.zig](src/store/textusers.zig) has `errdefer gpa.destroy`
-  and `errdefer close()`, which destroys too.
 * **Medium, reproduced.** With `--config`, a share named `global` (any
   case) or with surrounding spaces panics `putShare`
   (`ed.section(name).?`), from the CLI or any web login. Refuse such
@@ -235,7 +230,7 @@ group. Bugs marked "reproduced" were run; the rest were read from code.
 
 #### Tests
 
-* Nothing exercises the HTTP API, a malformed text file at startup,
+* Nothing exercises the HTTP API over a socket,
   `--config` share-name edge cases, a share path that is a file,
   allocation failure in `dispatch`, a second handle across a rename,
   case-variant notifies, or `adopt` racing `stop`.
