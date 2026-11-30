@@ -30,13 +30,6 @@ group. Bugs marked "reproduced" were run; the rest were read from code.
 
 #### Security: SMB
 
-* **High.** srvsvc pipe: [rpc.zig](src/smb/rpc.zig) `Pipe.write`
-  removes each PDU from the front of `in` (a memmove of the rest), and
-  queues every response in `out` with no cap. An anonymous session
-  (allowed with signing required, for `IPC$`) writing 4 MiB of 16-byte
-  PDUs costs ~5×10¹¹ bytes of copying; never reading grows `out`
-  without bound. Parse with a cursor and compact once; cap `out` and
-  stop accepting input until it drains; refuse requests before a bind.
 * **Medium.** A watcher that stops reading blocks everyone who changes
   its directory: `dirChanged` → `sendAsync` → `writeFrame` writes the
   completion from the changer's thread under the watcher's

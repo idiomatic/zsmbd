@@ -45,6 +45,10 @@ const btfn_prefix = [_]u8{ 0x2c, 0x1c, 0xb7, 0x6c, 0x12, 0x98, 0x40, 0x45 };
 /// Largest reassembled request stub; srvsvc requests are a few hundred bytes.
 const max_request_stub = 64 * 1024;
 
+/// Unread response bytes beyond which further requests are refused. A
+/// client waits for each response, so only a flood reaches it.
+const max_backlog = 256 * 1024;
+
 pub const Pipe = struct {
     gpa: Allocator,
     /// Bytes received from the client not yet forming a complete PDU.
@@ -67,17 +71,24 @@ pub const Pipe = struct {
     }
 
     /// Feed bytes written by the client; complete PDUs are processed and
-    /// their responses queued for `read`.
+    /// their responses queued for `read`. A client that writes more
+    /// requests while `max_backlog` response bytes wait unread is refused,
+    /// and the rest of its input dropped, so the queue stays bounded.
     pub fn write(p: *Pipe, data: []const u8, shares: []const ShareEntry) !void {
         try p.in.appendSlice(p.gpa, data);
-        while (p.in.items.len >= 16) {
-            const frag_len = wire.get16(p.in.items, 8);
-            // A rejected PDU is dropped, so the next write starts clean.
-            errdefer p.in.clearRetainingCapacity();
+        // A rejected PDU drops all input, so the next write starts clean.
+        errdefer p.in.clearRetainingCapacity();
+        // Walk with a cursor and compact once: removing each PDU from the
+        // front would copy the rest of the input every time.
+        var at: usize = 0;
+        defer p.in.replaceRangeAssumeCapacity(0, at, &.{});
+        while (p.in.items.len - at >= 16) {
+            const frag_len = wire.get16(p.in.items, at + 8);
             if (frag_len < 16) return error.Malformed;
-            if (p.in.items.len < frag_len) break;
-            try p.handlePdu(p.in.items[0..frag_len], shares);
-            p.in.replaceRangeAssumeCapacity(0, frag_len, &.{});
+            if (p.in.items.len - at < frag_len) break;
+            if (p.out.items.len >= max_backlog) return error.Malformed;
+            try p.handlePdu(p.in.items[at..][0..frag_len], shares);
+            at += frag_len;
         }
     }
 
@@ -101,7 +112,7 @@ pub const Pipe = struct {
         switch (ptype) {
             PType.bind, PType.alter_context => try p.bind(pdu, call_id, ptype),
             PType.request => {
-                if (pdu.len < 24) return error.Malformed;
+                if (pdu.len < 24 or !p.bound) return error.Malformed;
                 const auth_len = wire.get16(pdu, 10);
                 const trailer: usize = if (auth_len > 0) @as(usize, auth_len) + 8 else 0;
                 if (trailer > pdu.len - 24) return error.Malformed;
@@ -542,4 +553,31 @@ test "fuzz: DCE/RPC pipe" {
             while (p.read(&buf) > 0) {}
         }
     }.one, &.{ bind, req.items() });
+}
+
+test "a flood of PDUs is refused once responses back up" {
+    const gpa = std.testing.allocator;
+    var p = Pipe.init(gpa);
+    defer p.deinit();
+    const shares = [_]ShareEntry{};
+    // A request before any bind is refused.
+    var req: [24]u8 = @splat(0);
+    @memcpy(req[0..5], &[_]u8{ 5, 0, PType.request, pfc_first | pfc_last, 0x10 });
+    wire.put16(&req, 8, 24);
+    try std.testing.expectError(error.Malformed, p.write(&req, &shares));
+    try std.testing.expectEqual(@as(usize, 0), p.pending());
+
+    // 4 MiB of 16-byte PDUs of an unknown type, each answered by a fault.
+    const n = 4 * 1024 * 1024 / 16;
+    const flood = try gpa.alloc(u8, n * 16);
+    defer gpa.free(flood);
+    for (0..n) |i| {
+        const pdu = flood[i * 16 ..][0..16];
+        pdu.* = @splat(0);
+        @memcpy(pdu[0..5], &[_]u8{ 5, 0, 0x63, 0, 0x10 });
+        wire.put16(pdu, 8, 16);
+    }
+    try std.testing.expectError(error.Malformed, p.write(flood, &shares));
+    try std.testing.expect(p.pending() >= max_backlog and p.pending() < max_backlog + 64);
+    try std.testing.expectEqual(@as(usize, 0), p.in.items.len);
 }

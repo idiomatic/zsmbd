@@ -1019,7 +1019,11 @@ IOCTL) feeds client bytes in; complete PDUs are processed; READ drains queued
 responses. It implements BIND and ALTER_CONTEXT (NDR transfer syntax, with
 bind-time feature negotiation acknowledged), request fragment reassembly, and
 two operations: `NetrShareEnum` (levels 0 and 1) and `NetrShareGetInfo`.
-Anything else returns an RPC fault. The share list is passed in by the caller
+Anything else returns an RPC fault, and a request before a bind is
+refused. Input is parsed in one pass, and once 256 KiB of responses wait
+unread, further requests are refused and the rest of the input dropped, so
+a flood of tiny PDUs costs neither quadratic copying nor unbounded memory.
+The share list is passed in by the caller
 for each call, so the pipe never touches the database itself. The other pipes
 clients probe (`lsarpc`, `samr`, `wkssvc`) are refused at CREATE with
 `STATUS_OBJECT_NAME_NOT_FOUND`, which they handle.
