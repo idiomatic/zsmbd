@@ -814,3 +814,76 @@ test "a console connection that stalls is closed" {
     var r = s.reader(io, &buf);
     try std.testing.expectError(error.EndOfStream, r.interface.takeByte());
 }
+
+test "the API answers over a socket: sign-in, then a share change without a kick" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var db = try Db.open(io, ":memory:");
+    defer db.close();
+    try auth.addUser(io, &db, "hal");
+    _ = try auth.grantPasswords(gpa, io, &db, "hal", .{ .web = "perihelion-pw" });
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const share_path = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+    var a: Admin = .{ .gpa = gpa, .io = io, .db = &db };
+    defer a.sessions.deinit(gpa);
+    defer a.clearSessionsLocked();
+    var listener = try (try net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{});
+    defer listener.deinit(io);
+    const s = try listener.socket.address.connect(io, .{ .mode = .stream });
+    defer s.close(io);
+    a.conns.store(1, .release);
+    const t = try std.Thread.spawn(.{}, Admin.connMain, .{ &a, try listener.accept(io) });
+    defer t.join();
+    var wbuf: [1024]u8 = undefined;
+    var w = s.writer(io, &wbuf);
+    var rbuf: [4096]u8 = undefined;
+    var r = s.reader(io, &rbuf);
+
+    const login = "{\"user\":\"hal\",\"password\":\"perihelion-pw\"}";
+    try w.interface.print("POST /api/login HTTP/1.1\r\nHost: localhost\r\nX-Zsmbd: 1\r\nContent-Length: {d}\r\n\r\n{s}", .{ login.len, login });
+    try w.interface.flush();
+    const head = try readHead(&r.interface);
+    try std.testing.expect(std.mem.startsWith(u8, head, "HTTP/1.1 200"));
+    const c = std.mem.indexOf(u8, head, "zsmbd_session=").?;
+    const token = head[c + "zsmbd_session=".len ..][0..64];
+    var tok: [64]u8 = undefined;
+    @memcpy(&tok, token);
+    try skipBody(&r.interface, head);
+
+    var body_buf: [512]u8 = undefined;
+    const body = try std.fmt.bufPrint(&body_buf, "{{\"name\":\"docs\",\"path\":\"{s}\",\"read_only\":true}}", .{share_path});
+    try w.interface.print("PUT /api/shares HTTP/1.1\r\nHost: localhost\r\nX-Zsmbd: 1\r\nCookie: zsmbd_session={s}\r\nConnection: close\r\nContent-Length: {d}\r\n\r\n{s}", .{ &tok, body.len, body });
+    try w.interface.flush();
+    const head2 = try readHead(&r.interface);
+    try std.testing.expect(std.mem.startsWith(u8, head2, "HTTP/1.1 200"));
+    const shares = try db.listShares(gpa);
+    defer db_mod.freeShares(gpa, shares);
+    try std.testing.expect(shares.len == 1 and shares[0].read_only);
+}
+
+/// The status line and headers of a response, through the blank line.
+fn readHead(r: *Io.Reader) ![]const u8 {
+    var n: usize = 0;
+    while (true) {
+        const buf = try r.peekGreedy(n + 1);
+        if (std.mem.indexOf(u8, buf, "\r\n\r\n")) |i| {
+            const head = buf[0 .. i + 4];
+            return head;
+        }
+        n = buf.len;
+    }
+}
+
+/// Past a response whose head `readHead` returned, by its Content-Length.
+fn skipBody(r: *Io.Reader, head: []const u8) !void {
+    const k = "content-length: ";
+    var len: usize = 0;
+    var it = std.mem.splitSequence(u8, head, "\r\n");
+    while (it.next()) |line| if (std.ascii.startsWithIgnoreCase(line, k)) {
+        len = try std.fmt.parseInt(usize, line[k.len..], 10);
+    };
+    r.toss(head.len);
+    try r.discardAll(len);
+}

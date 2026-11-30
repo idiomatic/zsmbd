@@ -98,9 +98,9 @@ group. Bugs marked "reproduced" were run; the rest were read from code.
 
 #### Tests
 
-* Nothing exercises the HTTP API over a socket, a share path that is a file,
-  allocation failure in `dispatch` beyond CREATE, or a second handle across a
-  rename.
+* Nothing exercises allocation failure in `dispatch` beyond CREATE and
+  QUERY_DIRECTORY, or a second handle across a rename (see the host-path
+  finding above).
 
 #### Documents
 

@@ -402,7 +402,9 @@ pub fn listDir(gpa: Allocator, dirfd: Fd) Error![][]u8 {
     while (c.readdir(d)) |ent| {
         const name = std.mem.sliceTo(@as([*:0]const u8, @ptrCast(&ent.name)), 0);
         if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
-        try out.append(gpa, try gpa.dupe(u8, name));
+        // Room first, so a failed append can't strand the copy.
+        try out.ensureUnusedCapacity(gpa, 1);
+        out.appendAssumeCapacity(try gpa.dupe(u8, name));
     }
     return out.toOwnedSlice(gpa);
 }

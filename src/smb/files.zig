@@ -2309,3 +2309,31 @@ test "the share root's parent never shows, even through a symlink to it" {
     const root = try vfs.statPath(f.tree.root);
     try testing.expectEqual(root.ino, up.ino);
 }
+
+test "QUERY_DIRECTORY survives running out of memory at every allocation" {
+    var i: usize = 0;
+    while (true) : (i += 1) {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        _ = try f.create("art.txt", rw, share_all, Disposition.create, 0);
+        const d = try f.create("", Access.read_data, share_all, Disposition.open, CreateOptions.directory_file);
+        try f.out.list.ensureTotalCapacityPrecise(testing.allocator, hdr);
+        var fa: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = i });
+        f.conn.gpa = fa.allocator();
+        f.srv.gpa = fa.allocator();
+        f.out.gpa = fa.allocator();
+        var names: std.ArrayList([]u8) = .empty;
+        defer freeNames(&names);
+        // The names are read with the test's own allocator, after dispatch.
+        const s = f.list(d.fid, 0, "*", &names);
+        f.conn.gpa = testing.allocator;
+        f.srv.gpa = testing.allocator;
+        f.out.gpa = testing.allocator;
+        if (!fa.has_induced_failure) {
+            try testing.expectEqual(Status.success, try s);
+            break;
+        }
+        try testing.expectEqual(Status.insufficient_resources, try s);
+    }
+}

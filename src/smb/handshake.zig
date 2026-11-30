@@ -1088,6 +1088,11 @@ test "TREE_CONNECT: shares, IPC$, read-only, and anonymous sessions" {
     try t.host.putShare(.{ .name = "Data", .path = dir });
     try t.host.putShare(.{ .name = "pub", .path = dir, .read_only = true, .guest_ok = true });
     try t.host.putShare(.{ .name = "gone", .path = "/nonexistent/skynet" });
+    // A share whose directory became a file (its resolved path was leaked).
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "file", .data = "x" });
+    var fbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const file = try std.fmt.bufPrint(&fbuf, "{s}/file", .{dir});
+    try t.host.putShare(.{ .name = "file", .path = file });
     const s = try t.addSession(false);
     t.conn.credits.high = 64;
     var out = Buf.init(gpa);
@@ -1101,6 +1106,7 @@ test "TREE_CONNECT: shares, IPC$, read-only, and anonymous sessions" {
         .{ .path = "\\\\hal9000\\ipc$", .status = Status.success, .access = proto.Access.read_only_max, .kind = proto.ShareType.pipe },
         .{ .path = "\\\\hal9000\\nope", .status = Status.bad_network_name },
         .{ .path = "\\\\hal9000\\gone", .status = Status.bad_network_name },
+        .{ .path = "\\\\hal9000\\file", .status = Status.bad_network_name },
         .{ .path = "data", .status = Status.bad_network_name },
     };
     for (cases) |cs| {
