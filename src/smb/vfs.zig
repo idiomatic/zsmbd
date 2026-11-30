@@ -514,6 +514,14 @@ pub fn eqlFold(a: []const u8, b: []const u8) bool {
     return std.ascii.eqlIgnoreCase(a, b);
 }
 
+/// Whether `path` is strictly beneath `dir`, ignoring ASCII case. Host paths
+/// keep each client's spelling, which on a case-insensitive file system
+/// (APFS by default, Linux casefold) names one directory many ways, so
+/// checks that only cost a spurious answer when wrong compare this way.
+pub fn underFold(path: []const u8, dir: []const u8) bool {
+    return path.len > dir.len and std.ascii.startsWithIgnoreCase(path, dir) and path[dir.len] == '/';
+}
+
 /// Resolve a normalized relative path inside `root` (an absolute realpath).
 /// Missing final components yield `info == null`; missing intermediate
 /// components yield error.PathNotFound. Symlinks are followed only when their
@@ -721,6 +729,13 @@ test "volume sizes are plausible" {
     const v = try volInfo(fd);
     try std.testing.expect(v.block_size >= 512 and v.block_size <= 1 << 20 and std.math.isPowerOfTwo(v.block_size));
     try std.testing.expect(v.total > 0 and v.free <= v.total and v.avail <= v.free);
+}
+
+test "underFold ignores case and needs a separator" {
+    try std.testing.expect(underFold("/srv/Data/x", "/srv/data"));
+    try std.testing.expect(underFold("/srv/data/x/y", "/SRV/DATA"));
+    try std.testing.expect(!underFold("/srv/data", "/srv/data"));
+    try std.testing.expect(!underFold("/srv/database", "/srv/data"));
 }
 
 test "wildcards" {

@@ -614,7 +614,10 @@ or closing a handle that wrote data or changed the size), it calls
 `dirChanged(dir_path, origin)`. That takes
 a reference on every registered connection under the lock, releases the
 lock, and then calls each connection's `completeNotifies`, which completes
-any CHANGE_NOTIFY pending on that directory. A connection writes its own
+any CHANGE_NOTIFY pending on that directory. A pending notify matches its directory, or with watch-tree
+anything beneath it, ignoring ASCII case: host paths keep each client's
+spelling, which on a case-insensitive file system names one directory many
+ways, and on a case-sensitive one a mismatch costs only a needless re-list. A connection writes its own
 completions itself; another's go into the watcher's `outbox`, which one task
 per watcher (`drainOutbox`, in the server's group) writes, so a client that
 stops reading blocks only that task, never the connection that changed the

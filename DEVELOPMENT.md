@@ -120,11 +120,13 @@ group. Bugs marked "reproduced" were run; the rest were read from code.
 
 #### Bugs: SMB
 
-* **Medium.** On case-insensitive host file systems a path's spelling
-  is its identity: a create through `FOO\x` doesn't notify a watcher of
-  `foo`, and renaming `foo` while `FOO/x` is open passes the
-  open-beneath check and leaves that node's path stale. Key both on
-  `(dev, ino)`, or canonicalize the spelling.
+* **Medium.** On case-insensitive host file systems a node's path keeps
+  its latest opener's spelling, and `renameNodes` rewrites paths by exact
+  prefix, so renaming `foo` leaves a node opened as `FOO/x` with a stale
+  path; delete-pending `unlink`, `setTimesPath`, `chmodPath`, and
+  `statOpen` without a descriptor then use it. (Notifies and the
+  open-beneath check now ignore case.) Key on `(dev, ino)`, or
+  canonicalize the spelling in `resolve`.
 * **Low.** An encrypted CHANGE_NOTIFY's completion goes out unsealed on
   a session that doesn't require encryption (MS-SMB2 3.3.4.1.4).
 * **Low.** Delete-on-close unlinks after the server lock drops, so a
@@ -183,8 +185,8 @@ group. Bugs marked "reproduced" were run; the rest were read from code.
 #### Tests
 
 * Nothing exercises the HTTP API over a socket, a share path that is a file,
-  allocation failure in `dispatch` beyond CREATE, a second handle across a rename,
-  or case-variant notifies.
+  allocation failure in `dispatch` beyond CREATE, or a second handle across a
+  rename.
 * [smoke.c](test/c/smoke.c) counts log events but never asserts them.
 * zsmbt: `dir.entry-fields` passes on an empty listing; a `-f` that
   matches nothing exits 0; `--server` waits for any listener on its

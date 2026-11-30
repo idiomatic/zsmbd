@@ -1353,7 +1353,7 @@ fn rename(ctx: *Ctx, o: *Open, data: []const u8) !?u32 {
         var it = srv.nodes.valueIterator();
         while (it.next()) |np| {
             const p = np.*.path;
-            if (p.len > old_path.len and std.mem.startsWith(u8, p, old_path) and p[old_path.len] == '/') return Status.access_denied;
+            if (vfs.underFold(p, old_path)) return Status.access_denied;
         }
         if (case_only) try renameCase(gpa, old_path, target, o.volatile_id) else try vfs.rename(old_path, target);
         srv.renameNodes(old_path, target);

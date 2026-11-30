@@ -279,7 +279,10 @@ pub const Conn = struct {
                 const hit = n.done == null and switch (m) {
                     .handle => |v| n.volatile_id == v,
                     .cancel => |k| k.id == if (k.is_async) n.async_id else n.msg_id,
-                    .path => |p| std.mem.eql(u8, n.dir_path, p) or (n.watch_tree and std.mem.startsWith(u8, p, n.dir_path) and p.len > n.dir_path.len and p[n.dir_path.len] == '/'),
+                    // Any spelling of the directory: at worst a watcher of
+                    // another directory, on a case-sensitive file system,
+                    // re-lists for nothing.
+                    .path => |p| vfs.eqlFold(n.dir_path, p) or (n.watch_tree and vfs.underFold(p, n.dir_path)),
                 };
                 if (hit and n.held) {
                     n.done = status;
@@ -1377,6 +1380,25 @@ test "a compound's responses stop short of a frame's limit" {
     // Three 4 MiB reads fit; the rest of the chain fails.
     try testing.expectEqualSlices(u32, &.{ Status.success, Status.success, Status.success, Status.success, Status.insufficient_resources, Status.insufficient_resources }, &statuses);
     try testing.expect(out.len() <= 0xFFFFFF - transform_size);
+}
+
+test "a change completes a notify on any spelling of its directory" {
+    var t: TestConn = undefined;
+    try t.init();
+    defer t.deinit();
+    const gpa = testing.allocator;
+    const base: Notify = .{ .async_id = 0, .msg_id = 9, .session_id = 7, .tree_id = 3, .volatile_id = 1, .dir_path = undefined, .watch_tree = false, .sign = false, .signing_key = @splat(0), .encrypt = false, .enc_key = @splat(0) };
+    var n = base;
+    n.dir_path = try gpa.dupeSentinel(u8, "/srv/Data", 0);
+    _ = try t.conn.queueNotify(n);
+    n = base;
+    n.dir_path = try gpa.dupeSentinel(u8, "/srv/PUB", 0);
+    n.watch_tree = true;
+    _ = try t.conn.queueNotify(n);
+    // Held for their interims, so completing only marks them.
+    t.conn.completeNotifies("/srv/data", t.conn);
+    t.conn.completeNotifies("/srv/pub/inner", t.conn);
+    for (t.conn.notifies.items) |x| try testing.expectEqual(@as(?u32, Status.notify_enum_dir), x.done);
 }
 
 test "another connection's change never waits on a watcher's socket" {
