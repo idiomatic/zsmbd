@@ -8,7 +8,314 @@ code ([test/torture](test/torture/README.md),
 [ARCHITECTURE.md](ARCHITECTURE.md) section 13. When a plan here is built,
 move its description there and delete it here.
 
+## Routine
+
+| Task | Last done | Commit reviewed | Scope |
+|---|---|---|---|
+| Security review | 2026-11-29 | `facf08e` | whole tree |
+| Code review | 2026-11-29 | `facf08e` | whole tree |
+| Doc audit | 2026-11-29 | `facf08e` | every document |
+| Screenshots | never | | |
+
+The next review of each kind covers `facf08e..HEAD`. Findings stay
+under [Review findings](#review-findings) until fixed or accepted as a
+limit (noted where it applies, with why).
+
 ## Open
+
+### Review findings
+
+From the 2026-11-29 reviews of `facf08e`, most severe first within each
+group. Bugs marked "reproduced" were run; the rest were read from code.
+
+#### Security: SMB
+
+* **High.** srvsvc pipe: [rpc.zig](src/smb/rpc.zig) `Pipe.write`
+  removes each PDU from the front of `in` (a memmove of the rest), and
+  queues every response in `out` with no cap. An anonymous session
+  (allowed with signing required, for `IPC$`) writing 4 MiB of 16-byte
+  PDUs costs ~5×10¹¹ bytes of copying; never reading grows `out`
+  without bound. Parse with a cursor and compact once; cap `out` and
+  stop accepting input until it drains; refuse requests before a bind.
+* **Medium.** A watcher that stops reading blocks everyone who changes
+  its directory: `dirChanged` → `sendAsync` → `writeFrame` writes the
+  completion from the changer's thread under the watcher's
+  `write_mutex`, with no timeout. Hand completions to the owning
+  connection; add write timeouts.
+* **Medium.** A compound's responses are unbounded: ~35k related 4 MiB
+  READs fit one frame ([conn.zig](src/smb/conn.zig) `walkChain`). Fail
+  the rest of the chain with `STATUS_INSUFFICIENT_RESOURCES` past 16 MiB.
+* **Medium.** No pre-authentication limits: no connection cap, no
+  idle, handshake, read, or write timeouts; `readFrame` allocates the
+  claimed length (up to 4 MiB) before the bytes arrive; in-progress
+  sessions keep the whole NTLM NEGOTIATE and mechTypes (up to ~4 MiB
+  each, 64 per connection) forever. Cap those at ~2 KiB, expire
+  in-progress sessions, cap connections (total and per address).
+* **Low–medium.** `Node.path` is the last opener's path
+  ([server.zig](src/smb/server.zig) `getNode`), and delete-on-close,
+  rename, `setTimesPath`, `chmodPath`, and `statOpen` use it: with hard
+  links or bind mounts shared between shares, a client acts on the
+  other share's path (even a read-only one). Keep the path per open, or
+  check it is under the tree's root.
+* **Low.** Rename reads `n.path` outside the server lock and uses it
+  inside ([files.zig](src/smb/files.zig) `rename`).
+* **Low.** Pending CHANGE_NOTIFYs are uncapped per connection, and
+  every change scans them all; CHANGE_NOTIFY doesn't require
+  `FILE_LIST_DIRECTORY` (MS-SMB2 3.3.5.19 says it MUST).
+* **Low.** LOGOFF in a compound clears `chain.session` but not
+  `chain.tree` and `chain.fid`; nothing dereferences them today.
+* **Low.** User and workstation names from AUTHENTICATE reach the log
+  raw (newlines, ANSI escapes); escape control characters in `logAt`.
+* **Low.** SMB logons are unthrottled, and an unknown user returns
+  before any HMAC (a timing hint for user enumeration).
+* **Low.** CPU amplification for signed-in users: `wildcardMatch` with
+  a 1 KiB pattern over a large directory; `findCaseless` lists the
+  directory on every miss.
+* **Info.** Random (not counter) AES nonces; keys copied into `Notify`
+  and NTLM intermediates on the stack aren't zeroed; SET_INFO's
+  BufferLength isn't charged credits; a CANCEL naming an unknown session
+  ends notifies of an encrypting session. Known gap, restated: paths
+  are re-walked from `AT_FDCWD`, so a local user who can write in a
+  share can swap in a symlink and, with `serve` as root, escape it
+  (CVE-2021-20316 class); use `openat2(RESOLVE_BENEATH)` on Linux and
+  `O_NOFOLLOW_ANY` on macOS.
+
+#### Security: host
+
+* **High.** The SQLite database (NT hashes, argon2id hashes) is created
+  with the umask, typically 0644, and never narrowed
+  ([sqlite.zig](src/store/sqlite.zig) `open`). Create it 0600, `fchmod`
+  it and its `-wal` and `-shm`, and warn as `checkPrivate` does.
+* **Medium.** Web sessions survive `user passwd --web`, hand edits of
+  the users file, and CLI changes that miss the socket; expiry slides.
+  Remember the web hash in the session and check it in `sessionUser`.
+* **Medium.** The web console has no connection cap (a thread each), no
+  read timeout (slowloris), unlimited parallel argon2id (19 MiB each:
+  500 logins ≈ 9.5 GB), a login delay that only slows one connection,
+  and std's `discardBody` reading any oversized body. Cap connections,
+  time out reads, serialize argon2, back off failures globally, close
+  after an unread body.
+* **Medium.** No Host check, so DNS rebinding reaches a `127.0.0.1`
+  console and, with the above, guesses passwords in parallel. Require a
+  loopback Host when bound to loopback.
+* **Medium.** Release supply chain: actions on tags, not SHAs
+  (`mlugg/setup-zig@v2` builds the macOS archives); Zig downloaded with
+  no signature or checksum check; `fedora:latest` and `alpine:latest`
+  unpinned; no top-level `permissions: contents: read`; `SHA256SUMS`
+  unsigned, with no provenance.
+* **Low.** The CLI doesn't check who answers on the control socket; a
+  user who can write the store's directory can bind it first, so
+  `serve` runs without one and the CLI gets forged replies. Check
+  `peerUid` in `notify`.
+* **Low.** Tightening `signing_required` or `encrypt` drops no one:
+  anonymous and unencrypted sessions keep working until they reconnect.
+* **Low.** Secrets linger: the CLI's stdin buffer, web request buffers
+  and arenas; argv is masked after the store opens and, for
+  `--web-user`, after an argon2 hash; Ctrl-C at the prompt leaves echo
+  off; tokens use `io.random`, not `randomSecure`.
+* **Low.** The browser's NT hasher writes a password over 1024 bytes
+  past its buffer ([index.html](src/web/index.html) `ntHashWith`), then
+  falls back to server hashing while claiming otherwise.
+* **Low.** `umask(0o177)` around the socket's bind changes it for the
+  whole process ([control.zig](src/control/control.zig)).
+* **Info.** `x86_64_v2+aes+avx` releases SIGILL on AVX-less NAS CPUs
+  (Goldmont); `--web 0.0.0.0` doesn't warn that it is plain HTTP;
+  [SECURITY.md](SECURITY.md) overstates the database mode, session
+  ending, and the login delay.
+
+#### Bugs: host
+
+* **High, reproduced.** The console's Read-only and Allow guests
+  switches always fail: the page sends `kick: ""`, and `putShare` in
+  [web/server.zig](src/web/server.zig) accepts only an enum name. Make
+  `kick` a `Kick` defaulting to `.none`; test the HTTP API (nothing
+  does).
+* **High, reproduced.** A config or users file that doesn't parse
+  crashes with a double free: `open` in
+  [textconf.zig](src/store/textconf.zig) and
+  [textusers.zig](src/store/textusers.zig) has `errdefer gpa.destroy`
+  and `errdefer close()`, which destroys too.
+* **Medium, reproduced.** With `--config`, a share named `global` (any
+  case) or with surrounding spaces panics `putShare`
+  (`ed.section(name).?`), from the CLI or any web login. Refuse such
+  names; keep the `Range` from `addSection`. Users: refuse surrounding
+  spaces and a leading `#` or `;` (they parse differently on reload:
+  `" admin"` becomes a duplicate, `#x` a comment); paths: refuse
+  surrounding spaces.
+* **Medium, reproduced.** `share add` of an existing name resets it
+  (writable, no guests, no comment, new path); refuse it, as `user add`
+  does.
+* **Medium, reproduced.** `--db none --users FILE serve --web` makes an
+  ephemeral `admin` though FILE has a web login: `ephemeral_only` is
+  set for any in-memory SQLite ([auth.zig](src/policy/auth.zig)
+  `bootstrap`).
+* **Medium.** `web start` over the socket bootstraps `admin` before
+  binding; a failed bind loses the printed password.
+* **Low.** The users file loses hand comments on every rewrite, and a
+  `;` line breaks it; AGENTS.md says both kinds are kept.
+* **Low.** "share [x] has no path" and one other textconf error lack
+  line numbers.
+* **Low.** Bootstrap discards the both-passwords warning, and can give
+  an ephemeral SMB-only `admin` the web password while printing the
+  stored-user text.
+* **Low.** Web `PUT /api/users` creates or revokes before validating,
+  so a 400 can leave a changed user.
+* **Low.** `set server_name ""` (or `workgroup`) stores an empty value
+  instead of the default.
+* **Low, reproduced.** `set K V extra`, `user list extra`, and `share
+  list x` ignore the extra argument instead of exiting 2.
+* **Low.** Leaks on allocation failure: `Share.dupe`, and
+  `append(try dupe)` in [sqlite.zig](src/store/sqlite.zig) and
+  [textusers.zig](src/store/textusers.zig).
+* **Low.** Two `parseBool`s: `read_only = on` works, `encrypt = on`
+  fails `serve`; hand-edited settings skip `normalizeSetting`.
+
+#### Bugs: SMB
+
+* **Medium.** `adopt` spawns its task after releasing the lock that
+  checked `stopping`; a `stop` in between returns (an empty group's
+  cancel returns at once) and the task outlives it, so `smbd_free`
+  frees a running server. Spawn inside the critical section.
+* **Medium.** Out of memory after registering frees what the tables
+  still hold: `errdefer`s in `create` and `createPipe`
+  ([files.zig](src/smb/files.zig)) and `treeConnect`
+  ([handshake.zig](src/smb/handshake.zig)) stay armed past
+  registration. Add `checkAllAllocationFailures` tests.
+* **Medium.** On case-insensitive host file systems a path's spelling
+  is its identity: a create through `FOO\x` doesn't notify a watcher of
+  `foo`, and renaming `foo` while `FOO/x` is open passes the
+  open-beneath check and leaves that node's path stale. Key both on
+  `(dev, ino)`, or canonicalize the spelling.
+* **Medium.** Intel macOS binds the legacy `fstatfs` (32-bit layout),
+  not `fstatfs$INODE64`, so volume sizes are garbage
+  ([vfs.zig](src/smb/vfs.zig) `sys`).
+* **Medium.** The accept loop spins on `EMFILE`/`ENFILE`; back off
+  through `io`.
+* **Low.** An encrypted CHANGE_NOTIFY's completion goes out unsealed on
+  a session that doesn't require encryption (MS-SMB2 3.3.4.1.4).
+* **Low.** TREE_CONNECT leaks the resolved root when the share path is
+  a file or gone (plain returns past the `errdefer`).
+* **Low.** Delete-on-close unlinks after the server lock drops, so a
+  CREATE in between opens a file about to vanish.
+* **Low.** A rename without replace uses `renameat`, overwriting a
+  target that appears after the check; use `RENAME_NOREPLACE` /
+  `RENAME_EXCL`.
+* **Low.** A rename updates only the renaming handle's `rel_path` and
+  not pending `Notify.dir_path`s.
+* **Low.** An unlock with `FAIL_IMMEDIATELY` is refused (MS-SMB2
+  3.3.5.14.1 allows ignoring it).
+* **Low.** Leaks on error paths in `queryDirectory`, `vfs.resolve`, and
+  `register`.
+* **Low.** `..` of a directory reached through a symlink to the share
+  root reports the share's parent.
+* **Suspicions.** A truncating CREATE of a read-only-attribute file
+  without write access, as root; `smbd_share_changed` never returns a
+  negative error but `EINVAL`; `smbd_free` racing `smbd_wait`; `logAt`
+  cutting UTF-8; DesiredAccess 0 becomes read-attributes (SHOULD fail).
+
+#### Design
+
+* **Stringly typed:** `smbd_activity_json` (C hosts parse JSON to find
+  connection IDs for `smbd_kick`); `Server.writeActivity` carries the
+  web API's schema. Return an `Activity` snapshot; let `web/` serialize.
+* **Boolean blindness:** storage mode as `users_stdin` plus
+  `ephemeral_only` plus `Location.users` (the cause of the spurious
+  `admin`), and again in `main`; `--web`/`--both` compared as strings;
+  `shareCmd`'s `kick: bool`; event kinds as strings through `Host.log`
+  and the C callback; `Negotiated.dialect` and `cipher` as `u16`s;
+  `Watch` rows told apart by `tree_id == 0`; `sign`/`encrypt` bools
+  where a protection union fits; `openFile(create, excl, trunc)`;
+  `client: bool` in NTLM key derivation; `is_write` in `lockConflict`.
+* **Control flags:** control `Hooks.web(start: bool)`; web
+  `changeUser(create, no_smb, no_web)`; `revokePasswords(smb, web)`;
+  `warnGuestSigning(?name)`; `printUsage(?cmd)`; `files.closeAll` and
+  `dropWatch` with null meaning all; `vfs.unlink(is_dir)`;
+  `setDelete(value)`; `copyChunk(need_read)`; `winPath(leading)`.
+* **Waiting outside `std.Io`:** the web console's detached threads (so
+  `serve` must `exit` rather than unwind, and `Admin.stop` leaks the
+  listener if its self-connect fails); `Shutdown`'s raw thread and pipe
+  (spins on a 0 read; no `CLOEXEC`); all of `vfs.zig`'s file I/O (no
+  cancellation; `EINTR` handled unevenly).
+* **Dependencies:** `main`, `cli`, and `web` import `store/` directly,
+  and `control` imports it for `Kick`; AGENTS.md lists none of these
+  edges. State that the arrows are transitive, or move `Kick` and route
+  through the listed edges.
+* **Dead code:** `Open.fileIdMatches`, `Access.any_write`,
+  `OpenMode.write`, the `*_ms` timestamps, unread `Negotiated` fields,
+  `Pipe.bound`, `completeNotifies`'s `origin`,
+  `handshake.signingRequired`, the CLI's "ephemeral" list marks (the
+  CLI never sees ephemeral entries), `check_mod` duplicating `mod`.
+* **Long functions:** `files.create`, `files.rename`, and the
+  `Result.sign`/`key`/`session` interplay in `walkChain` and `handle`.
+* Case folding is ASCII only (`é` and `É` differ).
+
+#### Tests
+
+* Nothing exercises the HTTP API, a malformed text file at startup,
+  `--config` share-name edge cases, a share path that is a file,
+  allocation failure in `dispatch`, a second handle across a rename,
+  case-variant notifies, or `adopt` racing `stop`.
+* [smoke.c](test/c/smoke.c) counts log events but never asserts them.
+* zsmbt: `dir.entry-fields` passes on an empty listing; a `-f` that
+  matches nothing exits 0; `--server` waits for any listener on its
+  random port, so it can test someone else's server. Wrong citations:
+  `info.internal` (MS-FSCC 2.4.27, not 2.4.26), `info.network-open`
+  (2.4.34, not 2.4.33), `dir.entry-fields` (2.4.22, not 2.4.17),
+  `create.invalid-names` and `rename.invalid-name` (2.1.5.2, not
+  2.1.5.1).
+
+#### Documents
+
+* `set` applies at once (control socket `settings`), but
+  [AGENTS.md](AGENTS.md), [README.md](README.md), and
+  [ARCHITECTURE.md](ARCHITECTURE.md) say at restart.
+* `--users -` users are editable (AGENTS.md), but README and the help
+  call them read-only; stale comments in
+  [store.zig](src/store/store.zig) and
+  [store/ephemeral.zig](src/store/ephemeral.zig) say the same.
+* AGENTS.md: "`user list` and `share list` mark ephemeral entries"
+  contradicts "The CLI can't reach them"; the flags sentence appears
+  twice; the admin-bootstrap condition is inexact (the code keys on an
+  in-memory store or `--users -`); the keep-current list omits
+  DEVELOPMENT.md and SECURITY.md; zsmbt also compiles `shared/wire.zig`
+  through `crypto.zig`; requirements only README states (SQLite 3.24,
+  glibc 2.34 and macOS 13 floors, `--version`); `zig build check` also
+  builds zsmbt and libsmbd, and CI also checks `x86_64-macos`.
+* README examples that fail: `set encrypt yes` and `share ... --kick`
+  without `--db`; `--share docs:/srv/docs:ro,guest:Team files`
+  unquoted. The synopsis lacks `--socket` and `--version`; the help
+  marks only two of the four ephemeral flags. "How it was made" links
+  `https://claude.com/` (trailing slash).
+* Code blocks over 60 columns: [README.md](README.md) (two lines) and
+  [test/torture/README.md](test/torture/README.md) (two).
+* The hardware-AES slowdown is "about 25 times" in
+  [CHANGELOG.md](CHANGELOG.md) and "about 15" in ARCHITECTURE.md; the
+  measurement says 15–18.
+* ARCHITECTURE.md: control imports `store/` (§3 says std only);
+  "zsmbd is its one user" (Humboldt embeds libsmbd); `handshake.zig`
+  "not yet tried with real clients" and SECURITY.md "No real clients
+  yet" contradict §13; the web UI is said to lack the Shares panel it
+  has; plans ("Still to come" tabs, "Planned order of work", "the parts
+  still to be written") belong here, and the browser UI has no plan
+  here; §1's command-line summary and §2's command list are stale;
+  "None of these opens a store, without opening any store"; "Admins
+  have no SMB password" (pre-0.1.0 wording); §3's layout omits
+  `shared/fuzz.zig`, `wire_fuzz.zig`, `test/`, `docs/`, `.github/`;
+  the fuzz row omits the 5-hour cap; the CI row repeats a sentence and
+  omits zsmbt and releases; "filesystem" and "file system" mixed.
+* This file cites `7b0fd77`, which folding renamed `8d38c66`; "Access
+  checks added for MS-SMB2" records built work (only the Windows
+  recheck is open); the zsmbt table's `ioctl` suite has no work item.
+* SECURITY.md: trust-boundary rows out of order; the web API's JSON
+  bodies have no fuzz target or row note.
+* [docs/specifications](docs/specifications/README.md): MS-FSA (cited
+  nine times by zsmbt) and the PHC string format aren't collected;
+  rows lack per-row source URLs; the GCM row points at `smb/conn.zig`,
+  not `shared/crypto.zig`.
+* File mentions that aren't links throughout AGENTS.md, ARCHITECTURE.md
+  (82), SECURITY.md, CHANGELOG.md, and this file;
+  [smbd.h](include/smbd.h) points at `src/smb/README.md`, which ships
+  as the archive's root README.
 
 ### Interoperability
 
