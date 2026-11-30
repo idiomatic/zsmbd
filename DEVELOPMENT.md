@@ -30,11 +30,6 @@ group. Bugs marked "reproduced" were run; the rest were read from code.
 
 #### Security: SMB
 
-* **Medium.** A watcher that stops reading blocks everyone who changes
-  its directory: `dirChanged` → `sendAsync` → `writeFrame` writes the
-  completion from the changer's thread under the watcher's
-  `write_mutex`, with no timeout. Hand completions to the owning
-  connection; add write timeouts.
 * **Medium.** No timeouts: a client may stay idle, mid-handshake, or
   mid-frame forever, and a write to a client that stops reading blocks
   its task; in-progress sessions never expire. Each holds little now

@@ -613,10 +613,12 @@ When a connection changes a directory's contents (create, delete, rename,
 or closing a handle that wrote data or changed the size), it calls
 `dirChanged(dir_path, origin)`. That takes
 a reference on every registered connection under the lock, releases the
-lock, and then calls each connection's `completeNotifies`, which sends the
-completion for any CHANGE_NOTIFY pending on that directory. Holding
-references rather than the lock while writing to sockets keeps a slow client
-from stalling the whole server. Completions report `STATUS_NOTIFY_ENUM_DIR`
+lock, and then calls each connection's `completeNotifies`, which completes
+any CHANGE_NOTIFY pending on that directory. A connection writes its own
+completions itself; another's go into the watcher's `outbox`, which one task
+per watcher (`drainOutbox`, in the server's group) writes, so a client that
+stops reading blocks only that task, never the connection that changed the
+directory. Completions report `STATUS_NOTIFY_ENUM_DIR`
 ("something changed, re-list"), which every client accepts, rather than
 per-entry change records. This keeps Finder and Explorer windows current for
 changes made through zsmbd; changes made directly on the host are not

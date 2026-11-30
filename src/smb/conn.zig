@@ -147,9 +147,16 @@ pub const Conn = struct {
     opens: files.Opens = .{},
     /// Serializes socket writes (this thread and notify completions).
     write_mutex: Io.Mutex = .init,
-    /// Protects `notifies` and `next_async`.
+    /// Protects `notifies`, `outbox`, `posting`, and `next_async`.
     notify_mutex: Io.Mutex = .init,
     notifies: std.ArrayList(Notify) = .empty,
+    /// Completions another connection caused, oldest first, for this
+    /// connection's own sender task (`drainOutbox`) to write, so a client
+    /// that stops reading blocks only that task, not the one that changed
+    /// the directory. Each has its status in `done`.
+    outbox: std.ArrayList(Notify) = .empty,
+    /// A `drainOutbox` task is running (and holds a reference).
+    posting: bool = false,
     next_async: u64 = 1,
     credits: Credits = .{},
 
@@ -163,6 +170,8 @@ pub const Conn = struct {
         c.stream.close(io);
         for (c.notifies.items) |n| c.gpa.free(n.dir_path);
         c.notifies.deinit(c.gpa);
+        for (c.outbox.items) |n| c.gpa.free(n.dir_path);
+        c.outbox.deinit(c.gpa);
         c.gpa.destroy(c);
     }
 
@@ -181,11 +190,58 @@ pub const Conn = struct {
     }
 
     /// Complete pending notifies on `dir_path` (or above it, for watch-tree
-    /// requests). Called from any thread.
+    /// requests). Called from any thread: `origin` made the change, and
+    /// only its own completions are written on its thread.
     pub fn completeNotifies(c: *Conn, dir_path: []const u8, origin: *Conn) void {
-        _ = origin;
         if (c.closed.load(.acquire)) return;
-        c.finishNotifies(.{ .path = dir_path }, Status.notify_enum_dir);
+        if (origin == c) return c.finishNotifies(.{ .path = dir_path }, Status.notify_enum_dir);
+        var done: std.ArrayList(Notify) = .empty;
+        defer done.deinit(c.gpa);
+        c.takeNotifies(.{ .path = dir_path }, Status.notify_enum_dir, &done);
+        c.post(done.items);
+    }
+
+    /// Queue `done` for this connection's sender task, starting it if none
+    /// runs. Takes ownership of each `dir_path`.
+    fn post(c: *Conn, done: []const Notify) void {
+        if (done.len == 0) return;
+        const start = blk: {
+            c.notify_mutex.lockUncancelable(c.srv.io);
+            defer c.notify_mutex.unlock(c.srv.io);
+            c.outbox.appendSlice(c.gpa, done) catch {
+                for (done) |n| c.gpa.free(n.dir_path);
+                return;
+            };
+            const running = c.posting;
+            c.posting = true;
+            break :blk !running;
+        };
+        if (!start) return;
+        c.ref();
+        // Spawned under the server lock, like a connection, so a `stop`
+        // waits for it; once stopping, the socket is shut, and writing here
+        // fails at once.
+        c.srv.lock();
+        const spawned = !c.srv.stopping and if (c.srv.group.concurrent(c.srv.io, drainOutbox, .{c})) |_| true else |_| false;
+        c.srv.unlock();
+        if (!spawned) drainOutbox(c);
+    }
+
+    fn drainOutbox(c: *Conn) void {
+        defer c.unref();
+        while (true) {
+            const n = blk: {
+                c.notify_mutex.lockUncancelable(c.srv.io);
+                defer c.notify_mutex.unlock(c.srv.io);
+                if (c.outbox.items.len == 0) {
+                    c.posting = false;
+                    return;
+                }
+                break :blk c.outbox.orderedRemove(0);
+            };
+            defer c.gpa.free(n.dir_path);
+            c.sendAsync(n, n.done.?) catch {};
+        }
     }
 
     /// Complete the notifies on a closed handle with STATUS_NOTIFY_CLEANUP.
@@ -200,12 +256,20 @@ pub const Conn = struct {
         cancel: struct { is_async: bool, id: u64 },
     };
 
+    /// Complete the matching notifies from this connection's own thread.
     fn finishNotifies(c: *Conn, m: Match, status: u32) void {
         var done: std.ArrayList(Notify) = .empty;
         defer {
             for (done.items) |n| c.gpa.free(n.dir_path);
             done.deinit(c.gpa);
         }
+        c.takeNotifies(m, status, &done);
+        for (done.items) |n| c.sendAsync(n, status) catch {};
+    }
+
+    /// Remove the matching notifies into `done`, with `status` in `done`;
+    /// those held for their interim response are marked and stay.
+    fn takeNotifies(c: *Conn, m: Match, status: u32, done: *std.ArrayList(Notify)) void {
         {
             c.notify_mutex.lockUncancelable(c.srv.io);
             defer c.notify_mutex.unlock(c.srv.io);
@@ -221,12 +285,13 @@ pub const Conn = struct {
                     n.done = status;
                     i += 1;
                 } else if (hit) {
-                    done.append(c.gpa, n.*) catch break;
+                    var x = n.*;
+                    x.done = status;
+                    done.append(c.gpa, x) catch break;
                     _ = c.notifies.swapRemove(i);
                 } else i += 1;
             }
         }
-        for (done.items) |n| c.sendAsync(n, status) catch {};
     }
 
     /// The frame's responses, interim ones included, are written: send the
@@ -960,6 +1025,8 @@ pub const TestConn = struct {
         c.opens.map.deinit(gpa);
         for (c.notifies.items) |n| gpa.free(n.dir_path);
         c.notifies.deinit(gpa);
+        for (c.outbox.items) |n| gpa.free(n.dir_path);
+        c.outbox.deinit(gpa);
         gpa.destroy(c);
         t.srv.deinit();
         t.host.deinit();
@@ -1310,6 +1377,40 @@ test "a compound's responses stop short of a frame's limit" {
     // Three 4 MiB reads fit; the rest of the chain fails.
     try testing.expectEqualSlices(u32, &.{ Status.success, Status.success, Status.success, Status.success, Status.insufficient_resources, Status.insufficient_resources }, &statuses);
     try testing.expect(out.len() <= 0xFFFFFF - transform_size);
+}
+
+test "another connection's change never waits on a watcher's socket" {
+    var t: TestConn = undefined;
+    try t.init();
+    defer t.deinit();
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const addr: Io.net.IpAddress = try .parse("127.0.0.1", 0);
+    var listener = try addr.listen(io, .{});
+    defer listener.deinit(io);
+    const client = try listener.socket.address.connect(io, .{ .mode = .stream });
+    defer client.close(io);
+    t.conn.stream = try listener.accept(io);
+    defer t.conn.stream.close(io);
+    t.conn.neg.cipher = 0;
+    _ = try t.conn.queueNotify(.{ .async_id = 0, .msg_id = 9, .session_id = 7, .tree_id = 3, .volatile_id = 1, .dir_path = try gpa.dupeSentinel(u8, "/srv/data", 0), .watch_tree = false, .sign = false, .signing_key = @splat(0), .encrypt = false, .enc_key = @splat(0) });
+    t.conn.releaseNotifies();
+
+    // The watcher's writer is stuck (as on a client that stopped reading).
+    t.conn.write_mutex.lockUncancelable(io);
+    var other: Conn = .{ .gpa = gpa, .srv = &t.srv, .id = 2, .stream = undefined };
+    t.conn.completeNotifies("/srv/data", &other);
+    try testing.expectEqual(@as(usize, 0), t.conn.notifies.items.len);
+    // Returned without writing; the completion goes out once it can.
+    t.conn.write_mutex.unlock(io);
+    var buf: [4 + 64 + 9]u8 = undefined;
+    var r = client.reader(io, &.{});
+    try r.interface.readSliceAll(&buf);
+    try testing.expectEqual(Status.notify_enum_dir, wire.get32(&buf, 4 + 8));
+    try testing.expectEqual(@as(u64, 9), wire.get64(&buf, 4 + 24));
+    // The sender task ends once the outbox is empty.
+    try t.srv.group.await(io);
+    try testing.expectEqual(@as(u32, 1), t.conn.refs.load(.acquire));
 }
 
 test "a notify completed in its own compound waits for the interim" {
