@@ -143,7 +143,7 @@ zsmbd [--db PATH|none] [--config FILE] [--users FILE|-] CMD
       clears both; can't sign in anywhere
   user del LOGIN
   share list
-  share add SHARE PATH
+  share add SHARE PATH           new shares only
   share comment SHARE TEXT
   share readonly SHARE
   share readwrite [--kick] SHARE

@@ -30,7 +30,7 @@ pub const usage =
     \\  user nopasswd --both LOGIN     clears both
     \\  user del LOGIN
     \\  share list
-    \\  share add SHARE PATH
+    \\  share add SHARE PATH           new shares only
     \\  share comment SHARE TEXT
     \\  share readonly SHARE
     \\  share readwrite [--kick] SHARE   --kick: drop clients still read-only
@@ -294,6 +294,10 @@ fn shareCmd(c: *Cli) !void {
         if (c.next() != null) return error.Usage;
         try auth.validateShareName(name);
         try auth.validateSharePath(c.gpa, path);
+        // Adding over an existing share would quietly reset its options.
+        const shares = try c.db.listShares(c.gpa);
+        defer db_mod.freeShares(c.gpa, shares);
+        for (shares) |s| if (std.ascii.eqlIgnoreCase(s.name, name)) return error.ShareExists;
         try c.db.putShare(.{ .name = name, .path = path });
     } else if (std.mem.eql(u8, sub, "del")) {
         if (c.next() != null) return error.Usage;
@@ -760,4 +764,26 @@ test "usage for one command" {
     try std.testing.expect(std.mem.indexOf(u8, s, "hash --both LOGIN") != null);
     try std.testing.expect(std.mem.indexOf(u8, s, "share") == null);
     try std.testing.expect(isCommand("share") and !isCommand("shares"));
+}
+
+test "share add refuses an existing share" {
+    const testing = std.testing;
+    var db = try Db.open(testing.io, ":memory:");
+    defer db.close();
+    var buf: [256]u8 = undefined;
+    var w: Io.Writer = .fixed(&buf);
+    const run_ = struct {
+        fn f(d: *Db, out: *Io.Writer, args: []const [:0]const u8) !void {
+            var c: Cli = .{ .gpa = testing.allocator, .io = testing.io, .db = d, .out = out, .args = args };
+            return run(&c);
+        }
+    }.f;
+    try run_(&db, &w, &.{ "share", "add", "docs", "/tmp" });
+    try run_(&db, &w, &.{ "share", "readonly", "docs" });
+    try testing.expectError(error.ShareExists, run_(&db, &w, &.{ "share", "add", "DOCS", "/" }));
+    const shares = try db.listShares(testing.allocator);
+    defer db_mod.freeShares(testing.allocator, shares);
+    try testing.expectEqual(@as(usize, 1), shares.len);
+    try testing.expectEqualStrings("/tmp", shares[0].path);
+    try testing.expect(shares[0].read_only);
 }

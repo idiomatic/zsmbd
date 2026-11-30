@@ -111,9 +111,6 @@ group. Bugs marked "reproduced" were run; the rest were read from code.
 
 #### Bugs: host
 
-* **Medium, reproduced.** `share add` of an existing name resets it
-  (writable, no guests, no comment, new path); refuse it, as `user add`
-  does.
 * **Medium, reproduced.** `--db none --users FILE serve --web` makes an
   ephemeral `admin` though FILE has a web login: `ephemeral_only` is
   set for any in-memory SQLite ([auth.zig](src/policy/auth.zig)

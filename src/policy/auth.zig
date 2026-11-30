@@ -58,6 +58,7 @@ pub fn describe(err: anyerror) []const u8 {
         error.DuplicateLogin => "a login may be given once for SMB and once for the web console",
         error.DuplicateShare => "a share name may be given once",
         error.UserExists => "user exists; set its passwords with `user passwd [--web]`",
+        error.ShareExists => "share exists; change it with `share comment`, `readonly`, `readwrite`, `guest`, or `noguest`, or `share del` it first",
         else => @errorName(err),
     };
 }
