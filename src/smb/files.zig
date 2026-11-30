@@ -869,7 +869,12 @@ fn entryInfo(ctx: *Ctx, o: *Open, name: []const u8) !?vfs.Info {
     const gpa = ctx.gpa();
     if (std.mem.eql(u8, name, ".")) return try vfs.statFd(o.fd);
     if (std.mem.eql(u8, name, "..")) {
-        if (o.rel_path.len == 0) return try vfs.statFd(o.fd);
+        // The share root's `..` is itself, however it was reached (also as
+        // a symlink to the root): nothing above the share shows.
+        const self = try vfs.statFd(o.fd);
+        if (o.rel_path.len == 0) return self;
+        const root = try vfs.statPath(ctx.tree.root);
+        if (self.dev == root.dev and self.ino == root.ino) return self;
         return vfs.statAt(o.fd, "..", true) catch null;
     }
     const z = try gpa.dupeSentinel(u8, name, 0);
@@ -2287,4 +2292,17 @@ test "CHANGE_NOTIFY needs list access and seals what came sealed" {
     try testing.expectEqual(Status.pending, r.status);
     defer gpa.free(r.notify.?.dir_path);
     try testing.expect(r.notify.?.encrypt);
+}
+
+test "the share root's parent never shows, even through a symlink to it" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.tmp.dir.symLink(testing.io, ".", "loop", .{ .is_directory = true });
+    const d = try f.create("loop", Access.read_data, share_all, Disposition.open, CreateOptions.directory_file);
+    try testing.expectEqual(Status.success, d.status);
+    const o = f.conn.opens.map.get(d.fid.volatile_).?;
+    const up = (try entryInfo(&f.ctx, o, "..")).?;
+    const root = try vfs.statPath(f.tree.root);
+    try testing.expectEqual(root.ino, up.ino);
 }

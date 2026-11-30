@@ -116,8 +116,6 @@ group. Bugs marked "reproduced" were run; the rest were read from code.
   open-beneath check now ignore case, and pending notifies follow a
   renamed directory.) Key on `(dev, ino)`, or
   canonicalize the spelling in `resolve`.
-* **Low.** `..` of a directory reached through a symlink to the share
-  root reports the share's parent.
 * **Suspicions.** A truncating CREATE of a read-only-attribute file
   without write access, as root; `smbd_share_changed` never returns a
   negative error but `EINVAL`; `smbd_free` racing `smbd_wait`; `logAt`
