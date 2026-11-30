@@ -1,10 +1,10 @@
 # zsmbt: protocol tests
 
-`zsmbt` speaks SMB 3.1.1 directly over TCP and checks a server's replies
-test by test. It replaces `smbtorture`, which needs a Samba build, assumes
-Samba's behavior, and can't assert zsmbd's own choices. Unlike
-[test/interop](../interop/README.md), which drives real clients, `zsmbt`
-needs no root, kernel module, or client packages, and runs on macOS.
+`zsmbt` speaks SMB 3.1.1 over TCP and checks a server's replies test by
+test. It replaces `smbtorture`, which needs a Samba build, assumes Samba's
+behavior, and can't assert zsmbd's own choices. Unlike
+[test/interop](../interop/README.md), which drives real clients, it needs
+no root, kernel module, or client packages, and runs on macOS.
 
 `zig build torture` installs `zig-out/bin/zsmbt`:
 
@@ -17,25 +17,22 @@ zig-out/bin/zsmbt --target 10.0.0.5:445 \
 ```
 
 * `--server PATH` starts that `zsmbd` on a loopback port it picks (read
-  back from its log, so no other server can answer instead) with a
-  share and a user of its own (in `var/torture/`, removed afterward unless
-  `--keep`), and judges it as profile `zsmbd`. Its log is printed after a
-  failure.
-* `--target HOST:PORT` tests a running server. `--profile` and `--user` are
-  required, so a result always says what it was judged against; `--share`
-  names a read-write disk share (default `data`), and `--share2` another,
-  for tests across shares (skipped without it). `--server` makes both.
-* Profiles: `zsmbd`, `samba`, `windows`. A test of a choice that is zsmbd's
-  own (no older dialect, AES-CMAC only, signing required) skips under the
-  others.
+  from its log, so no other server can answer) with its own share and user
+  (in `var/torture/`, removed afterward unless `--keep`), and judges it as
+  profile `zsmbd`, printing its log after a failure.
+* `--target HOST:PORT` tests a running server. It requires `--profile` and
+  `--user`, so a result says what it was judged against. `--share` names a
+  read-write disk share (default `data`) and `--share2` another, for
+  cross-share tests (skipped without it); `--server` makes both.
+* Profiles: `zsmbd`, `samba`, `windows`. Tests of zsmbd's own choices (no
+  older dialect, AES-CMAC only, signing required) skip under the others.
 * `-f PATTERN` selects tests (`*` and `?`; a bare suite name matches its
-  tests; one that matches none is a usage error), `--list` lists them, `--timeout` bounds each read, `-v` shows the
-  frames of passing tests.
+  tests; matching none is a usage error), `--list` lists them, `--timeout`
+  bounds each read, and `-v` shows passing tests' frames.
 
-Output is `PASS`, `FAIL`, or `SKIP` per test, then a summary. A failure
-shows the reason, the specification section, and the frames each
-connection saw. The exit status is 1 on any failure and 2 for a usage
-error.
+Output is `PASS`, `FAIL`, or `SKIP` per test, then a summary; a failure
+shows the reason, the specification section, and each connection's
+frames. The exit status is 1 on any failure, 2 on a usage error.
 
 ## Suites
 
@@ -56,27 +53,26 @@ error.
 ## Layout
 
 * [main.zig](main.zig): arguments, the server fixture, the runner.
-* [harness.zig](harness.zig): `Env`, `Test`, `T`, which opens clients
-  and records failures, and `Share`, a test's scratch directory with
-  helpers for files.
+* [harness.zig](harness.zig): `Env`, `Test`, `T` (opens clients, records
+  failures), and `Share` (a test's scratch directory, with file helpers).
 * [client.zig](client.zig): framing, NEGOTIATE, NTLMv2 through SPNEGO,
-  signing, the session and tree commands, and the file commands (CREATE,
+  signing, the session and tree commands, the file commands (CREATE,
   CLOSE, FLUSH, READ, WRITE, LOCK, IOCTL, QUERY_DIRECTORY, CHANGE_NOTIFY,
   QUERY_INFO, and SET_INFO), each charged credits for its payload, and
-  CANCEL. A request's response is matched by message ID; others read
-  meanwhile (asynchronous final responses) wait in `stash` for `final`.
-  Reads time out with `poll`. Its encoders are written apart from the
-  server's; it imports only [smb/proto.zig](../../src/smb/proto.zig) (constants) and
-  [shared/crypto.zig](../../src/shared/crypto.zig) (primitives), never server code.
+  CANCEL. Responses match requests by message ID; others read meanwhile
+  (asynchronous final responses) wait in `stash` for `final`. Reads time
+  out with `poll`. Its encoders are independent of the server's: it imports
+  only [smb/proto.zig](../../src/smb/proto.zig) (constants) and
+  [shared/crypto.zig](../../src/shared/crypto.zig) (primitives).
 * [suites/](suites): one file per area, each listing its `tests`.
 
-A new test is a function `fn (*T) !void` in a suite, listed with its name
-and the specification section it checks. Use `t.session()` for a logged-on
-connection, `t.scratch()` for a directory of the test's own on the share
+A test is a function `fn (*T) !void` in a suite, listed with its name and
+the specification section it checks. Use `t.session()` for a logged-on
+connection, `t.scratch()` for the test's own directory on the share
 (removed afterward over a fresh connection, even after a failure),
-`t.expectStatus`, and `t.only(.zsmbd)` for a zsmbd choice.
-Each test opens its own connections and shares no state, and a new one
-must fail on the code it guards.
+`t.expectStatus`, and `t.only(.zsmbd)` for a zsmbd choice. Tests open
+their own connections and share no state; a new one must fail on the code
+it guards.
 
 Not yet covered: forged fields (raw mode), compounds and credits,
 encryption, IOCTLs other than server-side copies, and hostile input.

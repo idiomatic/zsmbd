@@ -1,6 +1,6 @@
 # Specifications
 
-The specifications that shaped zsmbd, with local copies in this directory. Copies were retrieved on 2026-10-31 (MS-FSA and the FIPS on 2026-11-30); the Microsoft documents are the current release on that date. Where a copy and the code disagree, check the online version for errata.
+The specifications that shaped zsmbd, copied here on 2026-10-31 (MS-FSA and the FIPS on 2026-11-30); Microsoft's are the release current then. Where a copy and the code disagree, check the online version for errata.
 
 ## SMB and file system
 
@@ -9,7 +9,7 @@ The specifications that shaped zsmbd, with local copies in this directory. Copie
 | [MS-SMB2]: Server Message Block Protocol Versions 2 and 3 | <https://learn.microsoft.com/openspecs/windows_protocols/ms-smb2> | [MS-SMB2.pdf](MS-SMB2.pdf) | Message formats, dialects, signing, encryption, key derivation, credits, and every command ([smb/proto.zig](../../src/smb/proto.zig), [smb/conn.zig](../../src/smb/conn.zig), [smb/files.zig](../../src/smb/files.zig)) |
 | [MS-FSCC]: File System Control Codes | <https://learn.microsoft.com/openspecs/windows_protocols/ms-fscc> | [MS-FSCC.pdf](MS-FSCC.pdf) | Information classes, FSCTLs, attributes, and directory entries ([smb/files.zig](../../src/smb/files.zig)) |
 | [MS-ERREF]: Windows Error Codes | <https://learn.microsoft.com/openspecs/windows_protocols/ms-erref> | [MS-ERREF.pdf](MS-ERREF.pdf) | NTSTATUS values ([smb/proto.zig](../../src/smb/proto.zig), [smb/vfs.zig](../../src/smb/vfs.zig)) |
-| [MS-FSA]: File System Algorithms | <https://learn.microsoft.com/openspecs/windows_protocols/ms-fsa> | [MS-FSA.pdf](MS-FSA.pdf) | How a Windows file system answers each request: share modes, delete-pending, renames, the read-only attribute (cited by `zsmbt`'s tests, [test/torture](../../test/torture/README.md)) |
+| [MS-FSA]: File System Algorithms | <https://learn.microsoft.com/openspecs/windows_protocols/ms-fsa> | [MS-FSA.pdf](MS-FSA.pdf) | Windows file system behavior: share modes, delete-pending, renames, the read-only attribute (cited by `zsmbt`'s tests, [test/torture](../../test/torture/README.md)) |
 | [MS-DTYP]: Windows Data Types | <https://learn.microsoft.com/openspecs/windows_protocols/ms-dtyp> | [MS-DTYP.pdf](MS-DTYP.pdf) | FILETIME, SIDs, ACLs, and security descriptors ([smb/files.zig](../../src/smb/files.zig)) |
 
 ## Authentication
@@ -19,7 +19,7 @@ The specifications that shaped zsmbd, with local copies in this directory. Copie
 | [MS-NLMP]: NT LAN Manager Authentication Protocol | <https://learn.microsoft.com/openspecs/windows_protocols/ms-nlmp> | [MS-NLMP.pdf](MS-NLMP.pdf) | NTLMv2, the NT hash, MIC, and the section 4.2.4 test vectors ([smb/auth/ntlm.zig](../../src/smb/auth/ntlm.zig)) |
 | [MS-SPNG]: SPNEGO Extension | <https://learn.microsoft.com/openspecs/windows_protocols/ms-spng> | [MS-SPNG.pdf](MS-SPNG.pdf) | Windows SPNEGO behavior ([smb/auth/spnego.zig](../../src/smb/auth/spnego.zig)) |
 | RFC 4178: SPNEGO | <https://www.rfc-editor.org/rfc/rfc4178> | [rfc4178.txt](rfc4178.txt) | NegTokenInit, NegTokenResp, and mechListMIC ([smb/auth/spnego.zig](../../src/smb/auth/spnego.zig)) |
-| RFC 1320: MD4 | <https://www.rfc-editor.org/rfc/rfc1320> | [rfc1320.txt](rfc1320.txt) | MD4 for NT hashes ([shared/crypto.zig](../../src/shared/crypto.zig)) |
+| RFC 1320: MD4 | <https://www.rfc-editor.org/rfc/rfc1320> | [rfc1320.txt](rfc1320.txt) | NT hashes ([shared/crypto.zig](../../src/shared/crypto.zig)) |
 | RFC 2104: HMAC | <https://www.rfc-editor.org/rfc/rfc2104> | [rfc2104.txt](rfc2104.txt) | HMAC-MD5 (NTLMv2) and HMAC-SHA256 (KDF) |
 
 ## Cryptography
@@ -28,12 +28,12 @@ The specifications that shaped zsmbd, with local copies in this directory. Copie
 |---|---|---|---|
 | NIST SP 800-108r1: Key Derivation Using Pseudorandom Functions | <https://doi.org/10.6028/NIST.SP.800-108r1> | [NIST.SP.800-108r1.pdf](NIST.SP.800-108r1.pdf) | SMB 3 key derivation, counter mode ([shared/crypto.zig](../../src/shared/crypto.zig)) |
 | NIST SP 800-38C: CCM Mode | <https://doi.org/10.6028/NIST.SP.800-38C> | [NIST.SP.800-38C.pdf](NIST.SP.800-38C.pdf) | AES-128-CCM with SMB's 11-byte nonce ([shared/crypto.zig](../../src/shared/crypto.zig)) |
-| NIST SP 800-38D: GCM Mode | <https://doi.org/10.6028/NIST.SP.800-38D> | [NIST.SP.800-38D.pdf](NIST.SP.800-38D.pdf) | AES-128-GCM encryption ([shared/crypto.zig](../../src/shared/crypto.zig)) |
+| NIST SP 800-38D: GCM Mode | <https://doi.org/10.6028/NIST.SP.800-38D> | [NIST.SP.800-38D.pdf](NIST.SP.800-38D.pdf) | AES-128-GCM ([shared/crypto.zig](../../src/shared/crypto.zig)) |
 | RFC 4493: AES-CMAC | <https://www.rfc-editor.org/rfc/rfc4493> | [rfc4493.txt](rfc4493.txt) | SMB 3 signing ([shared/crypto.zig](../../src/shared/crypto.zig)) |
 | FIPS 180-4: Secure Hash Standard | <https://doi.org/10.6028/NIST.FIPS.180-4> | [NIST.FIPS.180-4.pdf](NIST.FIPS.180-4.pdf) | SHA-512, the preauthentication integrity hash ([smb/handshake.zig](../../src/smb/handshake.zig), through `std.crypto`) |
-| FIPS 197: AES | <https://doi.org/10.6028/NIST.FIPS.197-upd1> | [NIST.FIPS.197-upd1.pdf](NIST.FIPS.197-upd1.pdf) | AES-128, under CMAC, CCM, and GCM (through `std.crypto`) |
+| FIPS 197: AES | <https://doi.org/10.6028/NIST.FIPS.197-upd1> | [NIST.FIPS.197-upd1.pdf](NIST.FIPS.197-upd1.pdf) | AES-128 under CMAC, CCM, and GCM (through `std.crypto`) |
 | RFC 9106: Argon2 | <https://www.rfc-editor.org/rfc/rfc9106> | [rfc9106.txt](rfc9106.txt) | Web password hashing, argon2id ([policy/auth.zig](../../src/policy/auth.zig)) |
-| PHC string format | <https://c2sp.org/phc-strings> | none (no license found) | How the argon2id hashes are written in the store and the users file (`$argon2id$v=19$m=...`), through `std.crypto.argon2` |
+| PHC string format | <https://c2sp.org/phc-strings> | none (no license found) | How argon2id hashes are written in the store and users file (`$argon2id$v=19$m=...`), through `std.crypto.argon2` |
 
 ## RPC
 
@@ -53,8 +53,8 @@ The specifications that shaped zsmbd, with local copies in this directory. Copie
 
 ## Sources and terms
 
-- Microsoft Open Specifications: <https://learn.microsoft.com/openspecs/windows_protocols/>. Microsoft's intellectual property notice in each document permits copies for implementing the protocols.
+- Microsoft Open Specifications: <https://learn.microsoft.com/openspecs/windows_protocols/>. Each document's intellectual property notice permits copies for implementing the protocols.
 - RFCs: <https://www.rfc-editor.org/>, under the IETF Trust's legal provisions.
 - NIST Special Publications: <https://csrc.nist.gov/publications/sp>, works of the U.S. government.
 
-When a new specification influences the code, add its copy here and a row above.
+When a new specification shapes the code, add its copy here and a row above.

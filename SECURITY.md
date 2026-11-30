@@ -1,111 +1,116 @@
 # Security review map
 
-Where zsmbd handles untrusted input or secrets, what guards each place, and
-which tests cover it. Design detail is in [ARCHITECTURE.md](ARCHITECTURE.md).
-Report vulnerabilities privately to the maintainer rather than in a public
-issue.
+Where zsmbd handles untrusted input or secrets, the guards, and the
+tests; design detail is in [ARCHITECTURE.md](ARCHITECTURE.md). Report
+vulnerabilities privately to the maintainer.
 
 ## Trust boundaries
 
 | # | Boundary | Attacker | Guarded by | Tests |
 |---|---|---|---|---|
-| 1 | SMB requests from the network | anyone who can reach port 445 | `wire.slice` (bounds-checked reads; `error.Malformed`), `files.dispatch`; at most 1024 connections, 256 from one address; 60 s to send each frame before signing in, to finish a frame, and to take a write; frame buffers grow as the payload arrives; NTLM NEGOTIATE and mechTypes at most 1 KiB | [files.zig](src/smb/files.zig): unit tests, `fuzz: file commands`; `readFrame grows its buffer as the payload arrives`, `a client that never signs in is dropped after the timeout`, `stop ends a host-adopted connection's task`, `an oversized NEGOTIATE is refused rather than kept` |
+| 1 | SMB requests from the network | anyone who can reach port 445 | `wire.slice` (bounds-checked reads; `error.Malformed`), `files.dispatch`; at most 1024 connections, 256 per address; 60 s to send each frame before signing in, to finish a frame, and to take a write; frame buffers grow as the payload arrives; NTLM NEGOTIATE and mechTypes at most 1 KiB | [files.zig](src/smb/files.zig): unit tests, `fuzz: file commands`; `readFrame grows its buffer as the payload arrives`, `a client that never signs in is dropped after the timeout`, `stop ends a host-adopted connection's task`, `an oversized NEGOTIATE is refused rather than kept` |
 | 2 | Client paths → host paths | authenticated SMB users | `vfs.normalize` (rejects `..`, `:`, control and Windows-illegal characters), `vfs.resolve` (symlinks only inside the share root) | [vfs.zig](src/smb/vfs.zig): `normalize`, `fuzz: normalize`; [files.zig](src/smb/files.zig): `names that leave the share are refused` |
-| 3 | Client wildcard patterns | authenticated SMB users | `vfs.wildcardMatch`: linear-time table, input capped at 1024 bytes | `fuzz: wildcardMatch agrees with the reference matcher`, `wildcardMatch is fast on backtracking patterns` |
+| 3 | Client wildcard patterns | authenticated SMB users | `vfs.wildcardMatch`: linear-time table, input at most 1024 bytes | `fuzz: wildcardMatch agrees with the reference matcher`, `wildcardMatch is fast on backtracking patterns` |
 | 4 | Client offsets and sizes | authenticated SMB users | `vfs.checkRange` (≤ `maxInt(i64)` before any `off_t` cast); READ and WRITE ≤ 4 MiB; copy chunk limits | `client offsets beyond off_t are refused, not trapped`, `fuzz: file commands` |
-| 5 | Authentication tokens | anyone on the network | `spnego.parseClientToken`, `ntlm.authenticate` (NTLMv2 only, constant-time proof check); SMB 3.1.1 or later only, so preauthentication integrity binds session keys to the negotiation and defeats downgrades | MS-NLMP 4.2.4 vectors, `fuzz: parseClientToken`, `fuzz: NEGOTIATE and AUTHENTICATE parsing` |
+| 5 | Authentication tokens | anyone on the network | `spnego.parseClientToken`, `ntlm.authenticate` (NTLMv2 only, constant-time proof check); SMB 3.1.1+ only, so preauthentication integrity binds session keys to the negotiation against downgrades | MS-NLMP 4.2.4 vectors, `fuzz: parseClientToken`, `fuzz: NEGOTIATE and AUTHENTICATE parsing` |
 | 6 | DCE/RPC on `IPC$` | anonymous sessions | `rpc.Pipe.write` (fragment length, auth trailer, 64 KiB stub cap, 256 KiB unread-response cap, requests only after a bind, one pass over the input) | `bind then NetrShareEnum level 1`, `a flood of PDUs is refused once responses back up`, `fuzz: DCE/RPC pipe` |
 | 7 | UTF-16 names | all of the above | `wire.utf16ToUtf8` (invalid sequences become U+FFFD) | `fuzz: UTF-16 decoding round-trips` |
-| 8 | Admin HTTP API | web pages in the admin's browser; local users | `X-Zsmbd: 1` on every POST, PUT, and DELETE; SameSite=Strict HttpOnly cookie; no CORS; 64 KiB body cap (a larger body closes the connection unread); at most 64 connections, each read and write within 30 s; sign-ins one at a time, each failure holding the next for 750 ms; on loopback, a `Host` of `localhost`, `127.x.x.x`, or `[::1]`; request bodies parsed by `std.json` into typed structs (unknown fields refused where a typo would drop a password), std's own parser, not fuzzed here | `fuzz: cookie and query parsing`, `a loopback console answers only to loopback names`, `the API answers over a socket: sign-in, then a share change without a kick`, `a session ends when its user's web password changes elsewhere` |
+| 8 | Admin HTTP API | web pages in the admin's browser; local users | `X-Zsmbd: 1` on every POST, PUT, and DELETE; SameSite=Strict HttpOnly cookie; no CORS; 64 KiB body cap (a larger body closes the connection unread); at most 64 connections, each read and write within 30 s; one sign-in at a time, each failure holding the next for 750 ms; on loopback, a `Host` of `localhost`, `127.x.x.x`, or `[::1]`; bodies parsed by `std.json` (std's parser, not fuzzed here) into typed structs, refusing unknown fields where a typo would drop a password | `fuzz: cookie and query parsing`, `a loopback console answers only to loopback names`, `the API answers over a socket: sign-in, then a share change without a kick`, `a session ends when its user's web password changes elsewhere` |
 | 9 | Text configuration and users files | local users who can write them | `textconf.parseConf`, `textusers.parseUsers`; a broken file keeps the last good contents and blocks writes | `fuzz: configuration parsing and editing`, `fuzz: users file parsing` |
-| 9a | `serve` flags and stdin users: `--share`, `--user`, `--smb-user`, `--web-user`, `--users -` | the invoking user; other local users reading `ps` | `ephemeral.Spec` (`addShare`, `addLine`, `addText`, `addPassword`: the same validators as `share add` and `user add`); ephemeral entries change only in memory, through the web console (`Db`); argv secrets masked right after parsing (`cli.maskSecret`) | [policy/ephemeral.zig](src/policy/ephemeral.zig) unit tests, `fuzz: ephemeral login and share specs` |
+| 9a | `serve` flags and stdin users: `--share`, `--user`, `--smb-user`, `--web-user`, `--users -` | the invoking user; other local users reading `ps` | `ephemeral.Spec` (`addShare`, `addLine`, `addText`, `addPassword`: the validators of `share add` and `user add`); entries change only in memory, through the web console (`Db`); argv secrets masked after parsing (`cli.maskSecret`) | [policy/ephemeral.zig](src/policy/ephemeral.zig) unit tests, `fuzz: ephemeral login and share specs` |
 | 10 | Validation of admin input | admins, the CLI | [policy/auth.zig](src/policy/auth.zig): `validateUserName`, `validateShareName`, `validateSharePath`, `validateComment`, `normalizeSetting` | `validation` |
-| 11 | SMB frames and compound chains | anyone on the network | `conn.readFrame` (4 MiB + 64 KiB cap), `conn.nextInChain` (alignment and bounds), `Credits` (message-ID window), `conn.smb1OffersSmb2`; bad or missing AES-CMAC signatures (`conn.signatureValid`) and plain frames on encrypting sessions are refused, except that an unsigned CANCEL (verified only when flagged signed, MS-SMB2 3.3.5.16) can end a pending CHANGE_NOTIFY on its connection; transform frames (`conn.transformSession`, `conn.unseal`) must name a keyed session, match their size, decrypt, and carry only that session's requests, or the connection closes | [conn.zig](src/smb/conn.zig) unit tests, `fuzz: frames, compound chains, and credits` |
+| 11 | SMB frames and compound chains | anyone on the network | `conn.readFrame` (4 MiB + 64 KiB cap), `conn.nextInChain` (alignment and bounds), `Credits` (message-ID window), `conn.smb1OffersSmb2`; bad or missing AES-CMAC signatures (`conn.signatureValid`) and plain frames on encrypting sessions refused, except an unsigned CANCEL (verified only when flagged signed, MS-SMB2 3.3.5.16) may end a pending CHANGE_NOTIFY on its connection; a transform frame (`conn.transformSession`, `conn.unseal`) that doesn't name a keyed session, match its size, decrypt, and carry only that session's requests closes the connection | [conn.zig](src/smb/conn.zig) unit tests, `fuzz: frames, compound chains, and credits` |
 | 12 | NEGOTIATE, SESSION_SETUP, and TREE_CONNECT | anyone on the network (NEGOTIATE, SESSION_SETUP); SMB sessions (TREE_CONNECT) | `handshake.negotiate` (bounds-checked contexts, SHA-512 required, one of each context), `handshake.sessionSetup` (64 sessions per connection, never compounded, failed exchanges removed, mechListMIC checked in constant time, no binding or reauthentication), `handshake.treeConnect` and `shareName` (path syntax, share lookup, `realpath`, anonymous rules, 256 trees per session) | [handshake.zig](src/smb/handshake.zig) unit tests, `fuzz: NEGOTIATE, SESSION_SETUP, and TREE_CONNECT` |
-| 13 | Control socket requests | other processes of the same user (root too); anyone who can reach the socket file | socket mode 0600 (umask 0177 while binding), peer user ID must be the server's or root (`peerUid`), one line of at most 256 bytes, fixed verbs (`control.parse`), 2 s timeouts, a regular file is never replaced and a live socket is never taken over | [control.zig](src/control/control.zig) unit tests, `fuzz: control requests and replies` |
-| 14 | libsmbd's host (`Host`): shares, NT hashes | none: the embedding program is trusted, but its shares may name paths that later move | C callers: NULL arguments refused, a user name over 256 bytes or holding a NUL is no user, strings copied in (`smbd_shares_add`), NT hashes wiped after use ([smbd_c.zig](src/smbd_c.zig)); share paths re-resolved with `realpath` and checked to be directories at every TREE_CONNECT; names matched case-insensitively; host errors fail the request (`error.HostFailed`), not the server | [handshake.zig](src/smb/handshake.zig): TREE_CONNECT tests (`TestHost`); [test/c/smoke.c](test/c/smoke.c) |
+| 13 | Control socket requests | the same user's other processes (root too); anyone reaching the socket file | socket mode 0600 (umask 0177 while binding); peer user ID the server's or root (`peerUid`); one line of at most 256 bytes; fixed verbs (`control.parse`); 2 s timeouts; never replaces a regular file or takes over a live socket | [control.zig](src/control/control.zig) unit tests, `fuzz: control requests and replies` |
+| 14 | libsmbd's host (`Host`): shares, NT hashes | none (trusted), but share paths may move | C callers: NULL arguments refused, a user name over 256 bytes or holding a NUL is no user, strings copied in (`smbd_shares_add`), NT hashes wiped after use ([smbd_c.zig](src/smbd_c.zig)); share paths re-resolved with `realpath` and checked to be directories at every TREE_CONNECT; names matched case-insensitively; host errors fail the request (`error.HostFailed`), not the server | [handshake.zig](src/smb/handshake.zig): TREE_CONNECT tests (`TestHost`); [test/c/smoke.c](test/c/smoke.c) |
 
 ## Secrets
 
 | Secret | Stored as | Notes |
 |---|---|---|
-| SMB password | NT hash (MD4 of UTF-16LE) | Password-equivalent ("pass the hash"). SQLite or the users file (mode 0600, the database's when zsmbd creates it, with a warning when others can read either). The web console hashes it in the browser ([nthash_wasm.zig](src/nthash_wasm.zig)). |
+| SMB password | NT hash (MD4 of UTF-16LE) | Password-equivalent ("pass the hash"). In SQLite or the users file (mode 0600, the database's too when zsmbd creates it; a warning when others can read either). The web console hashes it in the browser ([nthash_wasm.zig](src/nthash_wasm.zig)). |
 | Web password | argon2id (t=2, m=19 MiB) | [policy/auth.zig](src/policy/auth.zig): `hashPassword`, `verifyPassword`. |
-| Session token | 256 bits from the OS's entropy (`randomSecure`), in memory | Looked up in a hash map; a 12-hour sliding expiry; ended by a web password change or clearing, or deletion of the user. |
+| Session token | 256 bits from the OS's entropy (`randomSecure`), in memory | In a hash map; 12-hour sliding expiry; ended by changing or clearing the user's web password, or deleting the user. |
 | SMB session keys | in memory | Derived with `crypto.kdf`; copied into each pending `Notify` so another thread can sign or seal. |
 
-Passwords and hashes given as `serve` arguments are copied, then masked with `X` in place in the process's argv first thing (before the store opens) (`ps` shows the login and `XXXX`, which still gives away the secret's length); what stays exposed is the moment between `exec` and the wipe, shell history, audit logs, and whatever launched `serve`, so `serve` warns whenever one is used. Plaintext passwords are wiped (`secureZero`) after use in the CLI (its
-copy and the stdin reader's buffer), the WebAssembly module, the
-users-file writer, and the web console's request buffer and body; the JSON
-values parsed from a body live in a per-request arena that is freed but not
-wiped. A signal at a password prompt turns terminal echo back on first.
-The first-run `admin` password and session tokens come from the OS's
-entropy (`randomSecure`).
+`serve` copies password and hash arguments, then masks them with `X`
+in argv before the store opens (`ps` shows the login and `XXXX`,
+revealing the length). Still exposed: the moment between `exec` and
+the wipe, shell history, audit logs, and whatever launched `serve`, so
+`serve` warns when one is given. Plaintext passwords are wiped (`secureZero`)
+after use in the CLI (its copy and the stdin buffer), the WebAssembly
+module, the users-file writer, and the web console's request buffer
+and body; JSON values parsed from a body live in a per-request arena,
+freed but not wiped. A signal at a password prompt restores echo
+first. The first-run `admin` password and session tokens come from
+`randomSecure`.
 
 ## Review checklist for changes
 
-- Every read of client data goes through `wire.slice` or checks its length
-  first; no `@intCast` of a client value without a range check.
+- Every read of client data goes through `wire.slice` or checks its
+  length first; no `@intCast` of a client value without a range check.
 - Every client path goes through `vfs.normalize`, then `vfs.resolve`.
-- New parsers of untrusted input get a fuzz target ([shared/fuzz.zig](src/shared/fuzz.zig)) and a
-  row in the table above.
-- No lock is held across socket I/O or a database call (ARCHITECTURE.md
-  section 9).
+- New parsers of untrusted input get a fuzz target
+  ([shared/fuzz.zig](src/shared/fuzz.zig)) and a row in the table
+  above.
+- No lock is held across socket I/O or a database call
+  ([ARCHITECTURE.md](ARCHITECTURE.md) section 9).
 - Secrets never reach logs, URLs, or error messages.
 
 ## Fuzzing
 
-`zig build test` runs each fuzz target on its seeds plus 400 deterministic
-mutations of each seed, so CI catches regressions reproducibly.
-`zig build test --fuzz=1M` adds Zig's coverage-guided fuzzer and saves
-crashing inputs in `.zig-cache/f/`. Run `zig build test` once first; the
-fuzzer needs `.zig-cache/tmp`.
+`zig build test` runs each fuzz target on its seeds plus 400
+deterministic mutations of each, so CI catches regressions
+reproducibly. `zig build test --fuzz=1M` adds Zig's coverage-guided
+fuzzer, saving crashing inputs in `.zig-cache/f/`; it needs
+`.zig-cache/tmp`, so run `zig build test` first.
 
-Fuzzing found, and these were fixed:
+Bugs fuzzing found, since fixed:
 
-- An integer overflow in the RPC parser on an auth length longer than the
-  fragment, plus unbounded stub growth from fragments without the last flag.
-- A process-wide panic on WRITE, READ, or set-size offsets of 2^63 or more.
-- Exponential time in the wildcard matcher (found while writing its target).
-- Edits to `zsmbd.conf` that had no effect when a key appeared twice or also
-  in a `[global]` section.
+- An integer overflow in the RPC parser on an auth length longer than
+  the fragment, and unbounded stub growth from fragments without the
+  last flag.
+- A process-wide panic on WRITE, READ, or set-size offsets of 2^63 or
+  more.
+- Exponential time in the wildcard matcher (found while writing its
+  target).
+- Edits to `zsmbd.conf` that did nothing when a key appeared twice or
+  also in a `[global]` section.
 
 ## Known gaps
 
-- **AES nonces are random**, not counters: 11 random bytes for CCM and 12
-  for GCM per message, so a repeat under one key is negligible at any
-  realistic volume, not impossible.
-- **Key copies.** Each pending CHANGE_NOTIFY holds a copy of its session's
-  signing and encryption keys until it completes; the session's own are
-  wiped when it ends, the copies only freed.
-- **Directory work for signed-in users.** A wildcard pattern of up to 1024
-  bytes costs its length times each name's per entry, and a lookup that
-  misses lists the directory to try other spellings (`findCaseless`). Both
-  are linear and need a session; a cache would trade memory for them.
-- **In-progress sessions don't expire.** A connection keeps up to 64, each
-  holding at most 2 KiB, while it sends a frame a minute; the connection
+- **AES nonces are random**, not counters: 11 random bytes for CCM and
+  12 for GCM per message: a repeat under one key is negligible, not
+  impossible.
+- **Key copies.** Each pending CHANGE_NOTIFY copies its session's
+  signing and encryption keys; the session's are wiped when it ends,
+  the copies only freed.
+- **Directory work for signed-in users.** A wildcard pattern of up to
+  1024 bytes costs its length times each name's per entry, and a missed
+  lookup lists the directory for other spellings (`findCaseless`).
+  Both are linear and need a session; a cache would trade memory for
+  them.
+- **In-progress sessions don't expire.** A connection keeps up to 64,
+  each at most 2 KiB, while it sends a frame a minute; the connection
   caps bound the total.
-
-- **No TLS on the admin server.** It listens on 127.0.0.1 by default; NT
-  hashes and session cookies cross plain HTTP otherwise.
+- **No TLS on the admin server.** It listens on 127.0.0.1 by default;
+  elsewhere NT hashes and session cookies cross plain HTTP.
 - **No `Host` header check off loopback.** A console on another address
-  (`--web 0.0.0.0:PORT`) accepts any `Host`, so a DNS-rebinding page can reach
-  it as same-origin; it has no session cookie for its host name, but it can
-  try passwords, one at a time.
-- **Sign-ins queue.** A stream of failed sign-ins, served one at a time,
-  delays a real one.
+  (`--web 0.0.0.0:PORT`) accepts any `Host`, so a DNS-rebinding page
+  reaches it as same-origin: without a session cookie, but able to try
+  passwords one at a time.
+- **Sign-ins queue.** A stream of failed sign-ins delays a real one.
 - **Few spec vectors for SMB crypto.** Only AES-CMAC has a known-answer
-  test; key derivation, signing, and encryption are checked against in-test
-  clients, real clients (Linux, macOS, Windows; macOS 15's keys were
-  verified independently from a capture), and `zsmbt`, not against
-  published vectors.
-- **The NTLM AUTHENTICATE MIC** (MS-NLMP 3.2.5.1.2) is verified only when
-  the client says it sent one (MsvAvFlags); for the rest, the SPNEGO
+  test; key derivation, signing, and encryption are checked against
+  in-test clients, real clients (Linux, macOS, Windows; macOS 15's keys
+  verified independently from a capture), and `zsmbt`, not published
+  vectors.
+- **The NTLM AUTHENTICATE MIC** (MS-NLMP 3.2.5.1.2) is verified only
+  when the client says it sent one (MsvAvFlags); otherwise the SPNEGO
   mechListMIC and the preauth-bound keys cover tampering.
-- **Host-side races.** A local process could swap a directory for a symlink
-  between resolution and open, or a file for a symlink between `chmodPath`'s
-  check and its `chmod` on hosts where `fchmodat(AT_SYMLINK_NOFOLLOW)` is
-  unsupported (glibc and musl without /proc); byte-range locks are advisory
-  among SMB clients only.
-- **Text-file writes** from two processes at the same moment can lose one
-  change.
+- **Host-side races.** A local process could swap a directory for a
+  symlink between resolution and open, or a file for a symlink between
+  `chmodPath`'s check and its `chmod` where
+  `fchmodat(AT_SYMLINK_NOFOLLOW)` is unsupported (glibc and musl
+  without /proc); byte-range locks are advisory among SMB clients only.
+- **Text-file writes** from two processes at once can lose one change.

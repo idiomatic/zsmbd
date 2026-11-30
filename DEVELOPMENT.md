@@ -1,89 +1,97 @@
 # zsmbd development plans
 
-Work not yet built: Open is intended; Not planned is designed but
-waits for a reason to build it. What is built is documented beside its
-code ([test/torture](test/torture/README.md),
+Unbuilt work: Open is intended; Not planned awaits a reason. Built
+work is documented beside its code
+([test/torture](test/torture/README.md),
 [test/interop](test/interop/README.md),
-[src/smb/README.md](src/smb/README.md)), and its state is in
-[ARCHITECTURE.md](ARCHITECTURE.md) section 13. When a plan here is built,
-move its description there and delete it here.
+[src/smb/README.md](src/smb/README.md)), its state in
+[ARCHITECTURE.md](ARCHITECTURE.md) section 13; a built plan moves
+there.
 
 ## Routine
 
-| Task | Last done | Commit reviewed | Scope |
-|---|---|---|---|
-| Security review | 2026-11-29 | `facf08e` | whole tree |
-| Code review | 2026-11-29 | `facf08e` | whole tree |
-| Doc audit | 2026-11-29 | `facf08e` | every document |
-| Screenshots | never | | |
+Each covers only what changed since the commit it last looked at, and
+its findings go under [Review findings](#review-findings) until fixed or
+accepted as a limit (noted where it applies, with why).
 
-The next review of each kind covers `facf08e..HEAD`. Findings stay
-under [Review findings](#review-findings) until fixed or accepted as a
-limit (noted where it applies, with why).
+| Task | Scope | Last done | Commit |
+|---|---|---|---|
+| Security review | Untrusted SMB clients (before and after signing in), share confinement and symlink races, authentication and crypto, resource limits, the web console, the control socket, secrets at rest, and the CI and release supply chain | 2026-11-29 | `facf08e` |
+| Code review | libsmbd and zsmbd: correctness, clarity, and conformance to [AGENTS.md](AGENTS.md) and the [specifications](docs/specifications/README.md) | 2026-11-29 | `facf08e` |
+| Documentation audit | Every document against current behavior and [AGENTS.md](AGENTS.md) | 2026-11-29 | `facf08e` |
+| Interoperability | By hand from current macOS (Finder, `mount_smbfs`) and Windows (Explorer, `net use`) clients, with captures; [test/interop](test/interop/README.md) covers Linux in CI; `zsmbt` under `--profile samba` and `--profile windows` against those servers | 2026-11-24 (macOS 27.2 only) | `d93226c` |
+| Performance baseline | Sequential read and write throughput (signed and encrypted), metadata-heavy work (Finder listings, `git status`, `rsync`), server-side copies, and latency by connection count, from Linux and macOS clients; profile the hot paths; record the numbers here | Never | |
+| Crash consistency | Kill `serve` at many points (mid-write, mid-rename, during a store or users-file rewrite, with delete-on-close pending); check the store, the text files, and the shares afterward, and that clients reconnect | Never | |
+| Fuzzing campaign | Long ReleaseSafe `--fuzz` runs of every target ([SECURITY.md](SECURITY.md#fuzzing)), on macOS and Linux, beyond CI's weekly 5 hours; triage and fix what's found | Never | |
+| Spec traceability | Each [AGENTS.md](AGENTS.md) line to the code that implements it and a test that checks it; behavior with no line | Never | |
+| libsmbd API review | The public surface embedders use (Humboldt first), in Zig and in [smbd.h](include/smbd.h): minimal, consistent, documented, and stable enough for 1.0 | Never | |
+| Screenshots | The web console, for the README | Never | |
 
 ## Open
 
 ### Review findings
 
-From the 2026-11-29 reviews of `facf08e`, most severe first within each
-group. Bugs marked "reproduced" were run; the rest were read from code.
+From the 2026-11-29 reviews of `facf08e`, most severe first. Bugs
+marked "reproduced" were run; the rest were read from code.
 
 #### Security: SMB
 
 * **Low–medium.** `Node.path` is the last opener's path
-  ([server.zig](src/smb/server.zig) `getNode`), and delete-on-close,
-  rename, `setTimesPath`, `chmodPath`, and `statOpen` use it: with hard
-  links or bind mounts shared between shares, a client acts on the
-  other share's path (even a read-only one). Keep the path per open, or
-  check it is under the tree's root.
-* **Info.** Paths are re-walked from `AT_FDCWD`, so a local user who
-  can write in a share can swap in a symlink and, with `serve` as root,
-  escape it (CVE-2021-20316 class); use `openat2(RESOLVE_BENEATH)` on
-  Linux and `O_NOFOLLOW_ANY` on macOS ([SECURITY.md](SECURITY.md) Known gaps).
+  ([server.zig](src/smb/server.zig) `getNode`), used by
+  delete-on-close, rename, `setTimesPath`, `chmodPath`, and
+  `statOpen`: with hard links or bind mounts across shares, a client
+  acts on the other share's path, even a read-only one. Keep the path
+  per open, or check it is under the tree's root.
+* **Info.** Paths are re-walked from `AT_FDCWD`, so a local user with
+  write access to a share can swap in a symlink and, with `serve` as
+  root, escape it (CVE-2021-20316 class); use `openat2(RESOLVE_BENEATH)` on
+  Linux and `O_NOFOLLOW_ANY` on macOS ([SECURITY.md](SECURITY.md)
+  Known gaps).
 
 #### Security: host
 
 * **Info.** `x86_64_v2+aes+avx` releases SIGILL on AVX-less NAS CPUs
-  (Goldmont, Tremont); a generic x86_64 archive would serve them, at
+  (Goldmont, Tremont); a generic x86_64 archive would serve them at
   software-AES speed.
 
 #### Bugs: SMB
 
 * **Medium.** On case-insensitive host file systems a node's path keeps
-  its latest opener's spelling, and `renameNodes` rewrites paths by exact
-  prefix, so renaming `foo` leaves a node opened as `FOO/x` with a stale
-  path; delete-pending `unlink`, `setTimesPath`, `chmodPath`, and
-  `statOpen` without a descriptor then use it. Likewise a rename updates
-  only the renaming handle's `rel_path`, so other handles on the node
-  (perhaps another connection's) report the old name. (Notifies and the
-  open-beneath check now ignore case, and pending notifies follow a
-  renamed directory.) Key on `(dev, ino)`, or
-  canonicalize the spelling in `resolve`.
+  its latest opener's spelling, and `renameNodes` rewrites paths by
+  exact prefix, so renaming `foo` leaves a node opened as `FOO/x` with a
+  stale path, used by delete-pending `unlink`, `setTimesPath`,
+  `chmodPath`, and descriptor-less `statOpen`. A rename also updates
+  only the renaming handle's `rel_path`, so the node's other handles
+  (perhaps another connection's) report the old name. (Notifies and
+  the open-beneath check ignore case, and pending notifies follow a
+  renamed directory.) Key on `(dev, ino)`, or canonicalize the
+  spelling in `resolve`.
 
 #### Design
 
 * **Stringly typed:** `Server.writeActivity` carries the web API's
-  schema; return an `Activity` snapshot and let `web/` serialize it.
-  (`smbd_activity_json` stays JSON for C hosts, an accepted exception
-  noted in [AGENTS.md](AGENTS.md).)
+  schema; return an `Activity` snapshot for `web/` to serialize
+  (`smbd_activity_json` stays JSON for C hosts, an exception in
+  [AGENTS.md](AGENTS.md)).
 * **Boolean blindness:** `Location.users` plus `users_stdin`, and
   `db_given`, `db_none`, and `memory_only` in `main` (`Db.users_in` is
-  an enum now); `--web`/`--both` compared as strings;
-  `shareCmd`'s `kick: bool`; event kinds as strings through `Host.log`
-  and the C callback; `Negotiated.dialect` and `cipher` as `u16`s;
-  `Watch` rows told apart by `tree_id == 0`; `sign`/`encrypt` bools
-  where a protection union fits; `openFile(create, excl, trunc)`;
+  now an enum); `--web`/`--both` compared as strings; `shareCmd`'s
+  `kick: bool`; event kinds as strings through `Host.log` and the C
+  callback; `Negotiated.dialect` and `cipher` as `u16`s; `Watch` rows
+  told apart by `tree_id == 0`; `sign`/`encrypt` bools where a
+  protection union fits; `openFile(create, excl, trunc)`;
   `client: bool` in NTLM key derivation; `is_write` in `lockConflict`.
-* **Control flags:** web
-  `changeUser(create, no_smb, no_web)`; `revokePasswords(smb, web)`;
-  `warnGuestSigning(?name)`; `printUsage(?cmd)`; `files.closeAll` and
-  `dropWatch` with null meaning all; `vfs.unlink(is_dir)`;
-  `setDelete(value)`; `copyChunk(need_read)`; `winPath(leading)`.
+* **Control flags:** web `changeUser(create, no_smb, no_web)`;
+  `revokePasswords(smb, web)`; `warnGuestSigning(?name)`;
+  `printUsage(?cmd)`; `files.closeAll` and `dropWatch` with null
+  meaning all; `vfs.unlink(is_dir)`; `setDelete(value)`;
+  `copyChunk(need_read)`; `winPath(leading)`.
 * **Waiting outside `std.Io`:** the web console's detached threads (so
   `serve` must `exit` rather than unwind, and `Admin.stop` leaks the
   listener if its self-connect fails); `Shutdown`'s raw thread and pipe
-  (spins on a 0 read; no `CLOEXEC`); all of [vfs.zig](src/smb/vfs.zig)'s file I/O (no
-  cancellation; `EINTR` handled unevenly).
+  (spins on a 0 read; no `CLOEXEC`); all file I/O in
+  [vfs.zig](src/smb/vfs.zig) (no cancellation; uneven `EINTR`
+  handling).
 * **Dead code:** `Open.fileIdMatches`, `Access.any_write`,
   `OpenMode.write`, the `*_ms` timestamps, unread `Negotiated` fields,
   `Pipe.bound`, `completeNotifies`'s `origin`,
@@ -94,32 +102,32 @@ group. Bugs marked "reproduced" were run; the rest were read from code.
 
 #### Tests
 
-* Nothing exercises allocation failure in `dispatch` beyond CREATE and
-  QUERY_DIRECTORY, or a second handle across a rename (see the host-path
-  finding above).
+* Untested: allocation failure in `dispatch` beyond CREATE and
+  QUERY_DIRECTORY, and a second handle across a rename (see the
+  host-path finding above).
 
 ### Browser UI
 
-The web console has sign-in, the SMB password form, and the Shares panel
-(ARCHITECTURE.md section 8). Still to build:
+The web console has sign-in, the SMB password form, and the Shares
+panel ([ARCHITECTURE.md](ARCHITECTURE.md) section 8). To build:
 
-* Activity, polled every few seconds: connections with user, client
-  address, dialect, signing and encryption state, trees, and open
-  files; a kick button; the event log; and the counters.
-* Users: add, delete, and set or clear each password, with the
-  hygiene warnings.
-* Settings: the four, with their defaults and help.
+* Activity, polled every few seconds: connections (user, client
+  address, dialect, signing and encryption, trees, open files), a kick
+  button, the event log, and the counters.
+* Users: add, delete, and set or clear each password, with the hygiene
+  warnings.
+* Settings: the four, with defaults and help.
 * Shares: add, rename, and delete.
 
 ### Interoperability
 
 #### Linux
 
-[test/interop](test/interop/README.md) covers the plan's userspace,
-kernel, and control-socket layers. Still to add: killing the server
-mid-copy, and client reconnection after a control-socket drop.
+[test/interop](test/interop/README.md) covers the userspace, kernel,
+and control-socket layers. To add: killing the server mid-copy, and
+client reconnection after a control-socket drop.
 
-Known gaps, with the client's reaction unverified:
+Known gaps, the client's reaction unverified:
 
 * `STATUS_INVALID_INFO_CLASS` for `FileFsControlInformation`,
   `FileFsObjectIdInformation`, `FileFsLabelInformation`,
@@ -128,37 +136,36 @@ Known gaps, with the client's reaction unverified:
 
 #### Windows
 
-Tried by hand ([ARCHITECTURE.md](ARCHITECTURE.md) section 13). Not yet
-tried: guests (Windows refuses insecure guest logons by default), port
-445, and Office-style locking. Recheck Explorer against the access
-checks added since (QUERY_DIRECTORY needs `FILE_LIST_DIRECTORY`,
-QUERY_INFO's attribute classes `FILE_READ_ATTRIBUTES`, CHANGE_NOTIFY list
-access, and DesiredAccess 0 refused), which Linux and macOS clients
-pass.
+Tried by hand ([ARCHITECTURE.md](ARCHITECTURE.md) section 13).
+Untried: guests (refused by default as insecure guest logons), port
+445, and Office-style locking. Recheck Explorer against the newer
+access checks Linux and macOS pass: QUERY_DIRECTORY needs
+`FILE_LIST_DIRECTORY`, QUERY_INFO's attribute classes
+`FILE_READ_ATTRIBUTES`, CHANGE_NOTIFY list access, and DesiredAccess 0
+is refused.
 
 #### macOS client oddities
 
-Seen on macOS 27.2 with `mount_smbfs`, each refused in the client with
-no request on the wire; compare with Samba before acting:
+Seen on macOS 27.2 with `mount_smbfs`, each refused by the client with
+nothing on the wire; compare with Samba before acting:
 
 * After a listing, `rm` of a name typed precomposed (NFC, `café`) fails
-  with "No such file or directory"; without a listing first, or through
-  Finder, it works. The client sends NFC, and zsmbd stores and lists the
-  name as sent.
+  with "No such file or directory"; without a listing, or in Finder,
+  it works. zsmbd stores and lists the name as the client sent it,
+  NFC.
 * `fcntl` byte-range locks fail with `ENOTSUP`; `flock` sends LOCK and
   works.
 * One Finder eject took 11 s; with the same windows open, two more took
   0.2 s.
 
-Testing in a VM: the first access to a network volume by a process
-raises a privacy prompt ("would like to access files on a network
-volume") and blocks until it is answered, so allow it before
-scripting.
+In a VM, a process's first access to a network volume blocks on a
+privacy prompt ("would like to access files on a network volume");
+allow it before scripting.
 
 #### macOS: named streams and AAPL
 
 Decides whether named streams (in `user.*` xattrs) and Apple's SMB
-extensions (`AAPL`, as in Samba's `vfs_fruit`) are worth reversing the
+extensions (`AAPL`, as in Samba's `vfs_fruit`) justify reversing the
 non-goal in [ARCHITECTURE.md](ARCHITECTURE.md). Measure first.
 
 Setup:
@@ -183,11 +190,11 @@ Workloads, each run three times:
 5. A Time Machine target: does it accept the share at all?
 
 Record per run: SMB requests by command (`tshark -Y smb2 -T fields -e
-smb2.cmd`) and round trips; wall time per workload; `._`
-files created and the largest xattr written (against ext4's one-block
-limit); whether tags, Finder comments, resource forks, and quarantine
-survive a round trip; client errors (`log show --predicate 'subsystem
-== "com.apple.smb"'`).
+smb2.cmd`) and round trips; wall time per workload; `._` files created
+and the largest xattr written (against ext4's one-block limit); whether
+tags, Finder comments, resource forks, and quarantine survive a round
+trip; client errors (`log show --predicate 'subsystem ==
+"com.apple.smb"'`).
 
 Decision:
 
@@ -274,8 +281,8 @@ Methods: Finder Duplicate (⌘D), Finder Option-drag, `cp`
 | C6 | E1 | Z | client-side (two VMs) |
 
 Run each case with `big` and `small/`, and once with `huge`. For cases
-that show copy-chunk, also: overwrite a larger target (it must end at
-the source's size); copy a 0-byte file; cancel a Finder copy of `huge`
+showing copy-chunk, also: overwrite a larger target (it must end at the
+source's size); copy a 0-byte file; cancel a Finder copy of `huge`
 midway (what is left, and do later copies work?); fill the target (a
 small ZFS quota: the status shown, and the connection survives); append
 to the source during the copy (no crash or hang); two copies into one
@@ -301,57 +308,55 @@ with its capture. Then:
 * Any checksum mismatch, or C3 or C4 failing: a zsmbd bug.
 
 First run (Humboldt, 2026-11-11, zsmbd 0.2.1 and 0.2.2): the relay's
-tap saw no IOCTLs and no `AAPL` context in any case or with any method,
-so every copy went through the Mac. That doesn't call for the `AAPL`
-prototype, which needs macOS to send `AAPL` first. Before the rerun:
+tap saw no IOCTLs and no `AAPL` context in any case or method, so every
+copy went through the Mac. The `AAPL` prototype waits until macOS sends
+`AAPL`. Before the rerun:
 
 * Confirm the tap decodes create contexts: `MxAc` and `QFid`, which
-  zsmbd answers, should appear. If they don't, the "no `AAPL`" result
-  stands unverified.
-* Run on a zsmbd release after 0.2.2 (with `8d38c66`: CANCEL, `QFid`,
-  and `STATUS_NOT_SAME_DEVICE`), and record the version.
+  zsmbd answers, should appear; if not, "no `AAPL`" is unverified.
+* Run a zsmbd release after 0.2.2 (with `8d38c66`: CANCEL, `QFid`, and
+  `STATUS_NOT_SAME_DEVICE`), and record the version.
 
 Oddities from the first run, each needing evidence before zsmbd acts:
 
-* Files at `tank`'s root seemed to vanish. Likely the file-ID
-  collisions across datasets fixed in 0.2.2; compare `ls -la` on the
-  Mac with `ls -lai` in the zfs VM.
+* Files at `tank`'s root seemed to vanish, likely the cross-dataset
+  file-ID collisions fixed in 0.2.2; compare `ls -la` on the Mac with
+  `ls -lai` in the zfs VM.
 * `e1/src/tagged` became a directory after a failed `ditto`. Compare
   `ls -li` in the ext4 VM with the Mac's view, before and after a
   remount: a file in the VM means the Mac cached a reused inode's old
-  type (see "File ID generations").
+  type (see [File ID generations](#file-id-generations)).
 * `ditto` fails on its `.BC.T_*` temporary files ("Operation not
-  permitted" on ext4, "Attribute not found" on ZFS), and `cp -c` reports
-  "fchmod failed: No such file or directory" though the data matches.
-  zsmbd stores no extended attributes, so these come from its replies:
-  send the last 20 or so requests before each error (command, path,
-  CREATE disposition and options, info class, status).
+  permitted" on ext4, "Attribute not found" on ZFS), and `cp -c`
+  reports "fchmod failed: No such file or directory" though the data
+  matches. zsmbd stores no extended attributes, so these come from its
+  replies: send the last 20 or so requests before each error (command,
+  path, CREATE disposition and options, info class, status).
 
 #### macOS: unmount hang (Humboldt)
 
-Humboldt saw `umount` of one share over seven nested file systems stay
-in uninterruptible wait, with libsmbd alive, and a kernel panic after
-the VM was killed under the stuck mount (its notes:
+Humboldt saw `umount` of one share over seven nested file systems stuck
+in uninterruptible wait, libsmbd alive, and a kernel panic after the
+VM was killed under it (notes:
 `docs/zsmbd-unmount-hang.draft.md` in Humboldt). The prime suspect,
 CANCEL dropped unless signed and naming the target's session, is fixed
 in `8d38c66` and guarded by `zsmbt`'s `notify` suite; CLOSE,
 TREE_DISCONNECT, LOGOFF, and connection loss already completed pending
 notifies, and every request of a compound is answered.
 
-To close it: Humboldt reruns the single-share scenario on a release after
-0.2.2 with its tap listing requests that have no final response. If
-`umount` still hangs, that list names the request; turn it into a
-`zsmbt` test. Not yet ruled out: a request blocked in a syscall on a
-file system the guest is unmounting.
+To close it: Humboldt reruns the single-share scenario on a release
+after 0.2.2, its tap listing requests with no final response. If
+`umount` still hangs, that list names the request; make it a `zsmbt`
+test. Not yet ruled out: a request blocked in a syscall on a file
+system the guest is unmounting.
 
 ### File ID generations
 
-A file deleted outside SMB frees its inode, a new file or directory
-reuses it, and macOS keeps the old file's type under that file ID.
-Folding the inode's generation into the 64-bit ID (`FS_IOC_GETVERSION`
-on Linux; `st_gen` on macOS, root only) would give the new file a new
-ID. Decide how the ID stays stable, and what file systems without
-generations get.
+A file deleted outside SMB frees its inode for reuse, and macOS keeps
+the old file's type under that file ID. Folding the inode's generation
+into the 64-bit ID (`FS_IOC_GETVERSION` on Linux; `st_gen` on macOS,
+root only) would give the new file a new ID. Decide how the ID stays
+stable, and what file systems without generations get.
 
 ### zsmbt
 
@@ -374,32 +379,33 @@ Remaining work on [test/torture](test/torture/README.md), in order:
 | `confine` | `..`, absolute paths, backslashes, symlinks in and out of the share, case-folding collisions |
 | `refuse` | Leases, oplocks, durable handles, streams, DFS, multichannel: each gets its documented status |
 
-Departures from MS-SMB2 noticed while writing the file suites, neither
-tested nor fixed:
+Departures from MS-SMB2 found while writing the file suites, untested
+and unfixed:
 
-* QUERY_DIRECTORY clamps an `OutputBufferLength` above `MaxTransactSize`
-  where 3.3.5.18 says it SHOULD fail with `STATUS_INVALID_PARAMETER`.
+* QUERY_DIRECTORY clamps an `OutputBufferLength` above
+  `MaxTransactSize` where 3.3.5.18 says it SHOULD fail with
+  `STATUS_INVALID_PARAMETER`.
 * `FilePositionInformation` reports the handle's position where
   3.3.5.20.1 says the server SHOULD report zero.
 * A `STATUS_INFO_LENGTH_MISMATCH` error body has `ByteCount` 0 where
   3.3.5.20.1 says it MUST be 8 on 3.1.1 (an empty error context).
 
-The tests that skip under `--profile samba` and `--profile windows`, and
-the expectations they leave in place, have not been run against either
+The tests that skip under `--profile samba` and `--profile windows`,
+and the expectations they leave, have not been run against either
 server.
 
 ### Known SMB exploits
 
-Show, and keep showing, that the publicly documented attacks on other
-SMB servers don't apply. Only against zsmbd instances started for the
-purpose, on loopback or a lab network; tests send hostile protocol input
-and assert refusal, never exploitation. Check each CVE number against
-its advisory before citing it.
+Show, and keep showing, that public attacks on other SMB servers don't
+apply. Only against zsmbd instances started for it, on loopback or a
+lab network; tests send hostile input and assert refusal, never
+exploitation. Check each CVE number against its
+advisory before citing it.
 
 Tiers: 1, in-tree tests through `conn.handleFrame` (`TestConn`, fuzz
-seeds); 2, public scanners against a live instance (not planned, below);
-3, a written argument in [SECURITY.md](SECURITY.md) where a test can't
-show it.
+seeds); 2, public scanners against a live instance (not planned,
+below); 3, a written argument in [SECURITY.md](SECURITY.md) where a
+test can't show it.
 
 | Class | Example | Expectation | Tier |
 |---|---|---|---|
@@ -430,8 +436,9 @@ Question: a per-connection memory cap as a setting, or fixed?
 
 Tier 2 above, until tier 1 is done and someone asks for it:
 
-* `test/security/scan.sh`, in the style of [test/interop/run.sh](test/interop/run.sh): a
-  throwaway `zsmbd --db none serve` on a high port, Impacket and nmap's
+* `test/security/scan.sh`, in the style of
+  [test/interop/run.sh](test/interop/run.sh): a throwaway
+  `zsmbd --db none serve` on a high port, Impacket and nmap's
   `smb-vuln-*` and `smb-protocols`, pass or fail per row; nothing sent
   off the machine. A weekly CI job, if CI may install them.
 * Windows server bugs with public write-ups added to the catalog.
@@ -448,8 +455,8 @@ The exit status and per-test lines suffice for CI and local runs:
 
 ### Diagnostics
 
-For failures seen only on someone else's machine; the automated
-interop tests, `zsmbt`, and the release archives cover today's needs:
+For failures seen only on others' machines; the interop tests,
+`zsmbt`, and release archives suffice today:
 
 * `--log-level LEVEL`.
 * `--trace FILE`: one line per SMB request (time, connection, command,
@@ -458,25 +465,25 @@ interop tests, `zsmbt`, and the release archives cover today's needs:
 * `zsmbd diag`: a `status` verb on the control socket printing version,
   build, platform, listeners, settings, shares, and the connections,
   sessions, trees, and opens.
-* CI uploads each built binary as an artifact, so a Linux tester need
-  not build (cross-compiling from macOS fails: zsmbd links the target's
-  `libsqlite3`).
+* CI uploads each built binary as an artifact, so a Linux tester
+  needn't build (cross-compiling from macOS fails: zsmbd links the
+  target's `libsqlite3`).
 
-Question: is a header-only trace enough, or should failing requests also get
-a hex dump?
+Question: is a header-only trace enough, or should failing requests
+also get a hex dump?
 
 ### zsmbx: crypto cross-check
 
-`zsmbt` shares [shared/crypto.zig](src/shared/crypto.zig) with the server, so a wrong primitive
-would cancel out. `zsmbx` would check it differentially against
-independent implementations. Not planned: real clients (Linux, macOS,
-and Windows) already agree with the server's keys, signatures, and
-encryption, and it needs external libraries.
+`zsmbt` shares [shared/crypto.zig](src/shared/crypto.zig) with the
+server, so a wrong primitive would cancel out; `zsmbx` would check it
+against independent implementations. Not planned: real clients (Linux,
+macOS, and Windows) already agree with the server's crypto, and it
+needs external libraries.
 
-* In `test/crypto-xcheck/` with its own [build.zig](build.zig), never linked into
-  `zsmbd` or `zsmbt`, and kept out of releases. Its references are an
-  exception to the one-external-library rule; record it in
-  [AGENTS.md](AGENTS.md) when built.
+* In `test/crypto-xcheck/` with its own [build.zig](build.zig), never
+  linked into `zsmbd` or `zsmbt`, and kept out of releases. Its
+  references are an exception to the one-external-library rule;
+  record it in [AGENTS.md](AGENTS.md) when built.
 * References: OpenSSL `libcrypto` (MD4 through the legacy provider),
   the RustCrypto crates (reading a vector file), and optionally Python
   `cryptography`; `smbclient` as an end-to-end oracle for NTLMv2 and
@@ -489,20 +496,21 @@ encryption, and it needs external libraries.
   SMB 3.1.1 labels, AES-128-CMAC, AES-128-CCM and GCM, and SHA-512
   preauth chaining. Also tampering: a flipped ciphertext, tag, or nonce
   bit fails, and a reference's CCM message decrypts.
-* Runs nightly and when [src/shared/crypto.zig](src/shared/crypto.zig) changes; not in
-  `zig build test`.
+* Runs nightly and when [src/shared/crypto.zig](src/shared/crypto.zig)
+  changes; not in `zig build test`.
 
 ### Pluggable file systems
 
-A proposal from a libsmbd user: serve a share from a backend the host
-supplies instead of a POSIX directory. Not planned until the user
-answers the questions at the end.
+A libsmbd user's proposal: serve a share from a host-supplied backend
+instead of a POSIX directory. Not planned until the user answers the
+closing questions.
 
-The seam mostly exists: [smb/files.zig](src/smb/files.zig) makes no POSIX call of its own,
-going through about 30 functions in [smb/vfs.zig](src/smb/vfs.zig). Three things outside
-it assume POSIX: the node table (`Server.nodes`) keyed by
-`(st_dev, st_ino)`; host paths in nodes, `renameNodes`, and `dirChanged`;
-and `Host.Share` naming a directory resolved with `realpath`.
+The seam mostly exists: [smb/files.zig](src/smb/files.zig) makes no
+POSIX call of its own, going through about 30 functions in
+[smb/vfs.zig](src/smb/vfs.zig). Three things outside it assume POSIX:
+the node table (`Server.nodes`) keyed by `(st_dev, st_ino)`; host
+paths in nodes, `renameNodes`, and `dirChanged`; and `Host.Share`
+naming a directory resolved with `realpath`.
 
 Design (names provisional):
 
@@ -535,7 +543,7 @@ pub const Handle = u64; // opaque to the core
   `read`, `stat`, `list`, and `volume`.
 * The POSIX backend takes `realpath`, symlink confinement,
   `O_NOFOLLOW`, `statx` and Darwin `statfs`, errno mapping, and the
-  residual race (ARCHITECTURE.md section 7.7).
+  residual race ([ARCHITECTURE.md](ARCHITECTURE.md) section 7.7).
 * Change notification uses `(share, relative path)`; a backend may
   report outside changes through a `changed(dir_path)` callback.
 * Backend calls run on the connection's task, may block, and hold no
@@ -544,9 +552,9 @@ pub const Handle = u64; // opaque to the core
 Plan, each step releasable alone:
 
 1. Refactor `vfs` into `Fs` with no change in behavior, plus an
-   in-memory backend (`smb/memfs.zig`) for the [files.zig](src/smb/files.zig) tests and
-   fuzzing; checked by the unit tests, `zsmbt`, `test/interop`, and a
-   Windows rerun.
+   in-memory backend (`smb/memfs.zig`) for the
+   [files.zig](src/smb/files.zig) tests and fuzzing; checked by the
+   unit tests, `zsmbt`, `test/interop`, and a Windows rerun.
 2. `Host.Share` gains `fs: ?Fs`; a section and a read-only in-memory
    example in [src/smb/README.md](src/smb/README.md).
 3. A C interface, designed with the user's backend: callbacks per
@@ -554,11 +562,12 @@ Plan, each step releasable alone:
    `smbd_shares_add`.
 
 Risks: the largest change yet (node identity and paths move through
-[files.zig](src/smb/files.zig), renames, server-side copy, and notification); POSIX details
-that must survive (case-only renames, renames over open files,
-attribute-only opens, `..` of the share root); a backend is trusted code
-(a [SECURITY.md](SECURITY.md) row and a fuzz target for the interface).
+[files.zig](src/smb/files.zig), renames, server-side copy, and
+notification); POSIX details that must survive (case-only renames,
+renames over open files, attribute-only opens, `..` of the share
+root); a backend is trusted code (a [SECURITY.md](SECURITY.md) row and
+a fuzz target for the interface).
 
 Questions for the user: what is behind it; writable, or read-only or
-write-once; Zig or C; directory sizes; outside changes shown live; large
-files and latency (read-ahead or caching in the core)?
+write-once; Zig or C; directory sizes; outside changes shown live;
+large files and latency (read-ahead or caching in the core)?
