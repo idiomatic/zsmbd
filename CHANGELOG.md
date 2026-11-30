@@ -15,6 +15,7 @@ the version lives in `build.zig.zon`, and each release is tagged `vX.Y.Z`.
 - The web console's WebAssembly NT hasher is built ReleaseSafe (stripped, 11 KB instead of 6 KB), so a failed safety check traps instead of being undefined behavior; the page then drops it and has the server hash the password.
 
 ### Fixed
+- A plain CANCEL naming an unknown session could end a CHANGE_NOTIFY requested sealed, SET_INFO's payload wasn't charged credits (MS-SMB2 3.3.5.2.5), and NTLM verification left the NT hash and its derived keys on the stack.
 - One host could take all 1024 connections. A single address may now hold at most 256.
 - A failed SMB logon was answered at once, and an unknown user faster than a wrong password, so guessing was unthrottled and timing told which user names exist. An unknown user now costs the same HMAC work, and a failed logon waits 500 ms before its answer.
 - The user and workstation names a client sends before signing in reached the log raw, so newlines or terminal escapes in them could forge log lines. Control characters in SMB events now become `?`, and a message cut at the event's length no longer ends mid-character.

@@ -725,7 +725,8 @@ the session's encryption key (`Reply.seal`), even if the chain logged off.
 Plain requests on encrypting sessions get `STATUS_ACCESS_DENIED`; CANCEL is
 ignored. A CANCEL is verified only when flagged signed, and finds its
 target by async or message ID on the connection, whatever session it names
-(MS-SMB2 3.3.5.16). Threading rules for the handler are in section 9.
+(MS-SMB2 3.3.5.16), except that a CANCEL that arrived plain can't end a
+notify that was requested sealed. Threading rules for the handler are in section 9.
 
 Request processing per frame:
 

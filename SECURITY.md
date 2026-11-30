@@ -67,6 +67,12 @@ Fuzzing found, and these were fixed:
 
 ## Known gaps
 
+- **AES nonces are random**, not counters: 11 random bytes for CCM and 12
+  for GCM per message, so a repeat under one key is negligible at any
+  realistic volume, not impossible.
+- **Key copies.** Each pending CHANGE_NOTIFY holds a copy of its session's
+  signing and encryption keys until it completes; the session's own are
+  wiped when it ends, the copies only freed.
 - **Directory work for signed-in users.** A wildcard pattern of up to 1024
   bytes costs its length times each name's per entry, and a lookup that
   misses lists the directory to try other spellings (`findCaseless`). Both

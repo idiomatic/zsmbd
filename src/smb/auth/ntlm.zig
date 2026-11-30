@@ -245,13 +245,14 @@ pub fn authenticate(
     // tell which names exist; `known` keeps its stand-in hash from ever
     // being accepted.
     var known = true;
-    const nt_hash = lookup(lookup_ctx, user) catch |e| switch (e) {
+    var nt_hash = lookup(lookup_ctx, user) catch |e| switch (e) {
         error.NoSuchUser => blk: {
             known = false;
             break :blk @as([16]u8, @splat(0));
         },
         else => |x| return x,
     };
+    defer std.crypto.secureZero(u8, &nt_hash);
 
     const user_up = try wire.upperUtf16(gpa, user);
     defer gpa.free(user_up);
@@ -264,6 +265,7 @@ pub fn authenticate(
     const blob = nt[16..];
     for (candidates) |dom| {
         var owf: [16]u8 = undefined;
+        defer std.crypto.secureZero(u8, &owf);
         var h = HmacMd5.init(&nt_hash);
         h.update(user_up);
         h.update(dom);
@@ -277,6 +279,7 @@ pub fn authenticate(
         if (!std.crypto.timing_safe.eql([16]u8, calc, proof.*) or !known) continue;
 
         var base: [16]u8 = undefined;
+        defer std.crypto.secureZero(u8, &base);
         HmacMd5.create(&base, proof, &owf);
         // The exported session key is the base key, unless the client
         // exchanged a random one (MS-NLMP 3.2.5.1.2): then it must have

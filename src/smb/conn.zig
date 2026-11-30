@@ -270,8 +270,10 @@ pub const Conn = struct {
     const Match = union(enum) {
         path: []const u8,
         handle: u64,
-        /// CANCEL: by async ID, or by message ID for a request still synchronous.
-        cancel: struct { is_async: bool, id: u64 },
+        /// CANCEL: by async ID, or by message ID for a request still
+        /// synchronous. One that arrived plain can't end a notify that was
+        /// requested sealed (whatever session it names).
+        cancel: struct { is_async: bool, id: u64, sealed: bool },
     };
 
     /// Complete the matching notifies from this connection's own thread.
@@ -296,7 +298,7 @@ pub const Conn = struct {
                 const n = &c.notifies.items[i];
                 const hit = n.done == null and switch (m) {
                     .handle => |v| n.volatile_id == v,
-                    .cancel => |k| k.id == if (k.is_async) n.async_id else n.msg_id,
+                    .cancel => |k| k.id == (if (k.is_async) n.async_id else n.msg_id) and (k.sealed or !n.encrypt),
                     // Any spelling of the directory: at worst a watcher of
                     // another directory, on a case-sensitive file system,
                     // re-lists for nothing.
@@ -563,7 +565,7 @@ pub fn requiredCharge(cmd: Command, b: []const u8) u64 {
         }
     };
     const size: u64 = switch (cmd) {
-        .read, .write, .change_notify => g.at(b, 4),
+        .read, .write, .change_notify, .set_info => g.at(b, 4),
         .query_info => @max(g.at(b, 4), g.at(b, 12)),
         .query_directory => g.at(b, 28),
         .ioctl => @max(g.at(b, 28), g.at(b, 44)),
@@ -903,6 +905,7 @@ fn cancel(c: *Conn, msg: []const u8, encrypted: bool) void {
     c.finishNotifies(.{ .cancel = .{
         .is_async = is_async,
         .id = if (is_async) wire.get64(msg, 32) else wire.get64(msg, 24),
+        .sealed = encrypted,
     } }, Status.cancelled);
 }
 
@@ -1442,6 +1445,21 @@ test "a compound's responses stop short of a frame's limit" {
     // Three 4 MiB reads fit; the rest of the chain fails.
     try testing.expectEqualSlices(u32, &.{ Status.success, Status.success, Status.success, Status.success, Status.insufficient_resources, Status.insufficient_resources }, &statuses);
     try testing.expect(out.len() <= 0xFFFFFF - transform_size);
+}
+
+test "a plain CANCEL leaves a sealed notify alone" {
+    var t: TestConn = undefined;
+    try t.init();
+    defer t.deinit();
+    const gpa = testing.allocator;
+    _ = try t.conn.queueNotify(.{ .async_id = 0, .msg_id = 9, .session_id = 7, .tree_id = 3, .volatile_id = 1, .dir_path = try gpa.dupeSentinel(u8, "/srv/data", 0), .watch_tree = false, .sign = false, .signing_key = @splat(0), .encrypt = true, .enc_key = @splat(0) });
+    t.conn.releaseNotifies();
+    // Naming a session that doesn't exist, by message ID.
+    var m: [hdr + 4]u8 = @splat(0);
+    testHeader(&m, .cancel, 9, 0, 0);
+    wire.put64(&m, 40, 12345);
+    cancel(t.conn, &m, false);
+    try testing.expectEqual(@as(usize, 1), t.conn.notifies.items.len);
 }
 
 test "pending notifies follow a renamed directory" {

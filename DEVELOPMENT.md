@@ -36,14 +36,10 @@ group. Bugs marked "reproduced" were run; the rest were read from code.
   links or bind mounts shared between shares, a client acts on the
   other share's path (even a read-only one). Keep the path per open, or
   check it is under the tree's root.
-* **Info.** Random (not counter) AES nonces; keys copied into `Notify`
-  and NTLM intermediates on the stack aren't zeroed; SET_INFO's
-  BufferLength isn't charged credits; a CANCEL naming an unknown session
-  ends notifies of an encrypting session. Known gap, restated: paths
-  are re-walked from `AT_FDCWD`, so a local user who can write in a
-  share can swap in a symlink and, with `serve` as root, escape it
-  (CVE-2021-20316 class); use `openat2(RESOLVE_BENEATH)` on Linux and
-  `O_NOFOLLOW_ANY` on macOS.
+* **Info.** Paths are re-walked from `AT_FDCWD`, so a local user who
+  can write in a share can swap in a symlink and, with `serve` as root,
+  escape it (CVE-2021-20316 class); use `openat2(RESOLVE_BENEATH)` on
+  Linux and `O_NOFOLLOW_ANY` on macOS (SECURITY.md Known gaps).
 
 #### Security: host
 
