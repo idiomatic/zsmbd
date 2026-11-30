@@ -18,8 +18,8 @@ pub const usage =
     \\
     \\  serve [--smb [ADDR:]PORT]    default: 0.0.0.0:445 (0.0.0.0:4450 as user)
     \\        [--web [ADDR:]PORT]    admin web console, off unless given
-    \\        [--share NAME:PATH[:OPTIONS[:TEXT]]]
-    \\        [--user LOGIN:NT_HASH:WEB_HASH]
+    \\        [--share NAME:PATH[:OPTIONS[:TEXT]]]    ephemeral
+    \\        [--user LOGIN:NT_HASH:WEB_HASH]    ephemeral
     \\        [--smb-user LOGIN:PASSWORD]    ephemeral
     \\        [--web-user LOGIN:PASSWORD]    ephemeral
     \\  user list
@@ -59,7 +59,7 @@ pub const usage =
     \\--users FILE keeps users in one; either or both may be given, and the
     \\files may be edited by hand. With both, no database is used.
     \\--users - (with serve only) reads users-file text from stdin instead:
-    \\ephemeral and read-only, with no stored users.
+    \\the only users, in memory until exit (the web console may change them).
     \\Ephemeral entries (repeatable flags; OPTIONS are ro, rw, guest, noguest)
     \\hide stored ones of the same name; the web console edits and deletes them
     \\like stored ones, until exit. Passwords and

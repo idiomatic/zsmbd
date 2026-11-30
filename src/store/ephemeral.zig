@@ -1,5 +1,6 @@
 //! Shares and users given to `serve` on the command line or on stdin: kept in
-//! memory only, never written to the store, and read-only to every command.
+//! memory only and never written to the store; the web console changes them
+//! there, and the CLI can't reach them.
 //! They shadow stored entries of the same name.
 //!
 //! Callers serialize access (Db.mutex).
@@ -102,8 +103,8 @@ pub const Ephemeral = struct {
         return false;
     }
 
-    /// Replaces share `old`'s fields with a copy of `share`'s (the name keeps
-    /// its stored spelling); the share stays ephemeral.
+    /// Replaces share `old` with a copy of `share` (its spelling of the name
+    /// included); the share stays ephemeral.
     pub fn changeShare(e: *Ephemeral, old: *Share, share: Share) Allocator.Error!void {
         var n = try share.dupe(e.gpa);
         n.ephemeral = true;

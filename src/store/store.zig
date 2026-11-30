@@ -2,7 +2,7 @@
 //! settings with shares and users, is backed by SQLite (sqlite.zig) or by a
 //! plain-text file (textconf.zig, textusers.zig), independently. Ephemeral
 //! shares and users (ephemeral.zig) sit in front of them: they are found
-//! first, shadow stored entries, and refuse changes. All access is
+//! first, shadow stored entries, and change in memory only. All access is
 //! serialized through a mutex; the SMB and web threads share it.
 
 const std = @import("std");

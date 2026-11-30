@@ -116,7 +116,9 @@ Connect from a client. On port 4450, name the port, as in
 ## Command line
 
 ```
-zsmbd [--db PATH|none] [--config FILE] [--users FILE|-] CMD
+zsmbd [--db PATH|none] [--config FILE]
+      [--users FILE|-] [--socket PATH] CMD
+zsmbd --version
 
   serve [--smb [ADDR:]PORT]
           default: 0.0.0.0:445 (0.0.0.0:4450 as user)
@@ -196,7 +198,7 @@ Anonymous clients can't sign, so a guest share admits them only when
 zsmbd warns about each guest share.
 
 ```bash
-zsmbd set encrypt yes
+zsmbd --db zsmbd.db set encrypt yes
 ```
 
 The web console runs only when `serve` is given `--web [ADDR:]PORT`; a
@@ -233,11 +235,13 @@ reconnects under the new rules
 
 Relaxing a share drops no one: a client that connected while a share was
 read-only stays read-only, and one refused as a guest stays refused, until it
-reconnects. To make them reconnect now, add `--kick` (once; it isn't stored):
+reconnects. To make them reconnect now, add `--kick` (once; it isn't
+stored). `share readwrite --kick` drops the trees opened read-only, and
+`share guest --kick` the connections with an anonymous session:
 
 ```bash
-zsmbd share readwrite --kick docs   # drops trees opened read-only
-zsmbd share guest --kick docs       # drops connections with an anonymous session
+zsmbd --db zsmbd.db share readwrite --kick docs
+zsmbd --db zsmbd.db share guest --kick docs
 ```
 
 With no server running the CLI says nothing. `--socket PATH` moves the
@@ -249,7 +253,9 @@ server's web console through the same socket. Without an address, `start` reuses
 the console's last one. If no user has a web password, `start` makes `admin`
 and prints its random password once.
 
-Settings saved in the web console take effect at once; changes made with `zsmbd set` or in a file take effect when `serve` restarts.
+Settings saved in the web console, or changed with `zsmbd set` while `serve`
+runs, take effect at once; hand edits to the settings in a file take effect
+when `serve` restarts.
 
 ## Storage
 
@@ -269,7 +275,7 @@ For demos, tests, CI, and containers, `serve` takes shares and logins that
 live in memory only and vanish on restart. The flags repeat:
 
 ```
-zsmbd serve --share docs:/srv/docs:ro,guest:Team files \
+zsmbd serve --share 'docs:/srv/docs:ro,guest:Team files' \
   --smb-user hal:'a long passphrase' \
   --web-user hal:'another one'
 ```
@@ -281,7 +287,8 @@ zsmbd serve --share docs:/srv/docs:ro,guest:Team files \
   one with `zsmbd hash`); `--smb-user` and `--web-user` take `LOGIN:PASSWORD`
   and hash it at startup. A login takes each service once.
 * `--users -` reads users-file text from stdin instead, with `serve` only:
-  those are the only users, and they are read-only.
+  those are the only users, in memory only, and the web console may edit,
+  delete, and create them until `serve` exits.
 
 `--db none` (with `serve` only) keeps the store in memory: nothing is written,
 and the settings take their defaults. `serve` does the same when it is given
@@ -362,7 +369,7 @@ paste into an existing line.
 
 ## How it was made
 
-zsmbd was written with [Claude](https://claude.com/).
+zsmbd was written with [Claude](https://claude.com).
 
 ## License
 

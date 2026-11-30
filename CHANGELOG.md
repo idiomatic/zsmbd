@@ -17,6 +17,7 @@ the version lives in `build.zig.zon`, and each release is tagged `vX.Y.Z`.
 - The web console's WebAssembly NT hasher is built ReleaseSafe (stripped, 11 KB instead of 6 KB), so a failed safety check traps instead of being undefined behavior; the page then drops it and has the server hash the password.
 
 ### Fixed
+- Documentation that contradicted the code: `set` takes effect at once on a running `serve` (not at restart), `--users -` users can be changed in the web console (not read-only), README examples lacked `--db` or quoting, the help marked two of the four ephemeral flags, and the 0.2.1 note gave the software-AES slowdown as 25 times (it is about 15).
 - Listing a directory leaked a name when memory ran out partway. Found by a new test that runs QUERY_DIRECTORY out of memory at every allocation; new tests also drive the web API over a socket and connect to a share whose path is a file.
 - `zsmbt`: `dir.entry-fields` passed on an empty listing; a `-f` pattern matching no test reported success; `--server` started `zsmbd` on a random port and took any listener there for it; and five tests cited the wrong MS-FSCC sections. Now the listing must hold every expected entry, an unmatched pattern exits 2, `--server` reads the port `zsmbd` picked from its log (`serve` now logs the address it bound), and the citations are right. The C smoke test checks that the log callback is called.
 - libsmbd: `smbd_share_changed` and `smbd_user_changed` returned 0 when a host callback or memory failed, though the header promised a negative error; they return `SMBD_EFAIL` or `SMBD_ENOMEM` now. The header now says that `smbd_free` comes after every `smbd_wait` has returned.
@@ -85,7 +86,7 @@ the version lives in `build.zig.zon`, and each release is tagged `vX.Y.Z`.
 - `smbd.hardware_aes` and `smbd_hardware_aes()` tell an embedder whether libsmbd was built with AES instructions, and `serve` warns when zsmbd wasn't.
 
 ### Fixed
-- Release archives are built for CPUs with AES instructions (`-Dcpu`): AES-NI and AVX on x86_64, the Crypto Extension on aarch64, and `apple_m1` on Apple silicon. The glibc and Intel macOS archives were built for generic CPUs, so SMB signing and encryption used software AES and ran about 25 times slower. The musl archives were built for the CI runner's own CPU.
+- Release archives are built for CPUs with AES instructions (`-Dcpu`): AES-NI and AVX on x86_64, the Crypto Extension on aarch64, and `apple_m1` on Apple silicon. The glibc and Intel macOS archives were built for generic CPUs, so SMB signing and encryption used software AES and ran about 15 times slower. The musl archives were built for the CI runner's own CPU.
 
 ## 0.2.0 (2026-11-10)
 

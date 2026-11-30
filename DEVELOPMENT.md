@@ -103,13 +103,6 @@ group. Bugs marked "reproduced" were run; the rest were read from code.
 
 #### Documents
 
-* `set` applies at once (control socket `settings`), but
-  [AGENTS.md](AGENTS.md), [README.md](README.md), and
-  [ARCHITECTURE.md](ARCHITECTURE.md) say at restart.
-* `--users -` users are editable (AGENTS.md), but README and the help
-  call them read-only; stale comments in
-  [store.zig](src/store/store.zig) and
-  [store/ephemeral.zig](src/store/ephemeral.zig) say the same.
 * AGENTS.md: the flags sentence appears
   twice; the admin-bootstrap condition is inexact (the code keys on an
   in-memory store or `--users -`); the keep-current list omits
@@ -117,16 +110,6 @@ group. Bugs marked "reproduced" were run; the rest were read from code.
   through `crypto.zig`; requirements only README states (SQLite 3.24,
   glibc 2.34 and macOS 13 floors, `--version`); `zig build check` also
   builds zsmbt and libsmbd, and CI also checks `x86_64-macos`.
-* README examples that fail: `set encrypt yes` and `share ... --kick`
-  without `--db`; `--share docs:/srv/docs:ro,guest:Team files`
-  unquoted. The synopsis lacks `--socket` and `--version`; the help
-  marks only two of the four ephemeral flags. "How it was made" links
-  `https://claude.com/` (trailing slash).
-* Code blocks over 60 columns: [README.md](README.md) (two lines) and
-  [test/torture/README.md](test/torture/README.md) (two).
-* The hardware-AES slowdown is "about 25 times" in
-  [CHANGELOG.md](CHANGELOG.md) and "about 15" in ARCHITECTURE.md; the
-  measurement says 15–18.
 * ARCHITECTURE.md: control imports `store/` (§3 says std only);
   "zsmbd is its one user" (Humboldt embeds libsmbd); `handshake.zig`
   "not yet tried with real clients" and SECURITY.md "No real clients

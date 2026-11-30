@@ -88,9 +88,10 @@ The CLI commands other than `serve` open the same store, make their change,
 and exit. Because SQLite runs in WAL mode, and text files are replaced
 atomically, they can run while a server is up.
 A running server notices CLI changes to shares and users on its next lookup
-(they are read from the database each time); settings changed from the CLI
-take effect on the next restart or on the next settings save from the web UI,
-which triggers a reload.
+(they are read from the database each time), and the CLI also tells it
+through the control socket (section 8) so it can drop connections at once;
+`set` asks it to reload the settings the same way. Hand edits to settings
+take effect on the next restart, or on the next reload.
 
 ---
 

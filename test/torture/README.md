@@ -6,11 +6,14 @@ Samba's behavior, and can't assert zsmbd's own choices. Unlike
 [test/interop](../interop/README.md), which drives real clients, `zsmbt`
 needs no root, kernel module, or client packages, and runs on macOS.
 
+`zig build torture` installs `zig-out/bin/zsmbt`:
+
 ```bash
-zig build torture                       # installs zig-out/bin/zsmbt
+zig build torture
 zig build
 zig-out/bin/zsmbt --server zig-out/bin/zsmbd
-zig-out/bin/zsmbt --target 10.0.0.5:445 --profile samba --user u%pw
+zig-out/bin/zsmbt --target 10.0.0.5:445 \
+  --profile samba --user u%pw
 ```
 
 * `--server PATH` starts that `zsmbd` on a loopback port it picks (read
