@@ -509,8 +509,9 @@ process:
 - `start(listener)` runs the accept loop as a task in `group`; `adopt(stream)`
   serves a client the host accepted itself (socket activation, a privileged
   helper, or a test). Each connection runs `conn.serve` as a task in the same
-  group.
-- `stop` sets `stopping` (so `addConn` refuses new clients with
+  group, registered and spawned under one lock, so a `stop` from another
+  thread either refuses it or waits for it.
+- `stop` sets `stopping` (so `adopt` refuses new clients with
   `error.Stopped`), shuts down every registered connection's socket, then
   cancels the group: the accept loop's `accept` returns `error.Canceled`,
   and each connection's blocked read fails and runs its normal teardown

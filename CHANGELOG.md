@@ -14,6 +14,7 @@ the version lives in `build.zig.zon`, and each release is tagged `vX.Y.Z`.
 - The web console's WebAssembly NT hasher is built ReleaseSafe (stripped, 11 KB instead of 6 KB), so a failed safety check traps instead of being undefined behavior; the page then drops it and has the server hash the password.
 
 ### Fixed
+- libsmbd: a connection adopted (`smbd_adopt_fd`) while another thread called `smbd_stop` could start its task after `stop` returned, so `smbd_free` freed a server still in use. Registering and starting the task now happen under one lock.
 - `share add` of a name that already exists quietly replaced that share, making it writable, closed to guests, and without its comment. It now refuses, as `user add` does.
 - A compound's responses were buffered without limit: a frame of related 4 MiB READs could make the server hold over 100 GiB before failing to send it. Once the responses near the 16 MiB a frame can carry, the rest of the chain now fails with `STATUS_INSUFFICIENT_RESOURCES`.
 - With settings in `--config`, adding a share named `global` (any case), or with a leading or trailing space, panicked zsmbd, from the CLI or any web login. Such share names are refused now, as are share paths ending in a space and user names that start or end with a space or start with `#` or `;`: the plain-text files would read each back as another name, or as a comment.

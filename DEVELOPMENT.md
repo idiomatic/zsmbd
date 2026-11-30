@@ -138,10 +138,6 @@ group. Bugs marked "reproduced" were run; the rest were read from code.
 
 #### Bugs: SMB
 
-* **Medium.** `adopt` spawns its task after releasing the lock that
-  checked `stopping`; a `stop` in between returns (an empty group's
-  cancel returns at once) and the task outlives it, so `smbd_free`
-  frees a running server. Spawn inside the critical section.
 * **Medium.** Out of memory after registering frees what the tables
   still hold: `errdefer`s in `create` and `createPipe`
   ([files.zig](src/smb/files.zig)) and `treeConnect`
@@ -219,7 +215,7 @@ group. Bugs marked "reproduced" were run; the rest were read from code.
 
 * Nothing exercises the HTTP API over a socket, a share path that is a file,
   allocation failure in `dispatch`, a second handle across a rename,
-  case-variant notifies, or `adopt` racing `stop`.
+  or case-variant notifies.
 * [smoke.c](test/c/smoke.c) counts log events but never asserts them.
 * zsmbt: `dir.entry-fields` passes on an empty listing; a `-f` that
   matches nothing exits 0; `--server` waits for any listener on its

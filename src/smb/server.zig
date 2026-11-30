@@ -247,15 +247,18 @@ pub const Server = struct {
         c.connected_ms = srv.nowMs();
         const peer = std.fmt.bufPrint(&c.peer, "{f}", .{stream.socket.address}) catch c.peer[0..0];
         c.peer_len = @intCast(peer.len);
-        srv.addConn(c) catch |e| {
-            srv.gpa.destroy(c);
-            return e;
-        };
-        srv.group.concurrent(srv.io, conn_mod.serve, .{c}) catch |e| {
-            srv.removeConn(c);
-            srv.gpa.destroy(c);
-            return e;
-        };
+        errdefer srv.gpa.destroy(c);
+        // Register and spawn under one lock, so a `stop` either refuses the
+        // connection or finds its task in the group: one between the two
+        // would return (an empty group's cancel doesn't wait) and leave the
+        // task running.
+        srv.lock();
+        defer srv.unlock();
+        if (srv.stopping) return error.Stopped;
+        try srv.conns.append(srv.gpa, c);
+        errdefer _ = srv.conns.pop();
+        try srv.group.concurrent(srv.io, conn_mod.serve, .{c});
+        _ = srv.stats.connections_total.fetchAdd(1, .monotonic);
     }
 
     /// Stops accepting, drops every client, and returns once their tasks
@@ -272,14 +275,6 @@ pub const Server = struct {
     /// Blocks until `stop` has finished.
     pub fn wait(srv: *Server) Io.Cancelable!void {
         return srv.stopped.wait(srv.io);
-    }
-
-    pub fn addConn(srv: *Server, c: *Conn) (Allocator.Error || error{Stopped})!void {
-        srv.lock();
-        defer srv.unlock();
-        if (srv.stopping) return error.Stopped;
-        try srv.conns.append(srv.gpa, c);
-        _ = srv.stats.connections_total.fetchAdd(1, .monotonic);
     }
 
     pub fn removeConn(srv: *Server, c: *Conn) void {
@@ -641,6 +636,29 @@ test "stop drops the clients and ends their tasks" {
     var r = client.reader(io, &buf);
     try testing.expectError(error.EndOfStream, r.interface.takeByte());
     try testing.expectError(error.Stopped, srv.adopt(client));
+}
+
+test "stop ends a host-adopted connection's task" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var th: host_mod.TestHost = .{ .gpa = gpa };
+    defer th.deinit();
+    var srv: Server = try .init(gpa, io, th.host(), .{ .server_name = "hal9000" });
+    defer srv.deinit();
+    // The host accepts; the server has no listener of its own, so the
+    // adopted task is the group's only one.
+    const addr: Io.net.IpAddress = try .parse("127.0.0.1", 0);
+    var listener = try addr.listen(io, .{});
+    defer listener.deinit(io);
+    const client = try listener.socket.address.connect(io, .{ .mode = .stream });
+    defer client.close(io);
+    try srv.adopt(try listener.accept(io));
+    srv.stop();
+    try srv.wait();
+    try testing.expectEqual(@as(usize, 0), srv.conns.items.len);
+    var buf: [1]u8 = undefined;
+    var r = client.reader(io, &buf);
+    try testing.expectError(error.EndOfStream, r.interface.takeByte());
 }
 
 test "the activity view lists connections, sessions, trees, and events" {
