@@ -16,6 +16,7 @@ the version lives in `build.zig.zon`, and each release is tagged `vX.Y.Z`.
 - The web console's WebAssembly NT hasher is built ReleaseSafe (stripped, 11 KB instead of 6 KB), so a failed safety check traps instead of being undefined behavior; the page then drops it and has the server hash the password.
 
 ### Fixed
+- CREATE with an overwriting disposition truncated a file with the read-only attribute when it asked for no write access (and `serve` as root could), and CREATE asking for no access at all opened the file for reading attributes. Both are refused with `STATUS_ACCESS_DENIED` now, as Windows does (MS-SMB2 3.3.5.9).
 - Running out of memory while reading the store could leak a copied name, and while parsing the config file could leave a freed path, comment, or setting value behind to be freed again.
 - The first-run `admin` password skipped the both-passwords warning when the stored `admin` already had an SMB password, and an ephemeral SMB-only `admin` (hiding the stored one) could get the web password while `serve` said it was stored. The warning is printed now, and a hidden `admin` gets none, as in memory.
 - A web `PUT /api/users` that was refused (an SMB password given both as text and as a hash) could already have created the user or cleared a password. Everything it can refuse is now checked before the first change.

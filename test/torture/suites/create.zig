@@ -35,6 +35,7 @@ pub const tests = [_]h.Test{
     .{ .name = "create.delete-pending", .spec = "MS-FSA 2.1.5.1.2", .run = deletePending },
     .{ .name = "create.delete-nonempty-dir", .spec = "MS-FSA 2.1.5.4", .run = deleteNonemptyDir },
     .{ .name = "create.read-only-attribute", .spec = "MS-FSA 2.1.5.1.2.1", .run = readOnlyAttribute },
+    .{ .name = "create.zero-access", .spec = "MS-SMB2 3.3.5.9", .run = zeroAccess },
     .{ .name = "create.close-postquery", .spec = "MS-SMB2 3.3.5.10", .run = closePostquery },
     .{ .name = "create.close-twice", .spec = "MS-SMB2 3.3.5.10", .run = closeTwice },
     .{ .name = "create.other-tree-handle", .spec = "MS-SMB2 3.3.5.10", .run = otherTreeHandle },
@@ -275,6 +276,15 @@ fn readOnlyAttribute(t: *T) !void {
     try t.expect(again.attributes & proto.Attr.readonly != 0, "attributes 0x{x} lack READONLY", .{again.attributes});
     try t.expectStatus(St.access_denied, try sh.createStatus("ro.txt", .{ .access = Access.write_data, .disposition = D.open }));
     try t.expectStatus(St.cannot_delete, try sh.createStatus("ro.txt", .{ .access = Access.delete, .disposition = D.open, .options = Opt.delete_on_close }));
+    // Overwriting truncates, whatever access is asked for.
+    try t.expectStatus(St.access_denied, try sh.createStatus("ro.txt", .{ .access = Access.read_attributes, .disposition = D.overwrite }));
+}
+
+/// An open asking for no access at all SHOULD fail (Windows's do).
+fn zeroAccess(t: *T) !void {
+    const sh = try t.scratch();
+    try sh.put("a.txt", "x");
+    try t.expectStatus(St.access_denied, try sh.createStatus("a.txt", .{ .access = 0, .disposition = D.open }));
 }
 
 fn closePostquery(t: *T) !void {

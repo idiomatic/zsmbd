@@ -375,9 +375,12 @@ fn create(ctx: *Ctx, msg: []const u8, b: []const u8, out: *Buf) !Reply {
         if (ro_attr) access &= ~(write_rights | Access.delete);
     }
     if (access & ~max != 0) return st(Status.access_denied);
-    if (ro_attr and access & write_rights != 0) return st(Status.access_denied);
+    // Overwriting truncates, a write whatever access was asked for, and the
+    // server (perhaps root) could otherwise do it to a read-only file.
+    if (ro_attr and (access & write_rights != 0 or trunc)) return st(Status.access_denied);
     if ((make or trunc) and ctx.tree.read_only) return st(Status.access_denied);
-    if (access == 0) access = Access.read_attributes;
+    // MS-SMB2 3.3.5.9: an open for nothing SHOULD fail, as Windows's do.
+    if (access == 0) return st(Status.access_denied);
     if (opts & CreateOptions.delete_on_close != 0) {
         if (access & Access.delete == 0) return st(Status.access_denied);
         if (ro_attr) return st(Status.cannot_delete);
