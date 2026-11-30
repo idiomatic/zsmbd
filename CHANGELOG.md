@@ -14,6 +14,7 @@ the version lives in `build.zig.zon`, and each release is tagged `vX.Y.Z`.
 - The web console's WebAssembly NT hasher is built ReleaseSafe (stripped, 11 KB instead of 6 KB), so a failed safety check traps instead of being undefined behavior; the page then drops it and has the server hash the password.
 
 ### Fixed
+- With settings in `--config`, adding a share named `global` (any case), or with a leading or trailing space, panicked zsmbd, from the CLI or any web login. Such share names are refused now, as are share paths ending in a space and user names that start or end with a space or start with `#` or `;`: the plain-text files would read each back as another name, or as a comment.
 - A `--config` or `--users` file that doesn't parse crashed zsmbd at startup with a double free (undefined behavior in release builds) instead of reporting the bad line and exiting 1.
 - The web console's Read-only and Allow guests switches always failed ("kick must be ...") unless the user agreed to disconnect clients: the page sent `kick: ""`, which the API refused. The page now sends `"none"`, and the API takes a missing `kick` as `"none"` too. Broken since 0.2.0.
 - An anonymous client could pin a CPU and grow memory without limit through the `srvsvc` pipe: each PDU was removed from the front of the input (copying the rest), and every response was queued with no cap, so 4 MiB of 16-byte PDUs cost about 5×10¹¹ bytes of copying. The input is now parsed in one pass, requests are refused before a bind and once 256 KiB of responses wait unread.

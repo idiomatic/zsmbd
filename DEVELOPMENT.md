@@ -114,13 +114,6 @@ group. Bugs marked "reproduced" were run; the rest were read from code.
 
 #### Bugs: host
 
-* **Medium, reproduced.** With `--config`, a share named `global` (any
-  case) or with surrounding spaces panics `putShare`
-  (`ed.section(name).?`), from the CLI or any web login. Refuse such
-  names; keep the `Range` from `addSection`. Users: refuse surrounding
-  spaces and a leading `#` or `;` (they parse differently on reload:
-  `" admin"` becomes a duplicate, `#x` a comment); paths: refuse
-  surrounding spaces.
 * **Medium, reproduced.** `share add` of an existing name resets it
   (writable, no guests, no comment, new path); refuse it, as `user add`
   does.
@@ -230,8 +223,7 @@ group. Bugs marked "reproduced" were run; the rest were read from code.
 
 #### Tests
 
-* Nothing exercises the HTTP API over a socket,
-  `--config` share-name edge cases, a share path that is a file,
+* Nothing exercises the HTTP API over a socket, a share path that is a file,
   allocation failure in `dispatch`, a second handle across a rename,
   case-variant notifies, or `adopt` racing `stop`.
 * [smoke.c](test/c/smoke.c) counts log events but never asserts them.

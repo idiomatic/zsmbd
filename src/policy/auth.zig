@@ -38,13 +38,13 @@ pub const ValidationError = error{
 
 pub fn describe(err: anyerror) []const u8 {
     return switch (err) {
-        error.InvalidUserName => "user names are 1-64 characters and may not contain \\ / : @ \" or control characters",
+        error.InvalidUserName => "user names are 1-64 characters, may not contain \\ / : @ \" or control characters, start with # or ;, or start or end with a space",
         error.EmptyPassword => "a password can't be empty",
-        error.InvalidShareName => "share names are 1-80 characters and may not contain \\ / : * ? \" < > | or control characters",
-        error.ReservedShareName => "IPC$ is reserved",
+        error.InvalidShareName => "share names are 1-80 characters, may not contain \\ / : * ? \" < > | or control characters, or start or end with a space",
+        error.ReservedShareName => "IPC$ and global are reserved",
         error.PathNotAbsolute => "the share path must be absolute",
         error.PathNotDirectory => "the share path must be an existing directory",
-        error.InvalidPath => "the share path may not contain control characters",
+        error.InvalidPath => "the share path may not contain control characters or end with a space",
         error.InvalidComment => "share comments are at most 256 characters, without control characters",
         error.InvalidSetting => "unknown setting or invalid value",
         error.InvalidPassword => "give the SMB password either as a password or as a 32-digit hex NT hash, not both",
@@ -70,9 +70,17 @@ fn hasBadChar(s: []const u8, bad: []const u8) bool {
     return false;
 }
 
+/// The plain-text files trim spaces around fields and names, so a name
+/// with them would read back as a different one.
+fn spaceAtEdge(s: []const u8) bool {
+    return s.len > 0 and (s[0] == ' ' or s[s.len - 1] == ' ');
+}
+
 pub fn validateUserName(name: []const u8) ValidationError!void {
     if (name.len == 0 or name.len > 64 or hasBadChar(name, "\\/:@\"") or !std.unicode.utf8ValidateSlice(name))
         return error.InvalidUserName;
+    // A users-file line starting with # or ; is a comment.
+    if (spaceAtEdge(name) or name[0] == '#' or name[0] == ';') return error.InvalidUserName;
 }
 
 /// Strength is reported (see `Warning.weak_smb`), never enforced.
@@ -83,7 +91,9 @@ pub fn validatePassword(pw: []const u8) ValidationError!void {
 pub fn validateShareName(name: []const u8) ValidationError!void {
     if (name.len == 0 or name.len > 80 or hasBadChar(name, "\\/:*?\"<>|") or !std.unicode.utf8ValidateSlice(name))
         return error.InvalidShareName;
-    if (std.ascii.eqlIgnoreCase(name, "IPC$")) return error.ReservedShareName;
+    if (spaceAtEdge(name)) return error.InvalidShareName;
+    // `[global]` holds a configuration file's settings.
+    if (std.ascii.eqlIgnoreCase(name, "IPC$") or std.ascii.eqlIgnoreCase(name, "global")) return error.ReservedShareName;
 }
 
 pub fn validateComment(comment: []const u8) ValidationError!void {
@@ -93,7 +103,7 @@ pub fn validateComment(comment: []const u8) ValidationError!void {
 /// Checks that `path` is an absolute path to an existing directory.
 pub fn validateSharePath(gpa: Allocator, path: []const u8) !void {
     if (path.len == 0 or path[0] != '/') return error.PathNotAbsolute;
-    if (hasBadChar(path, "")) return error.InvalidPath;
+    if (hasBadChar(path, "") or spaceAtEdge(path)) return error.InvalidPath;
     const z = try gpa.dupeSentinel(u8, path, 0);
     defer gpa.free(z);
     // Opening it as a directory both checks that it exists and its type.
@@ -388,6 +398,15 @@ test "validation" {
     try validateShareName("Public Files");
     try std.testing.expectError(error.ReservedShareName, validateShareName("ipc$"));
     try std.testing.expectError(error.InvalidShareName, validateShareName("a/b"));
+    // Names the text files would read back differently.
+    try std.testing.expectError(error.ReservedShareName, validateShareName("Global"));
+    try std.testing.expectError(error.InvalidShareName, validateShareName(" docs"));
+    try std.testing.expectError(error.InvalidShareName, validateShareName("docs "));
+    try std.testing.expectError(error.InvalidUserName, validateUserName(" admin"));
+    try std.testing.expectError(error.InvalidUserName, validateUserName("#hal"));
+    try std.testing.expectError(error.InvalidUserName, validateUserName(";hal"));
+    try validateUserName("hal#9000");
+    try std.testing.expectError(error.InvalidPath, validateSharePath(std.testing.allocator, "/tmp "));
     try std.testing.expectEqualStrings("true", try normalizeSetting("encrypt", "YES"));
     try std.testing.expectError(error.InvalidSetting, normalizeSetting("server_name", "THIS-NAME-IS-TOO-LONG"));
     try std.testing.expectError(error.InvalidSetting, normalizeSetting("bogus", "x"));

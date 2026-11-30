@@ -426,9 +426,13 @@ checked, so the CLI and the web API apply identical rules.
   (`Server.setConfig`); a boolean a hand-edited file got wrong is logged and
   refused, so `serve` won't start, and a reload keeps the old settings.
 - **Names.** User names are 1–64 UTF-8 characters without `\ / : @ "` or
-  control characters. Share names are 1–80 characters without Windows-illegal
-  characters; `IPC$` is reserved.
-- **Share paths** must be absolute and name an existing directory at the time
+  control characters, not starting with `#` or `;`. Share names are 1–80
+  characters without Windows-illegal characters; `IPC$` and `global` are
+  reserved. Neither starts or ends with a space. The plain-text files trim
+  spaces and treat `#` and `;` lines as comments, so such a name would read
+  back as another (or as nothing), and `[global]` holds settings.
+- **Share paths** must be absolute, not end with a space (trimmed by the
+  config file), and name an existing directory at the time
   they are added. They are re-resolved with `realpath` at tree connect, so a
   later rename or removal of the directory fails cleanly
   (`STATUS_BAD_NETWORK_NAME`) instead of serving the wrong place.

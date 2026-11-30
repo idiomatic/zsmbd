@@ -150,10 +150,13 @@ pub const Conf = struct {
         defer ed.deinit();
         const r = ed.section(sh.name) orelse try ed.addSection(sh.name);
         try ed.setHeader(r, sh.name);
-        try ed.set(ed.section(sh.name).?, "path", sh.path);
-        if (sh.comment.len > 0) try ed.set(ed.section(sh.name).?, "comment", sh.comment) else ed.remove(ed.section(sh.name).?, "comment");
-        if (sh.read_only) try ed.set(ed.section(sh.name).?, "read_only", "yes") else ed.remove(ed.section(sh.name).?, "read_only");
-        if (sh.guest_ok) try ed.set(ed.section(sh.name).?, "guest_ok", "yes") else ed.remove(ed.section(sh.name).?, "guest_ok");
+        // Each edit can move the section's lines, so find it again. A name
+        // the file would read differently (`global`, surrounding spaces) is
+        // refused by validation; here it is an error rather than a panic.
+        try ed.set(try ed.sectionOf(sh.name), "path", sh.path);
+        if (sh.comment.len > 0) try ed.set(try ed.sectionOf(sh.name), "comment", sh.comment) else ed.remove(try ed.sectionOf(sh.name), "comment");
+        if (sh.read_only) try ed.set(try ed.sectionOf(sh.name), "read_only", "yes") else ed.remove(try ed.sectionOf(sh.name), "read_only");
+        if (sh.guest_ok) try ed.set(try ed.sectionOf(sh.name), "guest_ok", "yes") else ed.remove(try ed.sectionOf(sh.name), "guest_ok");
         try c.commit(&ed);
     }
 
@@ -309,6 +312,10 @@ const Editor = struct {
             if (!isGlobal(h) and std.ascii.eqlIgnoreCase(h, name)) return .{ .header = i, .start = i + 1, .end = ed.endOf(i + 1) };
         }
         return null;
+    }
+
+    fn sectionOf(ed: *Editor, name: []const u8) Error!Range {
+        return ed.section(name) orelse fail("share [{s}] can't be written to this file", .{name});
     }
 
     fn addSection(ed: *Editor, name: []const u8) Error!Range {
@@ -515,4 +522,17 @@ test "a file that doesn't parse fails to open" {
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "zsmbd.conf", .data = "not a setting\n" });
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     try testing.expectError(error.Store, Conf.open(testing.allocator, testing.io, try tmpPath(&tmp, &buf, "zsmbd.conf")));
+}
+
+test "a share the file can't hold is an error, not a crash" {
+    const saved = std.testing.log_level;
+    std.testing.log_level = .err;
+    defer std.testing.log_level = saved;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const c = try Conf.open(testing.allocator, testing.io, try tmpPath(&tmp, &buf, "zsmbd.conf"));
+    defer c.close();
+    try testing.expectError(error.Store, c.putShare(.{ .name = "global", .path = "/tmp" }));
+    try testing.expectError(error.Store, c.putShare(.{ .name = " docs", .path = "/tmp" }));
 }
