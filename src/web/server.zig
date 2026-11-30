@@ -92,6 +92,8 @@ pub const Admin = struct {
     last_addr: ?net.IpAddress = null,
     /// Counts stops, so connections of an earlier run end.
     generation: std.atomic.Value(u32) = .init(0),
+    /// The console listens on a loopback address, so requests must name it.
+    loopback: std.atomic.Value(bool) = .init(false),
 
     fn nowMs(a: *Admin) i64 {
         return Io.Clock.real.now(a.io).toMilliseconds();
@@ -111,6 +113,7 @@ pub const Admin = struct {
         t.detach();
         a.running = r;
         a.last_addr = addr;
+        a.loopback.store(isLoopback(addr), .release);
         std.log.info("zsmbd {s}: admin web UI on http://{f}/", .{ @import("build_options").version, addr });
     }
 
@@ -312,14 +315,23 @@ pub const Admin = struct {
         // Read headers we need before the body invalidates them.
         var token: ?[]const u8 = null;
         var csrf_ok = false;
+        var host: ?[]const u8 = null;
         var it = req.iterateHeaders();
         while (it.next()) |h| {
-            if (std.ascii.eqlIgnoreCase(h.name, "cookie")) {
+            if (std.ascii.eqlIgnoreCase(h.name, "host")) {
+                host = h.value;
+            } else if (std.ascii.eqlIgnoreCase(h.name, "cookie")) {
                 if (cookieValue(h.value, cookie_name)) |v| token = try arena.dupe(u8, v);
             } else if (std.ascii.eqlIgnoreCase(h.name, "x-zsmbd")) {
                 csrf_ok = std.mem.eql(u8, h.value, "1");
             }
         }
+
+        // On a loopback address, a page from any site whose name resolves
+        // to 127.0.0.1 (DNS rebinding) would be same-origin with the
+        // console; its requests name that site in Host.
+        if (a.loopback.load(.acquire) and !loopbackHost(host orelse ""))
+            return respondError(req, .misdirected_request, "the console answers only to localhost, 127.x.x.x, and [::1]");
 
         if (method == .GET and (std.mem.eql(u8, path, "/") or std.mem.eql(u8, path, "/index.html"))) {
             return req.respond(index_html, .{ .extra_headers = &.{
@@ -559,6 +571,27 @@ fn respondJson(req: *http.Server.Request, arena: Allocator, value: anytype) !voi
     return req.respond(json, .{ .extra_headers = &json_headers });
 }
 
+fn isLoopback(addr: net.IpAddress) bool {
+    return switch (addr) {
+        .ip4 => |x| x.bytes[0] == 127,
+        .ip6 => |x| std.mem.eql(u8, &x.bytes, &(@as([15]u8, @splat(0)) ++ [_]u8{1})),
+    };
+}
+
+/// A Host header naming this machine by its loopback name or address,
+/// with or without a port.
+fn loopbackHost(host: []const u8) bool {
+    const name = if (std.mem.startsWith(u8, host, "[")) blk: {
+        const end = std.mem.indexOfScalar(u8, host, ']') orelse return false;
+        const rest = host[end + 1 ..];
+        if (rest.len > 0 and rest[0] != ':') return false;
+        break :blk host[0 .. end + 1];
+    } else host[0 .. std.mem.indexOfScalar(u8, host, ':') orelse host.len];
+    if (std.ascii.eqlIgnoreCase(name, "localhost") or std.mem.eql(u8, name, "[::1]")) return true;
+    const ip = net.Ip4Address.parse(name, 0) catch return false;
+    return ip.bytes[0] == 127;
+}
+
 fn respondError(req: *http.Server.Request, status: http.Status, msg: []const u8) !void {
     // Escaping grows a message at most sixfold; the cut keeps it in `buf`.
     var buf: [4096]u8 = undefined;
@@ -648,4 +681,15 @@ test "a share change parses kick as none, writable, or guests" {
     try std.testing.expectError(error.InvalidEnumTag, parseShareIn(a, base ++ ",\"kick\":\"\"}"));
     // The page sends one of the accepted values.
     try std.testing.expect(std.mem.indexOf(u8, index_html, "let kick = \"none\";") != null);
+}
+
+test "a loopback console answers only to loopback names" {
+    for ([_][]const u8{ "localhost", "LOCALHOST:8445", "127.0.0.1:8445", "127.0.0.1", "127.0.0.2:8445", "[::1]", "[::1]:8445" }) |h|
+        try std.testing.expect(loopbackHost(h));
+    for ([_][]const u8{ "", "skynet.example", "skynet.example:8445", "127.0.0.1.skynet.example", "localhost.skynet.example:8445", "[::1]x", "10.0.0.1" }) |h|
+        try std.testing.expect(!loopbackHost(h));
+    try std.testing.expect(isLoopback(try net.IpAddress.parse("127.0.0.1", 8445)));
+    try std.testing.expect(isLoopback(try net.IpAddress.parse("::1", 8445)));
+    try std.testing.expect(!isLoopback(try net.IpAddress.parse("0.0.0.0", 8445)));
+    try std.testing.expect(!isLoopback(try net.IpAddress.parse("192.168.64.1", 8445)));
 }

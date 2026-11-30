@@ -14,6 +14,7 @@ the version lives in `build.zig.zon`, and each release is tagged `vX.Y.Z`.
 - The web console's WebAssembly NT hasher is built ReleaseSafe (stripped, 11 KB instead of 6 KB), so a failed safety check traps instead of being undefined behavior; the page then drops it and has the server hash the password.
 
 ### Fixed
+- A web page whose name was made to resolve to 127.0.0.1 (DNS rebinding) could reach a loopback web console as same-origin and try passwords. On a loopback address the console now answers only requests whose `Host` is `localhost`, a `127.x.x.x` address, or `[::1]`, and others get 421.
 - Out of file descriptors, the accept loop retried at once forever, spinning a CPU and flooding the event log. It now waits 100 ms between tries.
 - On Intel Macs, zsmbd called the legacy `fstatfs`, which fills a 32-bit layout that zsmbd read as the 64-bit one, so clients saw wrong free and total space. It now calls `fstatfs$INODE64`. Found by review; not seen on hardware.
 - libsmbd: a connection adopted (`smbd_adopt_fd`) while another thread called `smbd_stop` could start its task after `stop` returned, so `smbd_free` freed a server still in use. Registering and starting the task now happen under one lock.

@@ -1078,6 +1078,11 @@ interface is minimal:
   will not add a custom header to a cross-origin request without a CORS
   preflight, and the server never answers preflights favorably, so a hostile
   page cannot forge state changes even if the cookie were sent.
+- **DNS rebinding**: on a loopback address the console answers only requests
+  whose `Host` is `localhost`, a `127.x.x.x` address, or `[::1]` (any port),
+  and others get 421; a page whose own name was made to resolve to 127.0.0.1
+  names that site instead. On any other address there is no check, since
+  the names clients use aren't known.
 - **Transport**: plain HTTP, bound to localhost by default. Exposing it
   elsewhere is a deliberate choice (`--web 0.0.0.0:8445`) and should sit
   behind a TLS proxy or SSH tunnel.

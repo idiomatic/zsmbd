@@ -81,9 +81,6 @@ group. Bugs marked "reproduced" were run; the rest were read from code.
   and std's `discardBody` reading any oversized body. Cap connections,
   time out reads, serialize argon2, back off failures globally, close
   after an unread body.
-* **Medium.** No Host check, so DNS rebinding reaches a `127.0.0.1`
-  console and, with the above, guesses passwords in parallel. Require a
-  loopback Host when bound to loopback.
 * **Medium.** Release supply chain: actions on tags, not SHAs
   (`mlugg/setup-zig@v2` builds the macOS archives); Zig downloaded with
   no signature or checksum check; `fedora:latest` and `alpine:latest`
