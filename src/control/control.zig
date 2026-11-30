@@ -217,7 +217,9 @@ pub const Listener = struct {
             } else |_| {}
             _ = std.c.unlink(z);
         } else |_| {}
-        // The socket file is created with the umask's permissions.
+        // The socket file is created with the umask's permissions. The umask
+        // is the process's, so this runs at `serve`'s start, before the SMB
+        // server or web console can create files that would get it too.
         const old = std.c.umask(0o177);
         defer _ = std.c.umask(old);
         var server = try ua.listen(io, .{});
@@ -302,6 +304,11 @@ pub fn notify(io: Io, path: []const u8, line: []const u8, buf: []u8) Result {
         else => .{ .failed = @errorName(e) },
     };
     defer stream.close(io);
+    // As the server checks the CLI: a socket another user bound first (in a
+    // directory others can write) would hear the CLI's changes and could
+    // forge its replies.
+    const uid = peerUid(stream.socket.handle) orelse return .{ .failed = "could not tell who owns the control socket" };
+    if (uid != std.c.geteuid() and uid != 0) return .{ .failed = "the control socket belongs to another user; not telling it" };
     setTimeouts(stream.socket.handle);
     var wbuf: [max_line + 2]u8 = undefined;
     var w = stream.writer(io, &wbuf);
