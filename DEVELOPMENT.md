@@ -124,11 +124,6 @@ group. Bugs marked "reproduced" were run; the rest were read from code.
 
 #### Bugs: SMB
 
-* **Medium.** Out of memory after registering frees what the tables
-  still hold: `errdefer`s in `create` and `createPipe`
-  ([files.zig](src/smb/files.zig)) and `treeConnect`
-  ([handshake.zig](src/smb/handshake.zig)) stay armed past
-  registration. Add `checkAllAllocationFailures` tests.
 * **Medium.** On case-insensitive host file systems a path's spelling
   is its identity: a create through `FOO\x` doesn't notify a watcher of
   `foo`, and renaming `foo` while `FOO/x` is open passes the
@@ -136,8 +131,6 @@ group. Bugs marked "reproduced" were run; the rest were read from code.
   `(dev, ino)`, or canonicalize the spelling.
 * **Low.** An encrypted CHANGE_NOTIFY's completion goes out unsealed on
   a session that doesn't require encryption (MS-SMB2 3.3.4.1.4).
-* **Low.** TREE_CONNECT leaks the resolved root when the share path is
-  a file or gone (plain returns past the `errdefer`).
 * **Low.** Delete-on-close unlinks after the server lock drops, so a
   CREATE in between opens a file about to vanish.
 * **Low.** A rename without replace uses `renameat`, overwriting a
@@ -147,8 +140,7 @@ group. Bugs marked "reproduced" were run; the rest were read from code.
   not pending `Notify.dir_path`s.
 * **Low.** An unlock with `FAIL_IMMEDIATELY` is refused (MS-SMB2
   3.3.5.14.1 allows ignoring it).
-* **Low.** Leaks on error paths in `queryDirectory`, `vfs.resolve`, and
-  `register`.
+* **Low.** Leaks on error paths in `queryDirectory` and `vfs.resolve`.
 * **Low.** `..` of a directory reached through a symlink to the share
   root reports the share's parent.
 * **Suspicions.** A truncating CREATE of a read-only-attribute file
@@ -195,7 +187,7 @@ group. Bugs marked "reproduced" were run; the rest were read from code.
 #### Tests
 
 * Nothing exercises the HTTP API over a socket, a share path that is a file,
-  allocation failure in `dispatch`, a second handle across a rename,
+  allocation failure in `dispatch` beyond CREATE, a second handle across a rename,
   or case-variant notifies.
 * [smoke.c](test/c/smoke.c) counts log events but never asserts them.
 * zsmbt: `dir.entry-fields` passes on an empty listing; a `-f` that

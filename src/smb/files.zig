@@ -400,7 +400,9 @@ fn create(ctx: *Ctx, msg: []const u8, b: []const u8, out: *Buf) !Reply {
     var info = if (fd >= 0) try vfs.statFd(fd) else try vfs.statPath(path);
 
     const o = try gpa.create(Open);
-    errdefer gpa.destroy(o);
+    // Once registered, the tables hold `o`, and only `closeOpen` frees it.
+    var registered = false;
+    errdefer if (!registered) gpa.destroy(o);
     const id = srv.newId();
     o.* = .{
         .volatile_id = id,
@@ -417,7 +419,7 @@ fn create(ctx: *Ctx, msg: []const u8, b: []const u8, out: *Buf) !Reply {
         .delete_on_close = opts & CreateOptions.delete_on_close != 0,
         .opened_ms = srv.nowMs(),
     };
-    errdefer gpa.free(o.rel_path);
+    errdefer if (!registered) gpa.free(o.rel_path);
     if (try register(ctx, o, path, info)) |s| {
         if (fd >= 0) vfs.closeFd(fd);
         fd = -1;
@@ -426,6 +428,8 @@ fn create(ctx: *Ctx, msg: []const u8, b: []const u8, out: *Buf) !Reply {
         return st(s);
     }
     fd = -1; // owned by the open now
+    registered = true;
+    errdefer closeOpen(ctx.conn, o);
 
     if (trunc) {
         vfs.truncate(o.fd, 0) catch |e| {
@@ -455,6 +459,7 @@ fn register(ctx: *Ctx, o: *Open, path: []const u8, info: vfs.Info) !?u32 {
     srv.lock();
     defer srv.unlock();
     const n = try srv.getNode(.{ .dev = info.dev, .ino = info.ino }, path, info.isDir());
+    errdefer srv.dropNodeIfUnused(n);
     if (n.delete_pending or shareConflict(n, o.access, o.share_access)) {
         const s = if (n.delete_pending) Status.delete_pending else Status.sharing_violation;
         srv.dropNodeIfUnused(n);
@@ -527,11 +532,14 @@ fn createPipe(ctx: *Ctx, name: []const u8, desired: u32, share: u32, opts: u32, 
     if (std.ascii.startsWithIgnoreCase(n, "PIPE\\")) n = n[5..];
     if (!std.ascii.eqlIgnoreCase(n, "srvsvc")) return st(Status.object_name_not_found);
     const pipe = try gpa.create(rpc.Pipe);
-    errdefer gpa.destroy(pipe);
+    // Once registered, the table holds `o` (and `o` the pipe), and only
+    // `closeOpen` frees them.
+    var registered = false;
+    errdefer if (!registered) gpa.destroy(pipe);
     pipe.* = .init(gpa);
-    errdefer pipe.deinit();
+    errdefer if (!registered) pipe.deinit();
     const o = try gpa.create(Open);
-    errdefer gpa.destroy(o);
+    errdefer if (!registered) gpa.destroy(o);
     const id = srv.newId();
     o.* = .{
         .volatile_id = id,
@@ -547,12 +555,14 @@ fn createPipe(ctx: *Ctx, name: []const u8, desired: u32, share: u32, opts: u32, 
         .opened_ms = srv.nowMs(),
         .pipe = pipe,
     };
-    errdefer gpa.free(o.rel_path);
+    errdefer if (!registered) gpa.free(o.rel_path);
     {
         srv.lock();
         defer srv.unlock();
         try ctx.conn.opens.map.put(gpa, id, o);
     }
+    registered = true;
+    errdefer closeOpen(ctx.conn, o);
     const fid: FileId = .{ .persistent = id, .volatile_ = id };
     try createResponse(out, proto.CreateAction.opened, pipe_info, proto.Attr.normal, fid);
     return .{ .status = Status.success, .fid = fid };
@@ -2195,4 +2205,37 @@ test "fuzz: file commands against a temporary share" {
             try testing.expectEqual(@as(u32, 0), fx.srv.nodes.count());
         }
     }.one, seeds);
+}
+
+test "CREATE survives running out of memory at every allocation" {
+    // A failure after the open is registered must close it, not free it
+    // under the tables (which `deinit`'s closeAll would then free again).
+    for ([_]bool{ false, true }) |pipe| {
+        var i: usize = 0;
+        while (true) : (i += 1) {
+            var f: Fixture = undefined;
+            try f.init();
+            defer f.deinit();
+            f.tree.ipc = pipe;
+            // Room for the header, which the helper writes before dispatch.
+            try f.out.list.ensureTotalCapacityPrecise(testing.allocator, hdr);
+            var fa: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = i });
+            const a = fa.allocator();
+            f.conn.gpa = a;
+            f.srv.gpa = a;
+            f.out.gpa = a;
+            const s = if (pipe)
+                (try f.create("srvsvc", Access.read_data | Access.write_data, share_all, Disposition.open, 0)).status
+            else
+                (try f.create("perihelion.txt", rw, share_all, Disposition.open_if, 0)).status;
+            f.conn.gpa = testing.allocator;
+            f.srv.gpa = testing.allocator;
+            f.out.gpa = testing.allocator;
+            if (!fa.has_induced_failure) {
+                try testing.expectEqual(Status.success, s);
+                break;
+            }
+            try testing.expectEqual(Status.insufficient_resources, s);
+        }
+    }
 }

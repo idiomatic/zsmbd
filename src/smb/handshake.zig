@@ -451,8 +451,15 @@ pub fn treeConnect(c: *Conn, s: *Session, msg: []const u8, out: *Buf) !TreeOutco
             return .{ .status = Status.bad_network_name };
         };
         errdefer gpa.free(root);
-        const info = vfs.statPath(root) catch return .{ .status = Status.bad_network_name };
-        if (!info.isDir()) return .{ .status = Status.bad_network_name };
+        // Plain returns, which the errdefer doesn't cover.
+        const info = vfs.statPath(root) catch {
+            gpa.free(root);
+            return .{ .status = Status.bad_network_name };
+        };
+        if (!info.isDir()) {
+            gpa.free(root);
+            return .{ .status = Status.bad_network_name };
+        }
         dev = info.dev;
         share_name = try gpa.dupe(u8, sh.name);
         errdefer gpa.free(share_name);
@@ -476,7 +483,10 @@ pub fn treeConnect(c: *Conn, s: *Session, msg: []const u8, out: *Buf) !TreeOutco
         .connected_ms = c.srv.nowMs(),
     };
     try s.trees.put(gpa, id, t);
+    // Once in the table, `t` must leave it before the errdefers above free it.
+    errdefer _ = s.trees.remove(id);
     c.srv.watchTree(c.id, s.id, id, share_name, configured, read_only);
+    errdefer c.srv.unwatchTree(c.id, s.id, id);
 
     var flags: u32 = proto.ShareFlags.no_caching;
     if (s.encrypt or encryptRequired(c)) flags |= proto.ShareFlags.encrypt_data;
