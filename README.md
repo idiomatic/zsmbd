@@ -50,7 +50,7 @@ Raspberry Pi 4, for instance); on other CPUs, build from source.
   system SQLite library: `libsqlite3-0` on Debian and Ubuntu, `sqlite-libs`
   on Fedora, RHEL, and Alpine, and built in on macOS.
 - `zsmbd-dev-VERSION-PLATFORM.tar.gz`: libsmbd, for embedding the server
-  in C programs (`lib/`, `include/smbd.h`); it needs only libc.
+  in C programs (`lib/`, [include/smbd.h](include/smbd.h)); it needs only libc.
 
 ## Build
 

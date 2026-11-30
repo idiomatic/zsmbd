@@ -3,7 +3,8 @@
  * zsmbd). The host program supplies shares and users through
  * callbacks and receives the log; libsmbd stores nothing.
  *
- * Guide: src/smb/README.md. Before 1.0 this interface may change
+ * Guide: the README beside this header (src/smb/README.md in
+ * the source). Before 1.0 this interface may change
  * in any release; check smbd_version().
  *
  * Threads: each client is served on a thread of libsmbd's own.

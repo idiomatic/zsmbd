@@ -66,8 +66,8 @@ error.
   CANCEL. A request's response is matched by message ID; others read
   meanwhile (asynchronous final responses) wait in `stash` for `final`.
   Reads time out with `poll`. Its encoders are written apart from the
-  server's; it imports only `smb/proto.zig` (constants) and
-  `shared/crypto.zig` (primitives), never server code.
+  server's; it imports only [smb/proto.zig](../../src/smb/proto.zig) (constants) and
+  [shared/crypto.zig](../../src/shared/crypto.zig) (primitives), never server code.
 * [suites/](suites): one file per area, each listing its `tests`.
 
 A new test is a function `fn (*T) !void` in a suite, listed with its name

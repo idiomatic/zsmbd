@@ -39,7 +39,7 @@ group. Bugs marked "reproduced" were run; the rest were read from code.
 * **Info.** Paths are re-walked from `AT_FDCWD`, so a local user who
   can write in a share can swap in a symlink and, with `serve` as root,
   escape it (CVE-2021-20316 class); use `openat2(RESOLVE_BENEATH)` on
-  Linux and `O_NOFOLLOW_ANY` on macOS (SECURITY.md Known gaps).
+  Linux and `O_NOFOLLOW_ANY` on macOS ([SECURITY.md](SECURITY.md) Known gaps).
 
 #### Security: host
 
@@ -82,7 +82,7 @@ group. Bugs marked "reproduced" were run; the rest were read from code.
 * **Waiting outside `std.Io`:** the web console's detached threads (so
   `serve` must `exit` rather than unwind, and `Admin.stop` leaks the
   listener if its self-connect fails); `Shutdown`'s raw thread and pipe
-  (spins on a 0 read; no `CLOEXEC`); all of `vfs.zig`'s file I/O (no
+  (spins on a 0 read; no `CLOEXEC`); all of [vfs.zig](src/smb/vfs.zig)'s file I/O (no
   cancellation; `EINTR` handled unevenly).
 * **Dead code:** `Open.fileIdMatches`, `Access.any_write`,
   `OpenMode.write`, the `*_ms` timestamps, unread `Negotiated` fields,
@@ -97,13 +97,6 @@ group. Bugs marked "reproduced" were run; the rest were read from code.
 * Nothing exercises allocation failure in `dispatch` beyond CREATE and
   QUERY_DIRECTORY, or a second handle across a rename (see the host-path
   finding above).
-
-#### Documents
-
-* File mentions that aren't links throughout AGENTS.md, ARCHITECTURE.md
-  (82), SECURITY.md, CHANGELOG.md, and this file;
-  [smbd.h](include/smbd.h) points at `src/smb/README.md`, which ships
-  as the archive's root README.
 
 ### Browser UI
 
@@ -203,7 +196,8 @@ Decision:
 * AAPL: worth building if Samba with `fruit` cuts the request count or
   the Finder listing time by about half or more against plain Samba;
   plain Samba against zsmbd shows what is zsmbd's own.
-* Either way, record the numbers and the outcome in ARCHITECTURE.md.
+* Either way, record the numbers and the outcome in
+  [ARCHITECTURE.md](ARCHITECTURE.md).
 
 #### macOS: server-side copies (Humboldt)
 
@@ -424,7 +418,7 @@ show it.
 Work list:
 
 1. Tier 1 tests, one commit per class, with fuzz seeds and the missing
-   SECURITY.md rows.
+   [SECURITY.md](SECURITY.md) rows.
 2. A counting allocator to assert bounded memory for exhaustion.
 3. Review notes for the race and pass-the-hash rows.
 
@@ -436,7 +430,7 @@ Question: a per-connection memory cap as a setting, or fixed?
 
 Tier 2 above, until tier 1 is done and someone asks for it:
 
-* `test/security/scan.sh`, in the style of `test/interop/run.sh`: a
+* `test/security/scan.sh`, in the style of [test/interop/run.sh](test/interop/run.sh): a
   throwaway `zsmbd --db none serve` on a high port, Impacket and nmap's
   `smb-vuln-*` and `smb-protocols`, pass or fail per row; nothing sent
   off the machine. A weekly CI job, if CI may install them.
@@ -473,13 +467,13 @@ a hex dump?
 
 ### zsmbx: crypto cross-check
 
-`zsmbt` shares `shared/crypto.zig` with the server, so a wrong primitive
+`zsmbt` shares [shared/crypto.zig](src/shared/crypto.zig) with the server, so a wrong primitive
 would cancel out. `zsmbx` would check it differentially against
 independent implementations. Not planned: real clients (Linux, macOS,
 and Windows) already agree with the server's keys, signatures, and
 encryption, and it needs external libraries.
 
-* In `test/crypto-xcheck/` with its own `build.zig`, never linked into
+* In `test/crypto-xcheck/` with its own [build.zig](build.zig), never linked into
   `zsmbd` or `zsmbt`, and kept out of releases. Its references are an
   exception to the one-external-library rule; record it in
   [AGENTS.md](AGENTS.md) when built.
@@ -495,7 +489,7 @@ encryption, and it needs external libraries.
   SMB 3.1.1 labels, AES-128-CMAC, AES-128-CCM and GCM, and SHA-512
   preauth chaining. Also tampering: a flipped ciphertext, tag, or nonce
   bit fails, and a reference's CCM message decrypts.
-* Runs nightly and when `src/shared/crypto.zig` changes; not in
+* Runs nightly and when [src/shared/crypto.zig](src/shared/crypto.zig) changes; not in
   `zig build test`.
 
 ### Pluggable file systems
@@ -504,8 +498,8 @@ A proposal from a libsmbd user: serve a share from a backend the host
 supplies instead of a POSIX directory. Not planned until the user
 answers the questions at the end.
 
-The seam mostly exists: `smb/files.zig` makes no POSIX call of its own,
-going through about 30 functions in `smb/vfs.zig`. Three things outside
+The seam mostly exists: [smb/files.zig](src/smb/files.zig) makes no POSIX call of its own,
+going through about 30 functions in [smb/vfs.zig](src/smb/vfs.zig). Three things outside
 it assume POSIX: the node table (`Server.nodes`) keyed by
 `(st_dev, st_ino)`; host paths in nodes, `renameNodes`, and `dirChanged`;
 and `Host.Share` naming a directory resolved with `realpath`.
@@ -550,7 +544,7 @@ pub const Handle = u64; // opaque to the core
 Plan, each step releasable alone:
 
 1. Refactor `vfs` into `Fs` with no change in behavior, plus an
-   in-memory backend (`smb/memfs.zig`) for the `files.zig` tests and
+   in-memory backend (`smb/memfs.zig`) for the [files.zig](src/smb/files.zig) tests and
    fuzzing; checked by the unit tests, `zsmbt`, `test/interop`, and a
    Windows rerun.
 2. `Host.Share` gains `fs: ?Fs`; a section and a read-only in-memory
@@ -560,10 +554,10 @@ Plan, each step releasable alone:
    `smbd_shares_add`.
 
 Risks: the largest change yet (node identity and paths move through
-`files.zig`, renames, server-side copy, and notification); POSIX details
+[files.zig](src/smb/files.zig), renames, server-side copy, and notification); POSIX details
 that must survive (case-only renames, renames over open files,
 attribute-only opens, `..` of the share root); a backend is trusted code
-(a SECURITY.md row and a fuzz target for the interface).
+(a [SECURITY.md](SECURITY.md) row and a fuzz target for the interface).
 
 Questions for the user: what is behind it; writable, or read-only or
 write-once; Zig or C; directory sizes; outside changes shown live; large

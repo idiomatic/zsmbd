@@ -6,14 +6,14 @@ program that embeds it, the *host*, supplies the shares and users and
 receives the log, so libsmbd stores nothing itself. zsmbd is a host too: its
 store adapter is in [cli.zig](../cli.zig).
 
-The library is `src/smbd.zig` (the `smbd` module) plus this directory and
-`src/shared/`. It links only libc, not SQLite. The design is in
+The library is [src/smbd.zig](../smbd.zig) (the `smbd` module) plus this directory and
+[src/shared/](../shared/). It links only libc, not SQLite. The design is in
 [ARCHITECTURE.md](../../ARCHITECTURE.md) section 6, "Embedding".
 
 ## Using it
 
-In the host's `build.zig.zon`, depend on zsmbd (its package name is
-`smbd_agentic`). Then, in `build.zig`:
+In the host's [build.zig.zon](../../build.zig.zon), depend on zsmbd (its package name is
+`smbd_agentic`). Then, in [build.zig](../../build.zig):
 
 ```zig
 const dep = b.dependency("smbd_agentic", .{

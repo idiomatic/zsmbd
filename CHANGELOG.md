@@ -1,7 +1,7 @@
 # Changelog
 
 All notable changes to zsmbd. Versions follow [Semantic Versioning](https://semver.org/);
-the version lives in `build.zig.zon`, and each release is tagged `vX.Y.Z`.
+the version lives in [build.zig.zon](build.zig.zon), and each release is tagged `vX.Y.Z`.
 
 ## Unreleased
 
@@ -17,6 +17,7 @@ the version lives in `build.zig.zon`, and each release is tagged `vX.Y.Z`.
 - The web console's WebAssembly NT hasher is built ReleaseSafe (stripped, 11 KB instead of 6 KB), so a failed safety check traps instead of being undefined behavior; the page then drops it and has the server hash the password.
 
 ### Fixed
+- Documentation: every file mention is a link, ARCHITECTURE.md describes what exists (plans moved to DEVELOPMENT.md), AGENTS.md states the dependency rule as transitive and lists the release floors, SECURITY.md's tables are in order, and the specification index collects MS-FSA, FIPS 180-4, and FIPS 197, links the PHC string format, and gives each document's source.
 - Documentation that contradicted the code: `set` takes effect at once on a running `serve` (not at restart), `--users -` users can be changed in the web console (not read-only), README examples lacked `--db` or quoting, the help marked two of the four ephemeral flags, and the 0.2.1 note gave the software-AES slowdown as 25 times (it is about 15).
 - Listing a directory leaked a name when memory ran out partway. Found by a new test that runs QUERY_DIRECTORY out of memory at every allocation; new tests also drive the web API over a socket and connect to a share whose path is a file.
 - `zsmbt`: `dir.entry-fields` passed on an empty listing; a `-f` pattern matching no test reported success; `--server` started `zsmbd` on a random port and took any listener there for it; and five tests cited the wrong MS-FSCC sections. Now the listing must hold every expected entry, an unmatched pattern exits 2, `--server` reads the port `zsmbd` picked from its log (`serve` now logs the address it bound), and the citations are right. The C smoke test checks that the log callback is called.
@@ -97,7 +98,7 @@ the version lives in `build.zig.zon`, and each release is tagged `vX.Y.Z`.
 - libsmbd: the SMB server as an embeddable Zig module (`smbd`), with a `Host` interface for shares, NT hashes, and logging, and `start`, `adopt`, `stop`, and `wait`. It links no SQLite. zsmbd now uses it, and its tests run in a binary of their own. Guide: [src/smb/README.md](src/smb/README.md).
 - SIGTERM and SIGINT stop `serve` cleanly: SMB clients are dropped with their files closed, the web console stops, the control socket file is removed, and the exit status is 0. A second signal ends it at once.
 - Release downloads: a `vX.Y.Z` tag builds, on each platform's own runner (Linux glibc 2.34+ and musl, x86_64 and aarch64; macOS 13+, Apple silicon and Intel), a `zsmbd` archive with the server and a `zsmbd-dev` archive with libsmbd and its header, and publishes them, with checksums, as a GitHub Release.
-- libsmbd for C: `zig build lib` builds `libsmbd.a` and a shared library with the header `include/smbd.h` (servers, a callback host, listening and adopted sockets, stop, settings, kicks, stats, and the activity JSON), tested from C by `test/c/smoke.c` in `zig build test`. CI builds it on every platform.
+- libsmbd for C: `zig build lib` builds `libsmbd.a` and a shared library with the header [include/smbd.h](include/smbd.h) (servers, a callback host, listening and adopted sockets, stop, settings, kicks, stats, and the activity JSON), tested from C by [test/c/smoke.c](test/c/smoke.c) in `zig build test`. CI builds it on every platform.
 
 ### Fixed
 - The control socket's accept thread outlived its listener, and a request arriving as the listener was freed could crash (seen in the unit tests). `Listener.stop` now cancels the loop before freeing the listener.
@@ -105,8 +106,8 @@ the version lives in `build.zig.zon`, and each release is tagged `vX.Y.Z`.
 - A directory removed through the Linux kernel client could survive, and then block its parent's removal: the client's open, set-info, close compound leaked its handle when the directory was not empty. A related CLOSE after a failure now still releases the handle.
 
 ### Changed
-- The specifications and their index moved to `docs/specifications/` (`REFERENCES.md` is now its `README.md`).
-- AES-128-GCM and the preauth hash chain moved into `shared/crypto.zig` as thin wrappers over `std`, so every SMB primitive lives in one module.
+- The specifications and their index moved to [docs/specifications/](docs/specifications/) (`REFERENCES.md` is now its [README.md](README.md)).
+- AES-128-GCM and the preauth hash chain moved into [shared/crypto.zig](src/shared/crypto.zig) as thin wrappers over `std`, so every SMB primitive lives in one module.
 - ARCHITECTURE.md's process overview is an SVG instead of ASCII art, and shows the control socket.
 
 ## 0.1.1 (2026-11-02)
@@ -132,7 +133,7 @@ First version.
 
 ### Added
 - SMB 3.1.1 only: 2.0.2, 2.1, 3.0, and 3.0.2 are not negotiated, preauthentication integrity is required, and signing is AES-CMAC.
-- NEGOTIATE (`smb/handshake.zig`): the preauthentication hash (SHA-512 required), AES-128-GCM or AES-128-CCM by context, and the SMB1 upgrade through the wildcard dialect.
+- NEGOTIATE ([smb/handshake.zig](src/smb/handshake.zig)): the preauthentication hash (SHA-512 required), AES-128-GCM or AES-128-CCM by context, and the SMB1 upgrade through the wildcard dialect.
 - SESSION_SETUP (`handshake.sessionSetup`): SPNEGO or raw NTLMSSP with NTLMv2, the per-session preauth hash, 3.1.1 key derivation, mechListMIC checks, a signed final response, anonymous sessions, `signing_required` and `encrypt` policy, and at most 64 sessions per connection; binding and reauthentication are refused.
 - TREE_CONNECT: share lookup with `realpath`, synthesized `IPC$`, read-only maximal access, guest rules for anonymous sessions, and at most 256 trees per session.
 - Signature verification (`conn.signatureValid`): requests on signing sessions, or flagged signed, need a valid AES-CMAC signature, compared in constant time; anonymous and unfinished sessions never verify.
@@ -148,8 +149,8 @@ First version.
 - Ephemeral shares and logins for `serve`, kept in memory: `--share NAME:PATH[:OPTIONS[:TEXT]]` (PATH may be relative), `--user LOGIN:NT_HASH:WEB_HASH`, `--smb-user` and `--web-user LOGIN:PASSWORD`, and `--users -` (users-file text from stdin, replacing stored users). They hide stored entries of the same name, show as `ephemeral` in lists, and behave like stored ones in the web console (edit, delete, and with `--users -` create, in memory until exit, with a warning); the secrets in the arguments are masked with `X` in the process's argv after parsing (the login stays visible), with a warning.
 - `--db PATH` has no default: it is required for any part not in a file, and `serve` given only ephemeral entries runs with an in-memory store and creates no database.
 - `serve` runs the SMB listener (`--smb [ADDR:]PORT`, default `0.0.0.0:445`, or 4450 unless run as root), one thread per connection, and, with `--web [ADDR:]PORT`, the web console; it fails clearly when a port can't be bound.
-- SMB file commands (`src/smb/files.zig`): CREATE, CLOSE, FLUSH, READ, WRITE, LOCK, IOCTL (validate negotiate, pipe transceive, server-side copy, set sparse), QUERY_DIRECTORY, CHANGE_NOTIFY, QUERY_INFO, and SET_INFO, with share modes, delete-on-close, byte-range locks, and rename.
-- Connection core in `src/smb/conn.zig`: reference counting, the open-handle table, the CHANGE_NOTIFY queue, and signed or encrypted message writes.
+- SMB file commands ([src/smb/files.zig](src/smb/files.zig)): CREATE, CLOSE, FLUSH, READ, WRITE, LOCK, IOCTL (validate negotiate, pipe transceive, server-side copy, set sparse), QUERY_DIRECTORY, CHANGE_NOTIFY, QUERY_INFO, and SET_INFO, with share modes, delete-on-close, byte-range locks, and rename.
+- Connection core in [src/smb/conn.zig](src/smb/conn.zig): reference counting, the open-handle table, the CHANGE_NOTIFY queue, and signed or encrypted message writes.
 - SMB building blocks: protocol constants, wire codec, MD4/RC4/AES-CCM/KDF, SPNEGO, NTLMv2 verification, share-confined file system layer, and srvsvc share enumeration.
 - Users have an SMB password, a web password, both, or neither; `smb`, `web`, `both`, and `none` are display names. Users with both get password hygiene warnings, and a stronger one when the passwords match.
 - Password strength is reported, not enforced (only empty passwords are refused): the CLI prints it, the web page shows a live meter, and the API warns about weak passwords.
