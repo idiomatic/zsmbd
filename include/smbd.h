@@ -149,17 +149,20 @@ void smbd_stop(smbd_server *server);
 /* Blocks until smbd_stop has finished. */
 int smbd_wait(smbd_server *server);
 
-/* Stops the server if needed, then frees it. */
+/* Stops the server if needed, then frees it. Call it once,
+   after every thread's smbd_wait on it has returned. */
 void smbd_free(smbd_server *server);
 
 /* After changing share `name`: drops the clients whose access
    it tightened (and, with a kick, those still on stricter
-   rules). Returns how many, or a negative error. */
+   rules). Returns how many, or a negative error (a failed
+   callback, or no memory). */
 int smbd_share_changed(smbd_server *server, const char *name,
                        int kick);
 
 /* After changing user `name`: drops their clients if they no
-   longer have an NT hash. Returns how many. */
+   longer have an NT hash. Returns how many, or a negative error
+   (a failed callback, or no memory). */
 int smbd_user_changed(smbd_server *server, const char *name);
 
 /* Drops one client (IDs are in the activity JSON). */

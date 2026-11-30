@@ -47,8 +47,6 @@ group. Bugs marked "reproduced" were run; the rest were read from code.
   (Goldmont, Tremont); a generic x86_64 archive would serve them, at
   software-AES speed.
 
-#### Bugs: host
-
 #### Bugs: SMB
 
 * **Medium.** On case-insensitive host file systems a node's path keeps
@@ -61,10 +59,6 @@ group. Bugs marked "reproduced" were run; the rest were read from code.
   open-beneath check now ignore case, and pending notifies follow a
   renamed directory.) Key on `(dev, ino)`, or
   canonicalize the spelling in `resolve`.
-* **Suspicions.** A truncating CREATE of a read-only-attribute file
-  without write access, as root; `smbd_share_changed` never returns a
-  negative error but `EINVAL`; `smbd_free` racing `smbd_wait`;
-  DesiredAccess 0 becomes read-attributes (SHOULD fail).
 
 #### Design
 

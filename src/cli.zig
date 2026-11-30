@@ -596,7 +596,10 @@ const Serving = struct {
             .none => .none,
             .writable => .writable,
             .guests => .guests,
-        });
+        }) catch |e| {
+            std.log.warn("share {s} changed, but its clients weren't checked: {s}", .{ name, @errorName(e) });
+            return 0;
+        };
     }
 
     /// Warns about each guest share (only `name`, if given) while signing
@@ -624,7 +627,7 @@ fn ctlShare(ctx: ?*anyopaque, name: []const u8, kick: db_mod.Kick) usize {
 fn ctlUser(ctx: ?*anyopaque, name: []const u8) usize {
     const s = serving(ctx);
     s.admin.userChanged(name);
-    return s.srv.reconcileUser(name);
+    return userChanged(s, name);
 }
 
 fn ctlSettings(ctx: ?*anyopaque) void {
@@ -679,7 +682,14 @@ fn liveShareChanged(ctx: ?*anyopaque, share: []const u8, kick: db_mod.Kick) usiz
 }
 
 fn liveUserChanged(ctx: ?*anyopaque, name: []const u8) usize {
-    return serving(ctx).srv.reconcileUser(name);
+    return userChanged(serving(ctx), name);
+}
+
+fn userChanged(s: *Serving, name: []const u8) usize {
+    return s.srv.reconcileUser(name) catch |e| {
+        std.log.warn("user {s} changed, but their clients weren't checked: {s}", .{ name, @errorName(e) });
+        return 0;
+    };
 }
 
 /// Settings changed in the store.

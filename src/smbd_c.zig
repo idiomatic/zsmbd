@@ -314,13 +314,15 @@ export fn smbd_share_changed(h: ?*Handle, name: ?[*:0]const u8, kick: c_int) c_i
         2 => .guests,
         else => return EINVAL,
     };
-    return @intCast(@min(s.srv.reconcileShare(std.mem.span(n), k), std.math.maxInt(c_int)));
+    const dropped = s.srv.reconcileShare(std.mem.span(n), k) catch |e| return if (e == error.OutOfMemory) ENOMEM else EFAIL;
+    return @intCast(@min(dropped, std.math.maxInt(c_int)));
 }
 
 export fn smbd_user_changed(h: ?*Handle, name: ?[*:0]const u8) c_int {
     const s = h orelse return EINVAL;
     const n = name orelse return EINVAL;
-    return @intCast(@min(s.srv.reconcileUser(std.mem.span(n)), std.math.maxInt(c_int)));
+    const dropped = s.srv.reconcileUser(std.mem.span(n)) catch |e| return if (e == error.OutOfMemory) ENOMEM else EFAIL;
+    return @intCast(@min(dropped, std.math.maxInt(c_int)));
 }
 
 export fn smbd_kick(h: ?*Handle, conn_id: u64) bool {

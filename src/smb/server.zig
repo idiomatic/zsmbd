@@ -581,13 +581,14 @@ pub const Server = struct {
     /// connections whose access it now tightens, so each client reconnects
     /// under the new rules (`relax`: see staleOnShare). Returns how many
     /// were dropped.
-    pub fn reconcileShare(srv: *Server, name: []const u8, relax: Kick) usize {
-        const shares = srv.host.listShares(srv.gpa) catch return 0;
+    /// Fails if the host can't list its shares, or memory runs out.
+    pub fn reconcileShare(srv: *Server, name: []const u8, relax: Kick) !usize {
+        const shares = try srv.host.listShares(srv.gpa);
         defer host_mod.freeShares(srv.gpa, shares);
         const cur: ?Share = for (shares) |sh| {
             if (std.ascii.eqlIgnoreCase(sh.name, name)) break sh;
         } else null;
-        const ids = srv.staleOnShare(srv.gpa, name, cur, relax) catch return 0;
+        const ids = try srv.staleOnShare(srv.gpa, name, cur, relax);
         defer srv.gpa.free(ids);
         const n = srv.kickAll(ids);
         if (n > 0) srv.log(0, "share", "{s} changed: {d} connection(s) dropped", .{ name, n });
@@ -610,11 +611,12 @@ pub const Server = struct {
 
     /// Call after the host changed user `name`: drops their connections if
     /// they no longer have an SMB password (or no longer exist). A new
-    /// password alone keeps sessions, as on any SMB server.
-    pub fn reconcileUser(srv: *Server, name: []const u8) usize {
-        const nt = srv.host.ntHash(name) catch return 0;
+    /// password alone keeps sessions, as on any SMB server. Fails if the
+    /// host can't look the user up, or memory runs out.
+    pub fn reconcileUser(srv: *Server, name: []const u8) !usize {
+        const nt = try srv.host.ntHash(name);
         if (nt != null) return 0;
-        const ids = srv.connectionsOfUser(srv.gpa, name) catch return 0;
+        const ids = try srv.connectionsOfUser(srv.gpa, name);
         defer srv.gpa.free(ids);
         const n = srv.kickAll(ids);
         if (n > 0) srv.log(0, "user", "{s} lost SMB access: {d} connection(s) dropped", .{ name, n });
@@ -953,7 +955,7 @@ test "which connections a changed share leaves stale" {
     defer gpa.free(guests_closed);
     try testing.expectEqualSlices(u64, &.{1}, guests_closed); // the usual noguest rule
     // Nothing is registered as a live connection, so nothing is dropped.
-    try testing.expectEqual(@as(usize, 0), srv.reconcileShare("data", .none));
+    try testing.expectEqual(@as(usize, 0), try srv.reconcileShare("data", .none));
 
     // Tightened settings: requiring signing shuts out the guest on Data
     // (connection 1); requiring encryption, everyone with a session.
