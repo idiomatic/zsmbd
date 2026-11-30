@@ -133,7 +133,9 @@ pub fn run(c: *Cli) !void {
     if (std.mem.eql(u8, cmd, "hash")) return hashCmd(c);
     if (std.mem.eql(u8, cmd, "set")) {
         const key = try c.need();
-        const value = try auth.normalizeSetting(key, try c.need());
+        const raw = try c.need();
+        if (c.next() != null) return error.Usage;
+        const value = try auth.normalizeSetting(key, raw);
         try c.db.setSetting(key, value);
         tell(c, "settings", "");
         return;
@@ -233,6 +235,7 @@ fn report(ws: auth.Warnings) void {
 fn userCmd(c: *Cli) !void {
     const sub = try c.need();
     if (std.mem.eql(u8, sub, "list")) {
+        if (c.next() != null) return error.Usage;
         const users = try c.db.listUsers(c.gpa);
         defer db_mod.freeUsers(c.gpa, users);
         for (users) |u| try c.out.print("{s}\t{s}{s}\n", .{ u.name, auth.accessName(u.has_smb, u.has_web), if (u.ephemeral) "\tephemeral" else "" });
@@ -309,6 +312,7 @@ fn hashCmd(c: *Cli) !void {
 fn shareCmd(c: *Cli) !void {
     const sub = try c.need();
     if (std.mem.eql(u8, sub, "list")) {
+        if (c.next() != null) return error.Usage;
         const shares = try c.db.listShares(c.gpa);
         defer db_mod.freeShares(c.gpa, shares);
         for (shares) |s| {
@@ -844,6 +848,25 @@ test "usage for one command" {
     try std.testing.expect(std.mem.indexOf(u8, s, "hash --both LOGIN") != null);
     try std.testing.expect(std.mem.indexOf(u8, s, "share") == null);
     try std.testing.expect(isCommand("share") and !isCommand("shares"));
+}
+
+test "extra arguments are usage errors" {
+    const testing = std.testing;
+    var db = try Db.open(testing.io, ":memory:");
+    defer db.close();
+    var buf: [256]u8 = undefined;
+    var w: Io.Writer = .fixed(&buf);
+    for ([_][]const [:0]const u8{
+        &.{ "set", "workgroup", "HOME", "extra" },
+        &.{ "user", "list", "extra" },
+        &.{ "share", "list", "x" },
+        &.{ "get", "workgroup", "x" },
+    }) |args| {
+        var c: Cli = .{ .gpa = testing.allocator, .io = testing.io, .db = &db, .out = &w, .args = args };
+        try testing.expectError(error.Usage, run(&c));
+    }
+    // Nothing was set.
+    try testing.expectEqual(null, try db.getSetting(testing.allocator, "workgroup"));
 }
 
 test "share add refuses an existing share" {

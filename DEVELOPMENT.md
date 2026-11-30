@@ -54,8 +54,6 @@ group. Bugs marked "reproduced" were run; the rest were read from code.
   stored-user text.
 * **Low.** Web `PUT /api/users` creates or revokes before validating,
   so a 400 can leave a changed user.
-* **Low, reproduced.** `set K V extra`, `user list extra`, and `share
-  list x` ignore the extra argument instead of exiting 2.
 * **Low.** Leaks on allocation failure: `Share.dupe`, and
   `append(try dupe)` in [sqlite.zig](src/store/sqlite.zig) and
   [textusers.zig](src/store/textusers.zig).
