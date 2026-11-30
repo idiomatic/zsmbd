@@ -762,7 +762,10 @@ delete-pending handle behind), and macOS closes it again only after a failed
 CLOSE, an extra round trip on each of its many name probes.
 Responses are padded to 8 bytes, linked, and then each is signed.
 
-Asynchronous operations: only CHANGE_NOTIFY goes asynchronous. It gets an
+Asynchronous operations: only CHANGE_NOTIFY goes asynchronous. It needs a
+handle that can list the directory, a connection holds at most 1024, and
+one requested encrypted completes sealed even on a session that doesn't
+require it. It gets an
 interim `STATUS_PENDING` response with an async ID; CANCEL, CLOSE of the
 directory handle, tree disconnect, logoff, or connection teardown completes it
 with `STATUS_CANCELLED` or `STATUS_NOTIFY_CLEANUP`. The interim goes out

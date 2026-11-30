@@ -184,6 +184,8 @@ pub const Conn = struct {
     pub fn queueNotify(c: *Conn, n: Notify) !u64 {
         c.notify_mutex.lockUncancelable(c.srv.io);
         defer c.notify_mutex.unlock(c.srv.io);
+        // Every change scans them all, so a connection gets a bounded number.
+        if (c.notifies.items.len >= max_notifies) return error.TooManyNotifies;
         var q = n;
         q.async_id = c.next_async;
         q.held = true;
@@ -388,6 +390,10 @@ pub const Conn = struct {
 };
 
 pub const transform_size = 52;
+
+/// Pending CHANGE_NOTIFYs a connection may hold; Explorer and Finder keep
+/// one per open window.
+const max_notifies = 1024;
 
 /// Encrypt `msg` into `sealed` (the same length) and fill the transform
 /// header `th`, with a fresh random nonce (MS-SMB2 3.1.4.3).
@@ -854,7 +860,7 @@ fn handle(c: *Conn, cmd: Command, msg: []const u8, chain: *Chain, out: *Buf) !Re
     }
     if (!files.handles(cmd)) return .{ .status = Status.not_supported, .session = s };
 
-    var ctx: files.Ctx = .{ .conn = c, .session = s, .tree = t, .related = if (related) chain.fid else null };
+    var ctx: files.Ctx = .{ .conn = c, .session = s, .tree = t, .related = if (related) chain.fid else null, .encrypted = chain.encrypted };
     const r = files.dispatch(&ctx, cmd, msg, out);
     // A failed CREATE leaves no handle for the requests after it.
     if (cmd == .create) chain.fid = r.fid;

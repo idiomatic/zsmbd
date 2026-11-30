@@ -15,6 +15,7 @@ the version lives in `build.zig.zon`, and each release is tagged `vX.Y.Z`.
 - The web console's WebAssembly NT hasher is built ReleaseSafe (stripped, 11 KB instead of 6 KB), so a failed safety check traps instead of being undefined behavior; the page then drops it and has the server hash the password.
 
 ### Fixed
+- CHANGE_NOTIFY worked through a directory handle without `FILE_LIST_DIRECTORY` (MS-SMB2 3.3.5.19 refuses it), a connection could queue any number of them, and one sent encrypted on a session that didn't require encryption completed unsealed (MS-SMB2 3.3.4.1.4). Now it needs list access, a connection holds at most 1024, and the completion is sealed like its request.
 - The web console waited forever for a request to finish, so a few connections that sent half a request each (slowloris) could hold it. Every console read and write now gives up after 30 s.
 - A client could hold a connection forever without signing in, stop halfway through a frame, or stop reading so that writes to it blocked. Before signing in, each frame must now arrive within 60 s; any frame must be finished within 60 s of its length; and a write not taken within 60 s drops the connection. Signed-in clients may still idle indefinitely.
 - On a case-insensitive host file system (APFS by default), a change made through one spelling of a directory (`FOO\x`) didn't complete a CHANGE_NOTIFY on another (`foo`), and a directory could be renamed while something beneath it was open under another spelling. Both now ignore case.

@@ -87,6 +87,9 @@ pub const Ctx = struct {
     tree: *Tree,
     /// File ID from the previous request of a related compound.
     related: ?FileId = null,
+    /// The request arrived encrypted, so its responses go out sealed
+    /// (MS-SMB2 3.3.4.1.4), the asynchronous ones included.
+    encrypted: bool = false,
 
     fn gpa(ctx: *const Ctx) Allocator {
         return ctx.conn.gpa;
@@ -957,6 +960,8 @@ fn changeNotify(ctx: *Ctx, msg: []const u8, b: []const u8) !Reply {
     const flags = wire.get16(b, 2);
     const o = lookup(ctx, b, 8) orelse return st(Status.file_closed);
     if (o.kind != .dir) return st(Status.invalid_parameter);
+    // MS-SMB2 3.3.5.19: a handle that can't list the directory can't watch it.
+    if (o.access & Access.read_data == 0) return st(Status.access_denied);
     const s = ctx.session;
     return .{ .status = Status.pending, .notify = .{
         .async_id = 0,
@@ -968,7 +973,7 @@ fn changeNotify(ctx: *Ctx, msg: []const u8, b: []const u8) !Reply {
         .watch_tree = flags & 1 != 0,
         .sign = s.sign,
         .signing_key = s.signing_key,
-        .encrypt = s.encrypt,
+        .encrypt = s.encrypt or ctx.encrypted,
         .enc_key = s.enc_key,
     } };
 }
@@ -2238,4 +2243,31 @@ test "CREATE survives running out of memory at every allocation" {
             try testing.expectEqual(Status.insufficient_resources, s);
         }
     }
+}
+
+test "CHANGE_NOTIFY needs list access and seals what came sealed" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const gpa = testing.allocator;
+    const attrs = try f.create("", Access.read_attributes, share_all, Disposition.open, CreateOptions.directory_file);
+    const list = try f.create("", Access.read_data, share_all, Disposition.open, CreateOptions.directory_file);
+    var b: [32]u8 = @splat(0);
+    wire.put16(&b, 0, 32);
+    wire.put32(&b, 4, 4096);
+    wire.put32(&b, 24, 0x17);
+    wire.put64(&b, 8, attrs.fid.persistent);
+    wire.put64(&b, 16, attrs.fid.volatile_);
+    try testing.expectEqual(Status.access_denied, try f.call(.change_notify, &b));
+    wire.put64(&b, 8, list.fid.persistent);
+    wire.put64(&b, 16, list.fid.volatile_);
+    f.ctx.encrypted = true;
+    var msg: [hdr + 32]u8 = @splat(0);
+    @memcpy(msg[hdr..], &b);
+    f.out.clear();
+    try f.out.zeros(hdr);
+    const r = dispatch(&f.ctx, .change_notify, &msg, &f.out);
+    try testing.expectEqual(Status.pending, r.status);
+    defer gpa.free(r.notify.?.dir_path);
+    try testing.expect(r.notify.?.encrypt);
 }

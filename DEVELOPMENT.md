@@ -41,9 +41,6 @@ group. Bugs marked "reproduced" were run; the rest were read from code.
   check it is under the tree's root.
 * **Low.** Rename reads `n.path` outside the server lock and uses it
   inside ([files.zig](src/smb/files.zig) `rename`).
-* **Low.** Pending CHANGE_NOTIFYs are uncapped per connection, and
-  every change scans them all; CHANGE_NOTIFY doesn't require
-  `FILE_LIST_DIRECTORY` (MS-SMB2 3.3.5.19 says it MUST).
 * **Low.** LOGOFF in a compound clears `chain.session` but not
   `chain.tree` and `chain.fid`; nothing dereferences them today.
 * **Low.** User and workstation names from AUTHENTICATE reach the log
@@ -120,8 +117,6 @@ group. Bugs marked "reproduced" were run; the rest were read from code.
   `statOpen` without a descriptor then use it. (Notifies and the
   open-beneath check now ignore case.) Key on `(dev, ino)`, or
   canonicalize the spelling in `resolve`.
-* **Low.** An encrypted CHANGE_NOTIFY's completion goes out unsealed on
-  a session that doesn't require encryption (MS-SMB2 3.3.4.1.4).
 * **Low.** Delete-on-close unlinks after the server lock drops, so a
   CREATE in between opens a file about to vanish.
 * **Low.** A rename without replace uses `renameat`, overwriting a

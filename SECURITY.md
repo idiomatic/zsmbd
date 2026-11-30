@@ -78,9 +78,6 @@ Fuzzing found, and these were fixed:
 - **No real clients yet.** Only AES-CMAC has a known-answer test;
   SESSION_SETUP and encryption are checked against in-test clients, and the
   SMB key derivation, signing, and encryption paths lack spec vectors.
-- **CHANGE_NOTIFY completions** follow the session's `encrypt` flag, so on a
-  session that does not require encryption, a notify requested encrypted
-  completes plain.
 - **The NTLM AUTHENTICATE MIC** (MS-NLMP 3.2.5.1.2) is verified only when
   the client says it sent one (MsvAvFlags); for the rest, the SPNEGO
   mechListMIC and the preauth-bound keys cover tampering.
