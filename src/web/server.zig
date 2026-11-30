@@ -138,6 +138,7 @@ pub const Admin = struct {
         a.last_addr = addr;
         a.loopback.store(isLoopback(addr), .release);
         std.log.info("zsmbd {s}: admin web UI on http://{f}/", .{ @import("build_options").version, addr });
+        if (!isLoopback(addr)) std.log.warn("the web console on {f} is plain HTTP: passwords and session cookies cross the network readable; put TLS in front of it or reach it through an SSH tunnel", .{addr});
     }
 
     /// Stops the console: no new connections, no sessions. Returns false if

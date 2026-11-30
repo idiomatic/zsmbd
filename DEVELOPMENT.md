@@ -56,7 +56,8 @@ group. Bugs marked "reproduced" were run; the rest were read from code.
   `serve` runs without one and the CLI gets forged replies. Check
   `peerUid` in `notify`.
 * **Info.** `x86_64_v2+aes+avx` releases SIGILL on AVX-less NAS CPUs
-  (Goldmont); `--web 0.0.0.0` doesn't warn that it is plain HTTP.
+  (Goldmont, Tremont); a generic x86_64 archive would serve them, at
+  software-AES speed.
 
 #### Bugs: host
 
