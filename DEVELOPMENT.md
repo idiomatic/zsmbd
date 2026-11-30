@@ -39,8 +39,6 @@ group. Bugs marked "reproduced" were run; the rest were read from code.
   links or bind mounts shared between shares, a client acts on the
   other share's path (even a read-only one). Keep the path per open, or
   check it is under the tree's root.
-* **Low.** SMB logons are unthrottled, and an unknown user returns
-  before any HMAC (a timing hint for user enumeration).
 * **Low.** CPU amplification for signed-in users: `wildcardMatch` with
   a 1 KiB pattern over a large directory; `findCaseless` lists the
   directory on every miss.

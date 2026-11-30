@@ -147,6 +147,9 @@ pub const Server = struct {
     stopping: bool = false,
     /// `max_connections`, lowered by tests.
     conn_limit: usize = max_connections,
+    /// How long a failed logon (a wrong password or unknown user) waits
+    /// before its answer (shortened by tests).
+    logon_delay: Io.Duration = .fromMilliseconds(500),
     /// How long a client may take to send a frame's rest once its length
     /// came, to send anything at all before it has signed in, and to take a
     /// write (shortened by tests).

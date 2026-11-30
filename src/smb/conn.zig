@@ -1074,6 +1074,7 @@ pub const TestConn = struct {
         t.host = .{ .gpa = gpa };
         t.srv = try .init(gpa, testing.io, t.host.host(), .{ .server_name = "", .workgroup = "", .signing_required = false });
         t.srv.smb_port = 445;
+        t.srv.logon_delay = .zero;
         t.conn = try gpa.create(Conn);
         t.conn.* = .{ .gpa = gpa, .srv = &t.srv, .id = 1, .stream = undefined };
         t.conn.neg.dialect = proto.Dialect.smb311;

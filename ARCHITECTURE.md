@@ -454,10 +454,13 @@ checked, so the CLI and the web API apply identical rules.
   `--users -`) and no web login is given, the `admin` is an
   ephemeral login with a web password only, printed once and gone at exit
   (none is made if an ephemeral `admin` already exists).
-- **Login timing.** An unknown user name still costs one argon2id hash, so
-  response time does not reveal which names exist. Web sign-ins run one at
-  a time, and a failure waits 750 ms before the next may start, so guesses
-  can't run in parallel and argon2id's 19 MiB is spent once at a time.
+- **Login timing.** An unknown user name still costs one argon2id hash
+  (web) or the NTLMv2 HMACs against a stand-in hash that is never accepted
+  (SMB), so response time does not reveal which names exist. A failed SMB
+  logon is answered after 500 ms (`Server.logon_delay`), on its own
+  connection only. Web sign-ins run one at a time, and a failure waits
+  750 ms before the next may start, so guesses can't run in parallel and
+  argon2id's 19 MiB is spent once at a time.
 - **Web connections.** At most 64 at once (each is a thread); more are
   closed. Every read and write gives up after 30 s (`Admin.io_timeout`),
   the wait for a kept-alive connection's next request included, through

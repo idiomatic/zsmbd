@@ -332,7 +332,14 @@ fn setupStep(c: *Conn, s: *Session, client_mode: u8, token: []const u8, out: *Bu
 
     if (kind != 3) return logonFailure(c, null);
     var res = ntlm.authenticate(&s.auth.?, nm, c, lookupNtHash) catch |e| switch (e) {
-        error.LogonFailure, error.Malformed => return logonFailure(c, nm),
+        error.LogonFailure => {
+            // Slow guessing: this connection waits before it may try again
+            // (each guess needs a new session, so one connection's guesses
+            // queue behind each other).
+            c.srv.io.sleep(c.srv.logon_delay, .awake) catch {};
+            return logonFailure(c, nm);
+        },
+        error.Malformed => return logonFailure(c, nm),
         else => return e,
     };
     defer res.deinit(gpa);

@@ -241,8 +241,15 @@ pub fn authenticate(
     }
     if (nt.len < 16 + 28) return error.LogonFailure; // NTLMv1 / LM are refused.
 
+    // An unknown user costs the same work as a known one, so timing doesn't
+    // tell which names exist; `known` keeps its stand-in hash from ever
+    // being accepted.
+    var known = true;
     const nt_hash = lookup(lookup_ctx, user) catch |e| switch (e) {
-        error.NoSuchUser => return error.LogonFailure,
+        error.NoSuchUser => blk: {
+            known = false;
+            break :blk @as([16]u8, @splat(0));
+        },
         else => |x| return x,
     };
 
@@ -267,7 +274,7 @@ pub fn authenticate(
         h2.update(&s.challenge);
         h2.update(blob);
         h2.final(&calc);
-        if (!std.crypto.timing_safe.eql([16]u8, calc, proof.*)) continue;
+        if (!std.crypto.timing_safe.eql([16]u8, calc, proof.*) or !known) continue;
 
         var base: [16]u8 = undefined;
         HmacMd5.create(&base, proof, &owf);
@@ -373,7 +380,11 @@ test "NTLMv2 verification (MS-NLMP 4.2.4 vectors)" {
 /// `exchange` makes the client send a random session key (0x33...) with
 /// `key_len` bytes; the caller frees the result.
 fn testAuthenticate(gpa: Allocator, s: *Server, flags: u32, av_flags: ?u32, bad_mic: bool, key_len: usize) ![]u8 {
-    const hash = try crypto.ntHash(gpa, "Password");
+    return testAuthenticateWith(gpa, s, try crypto.ntHash(gpa, "Password"), flags, av_flags, bad_mic, key_len);
+}
+
+/// An AUTHENTICATE for user "User", domain "Domain", whose proof uses `hash`.
+fn testAuthenticateWith(gpa: Allocator, s: *Server, hash: [16]u8, flags: u32, av_flags: ?u32, bad_mic: bool, key_len: usize) ![]u8 {
     var dom: std.ArrayList(u8) = .empty;
     defer dom.deinit(gpa);
     try wire.appendUtf16(gpa, &dom, "Domain");
@@ -486,6 +497,21 @@ test "the AUTHENTICATE MIC is verified when the client says it sent one" {
     defer gpa.free(none);
     var r2 = try authenticate(&s, none, &lk, TestLookup.get);
     r2.deinit(gpa);
+}
+
+test "an unknown user can't sign in with the stand-in hash" {
+    const gpa = std.testing.allocator;
+    var s = try testServer(gpa);
+    defer s.deinit();
+    const nobody = struct {
+        fn get(_: void, _: []const u8) LookupError![16]u8 {
+            return error.NoSuchUser;
+        }
+    }.get;
+    const plain = Flag.unicode | Flag.extended_session_security | Flag.ntlm;
+    const msg = try testAuthenticateWith(gpa, &s, @splat(0), plain, null, false, 16);
+    defer gpa.free(msg);
+    try std.testing.expectError(error.LogonFailure, authenticate(&s, msg, {}, nobody));
 }
 
 test "a random session key is exchanged only with signing or sealing" {
