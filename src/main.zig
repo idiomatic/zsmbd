@@ -15,7 +15,9 @@ const memory_db = ":memory:";
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     const io = init.io;
-    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    // Logins on `serve`'s command line are copied out and masked in argv
+    // (which `ps` shows) first, before the store opens or anything is hashed.
+    const args = try cli.copyAndMaskSecrets(init.arena.allocator(), try init.minimal.args.toSlice(init.arena.allocator()));
 
     var out_buf: [4096]u8 = undefined;
     var out_w = Io.File.stdout().writerStreaming(io, &out_buf);

@@ -351,10 +351,11 @@ stored part:
   and any the web console creates, are ephemeral (the layer is made when the
   store opens).
 - Argument values that may hold secrets (`--user`, `--smb-user`, `--web-user`)
-  are copied into the spec and then masked with `X` in place in the process's
-  argv (`cli.maskSecret`: everything after the login's colon, so `ps` shows
-  `brian:XXXXXXXX`), before any listener starts; `serve` warns that the values were
-  readable until then. Passwords are hashed at startup and the copies wiped.
+  are copied out and masked with `X` in place in the process's argv first
+  thing in `main` (`cli.copyAndMaskSecrets`, `maskSecret`: everything after
+  the login's colon, so `ps` shows `hal:XXXXXXXX`), before the store opens
+  or anything is hashed; `serve` warns that the values were readable until
+  then. Passwords are hashed at startup and the copies wiped.
 
 ### Plain-text files: `store/textconf.zig`, `store/textusers.zig`
 

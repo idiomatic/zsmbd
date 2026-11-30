@@ -215,6 +215,8 @@ pub const Admin = struct {
         defer _ = a.conns.fetchSub(1, .acq_rel);
         defer stream.close(a.io);
         var rbuf: [16 * 1024]u8 = undefined;
+        // Requests carry passwords (sign-in, password changes).
+        defer std.crypto.secureZero(u8, &rbuf);
         var wbuf: [16 * 1024]u8 = undefined;
         var r: timed.Reader = .init(stream, a.io, &rbuf);
         r.timeout = .{ .duration = a.io_timeout };
@@ -236,8 +238,9 @@ pub const Admin = struct {
     // ------------------------------------------------------------ sessions
 
     fn newSession(a: *Admin, user: []const u8, web_hash: []const u8) ![64]u8 {
+        // From the OS's entropy, not a process-held RNG.
         var raw: [32]u8 = undefined;
-        a.io.random(&raw);
+        try a.io.randomSecure(&raw);
         const token = std.fmt.bytesToHex(raw, .lower);
         const key = try a.gpa.dupe(u8, &token);
         errdefer a.gpa.free(key);
@@ -409,6 +412,9 @@ pub const Admin = struct {
             const br = req.readerExpectNone(&bbuf);
             body = br.allocRemaining(arena, .limited(max_body)) catch return respondErrorClose(req, .bad_request, "cannot read body");
         }
+        // Bodies carry passwords; the JSON parsed from them lives in the
+        // arena too, which is freed but not wiped.
+        defer std.crypto.secureZero(u8, @constCast(body));
 
         if (method == .POST and std.mem.eql(u8, path, "/api/login")) return a.login(req, arena, body);
 

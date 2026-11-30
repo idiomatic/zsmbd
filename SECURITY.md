@@ -31,11 +31,16 @@ issue.
 |---|---|---|
 | SMB password | NT hash (MD4 of UTF-16LE) | Password-equivalent ("pass the hash"). SQLite or the users file (mode 0600, the database's when zsmbd creates it, with a warning when others can read either). The web console hashes it in the browser (`nthash_wasm.zig`). |
 | Web password | argon2id (t=2, m=19 MiB) | `policy/auth.zig`: `hashPassword`, `verifyPassword`. |
-| Session token | 256 random bits, in memory | Looked up in a hash map; a 12-hour sliding expiry; ended by a web password change or clearing, or deletion of the user. |
+| Session token | 256 bits from the OS's entropy (`randomSecure`), in memory | Looked up in a hash map; a 12-hour sliding expiry; ended by a web password change or clearing, or deletion of the user. |
 | SMB session keys | in memory | Derived with `crypto.kdf`; copied into each pending `Notify` so another thread can sign or seal. |
 
-Passwords and hashes given as `serve` arguments are copied, then masked with `X` in place in the process's argv (`ps` shows the login and `XXXX`, which still gives away the secret's length); what stays exposed is the moment between `exec` and the wipe, shell history, audit logs, and whatever launched `serve`, so `serve` warns whenever one is used. Plaintext passwords are wiped (`secureZero`) after use in the CLI, the
-WebAssembly module, and the users-file writer.
+Passwords and hashes given as `serve` arguments are copied, then masked with `X` in place in the process's argv first thing (before the store opens) (`ps` shows the login and `XXXX`, which still gives away the secret's length); what stays exposed is the moment between `exec` and the wipe, shell history, audit logs, and whatever launched `serve`, so `serve` warns whenever one is used. Plaintext passwords are wiped (`secureZero`) after use in the CLI (its
+copy and the stdin reader's buffer), the WebAssembly module, the
+users-file writer, and the web console's request buffer and body; the JSON
+values parsed from a body live in a per-request arena that is freed but not
+wiped. A signal at a password prompt turns terminal echo back on first.
+The first-run `admin` password and session tokens come from the OS's
+entropy (`randomSecure`).
 
 ## Review checklist for changes
 

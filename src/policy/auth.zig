@@ -353,12 +353,24 @@ pub fn checkWebLogin(gpa: Allocator, io: Io, db: *Db, name: []const u8, password
     return u.name;
 }
 
-/// Random password from an unambiguous alphabet.
-pub fn randomPassword(io: Io, buf: *[16]u8) []const u8 {
+/// Random password from an unambiguous alphabet, from the OS's entropy
+/// (no process-held RNG state), each character equally likely.
+pub fn randomPassword(io: Io, buf: *[16]u8) Io.RandomSecureError![]const u8 {
     const alphabet = "abcdefghjkmnpqrstuvwxyzABCDEFGHJKMNPQRSTUVWXYZ23456789";
-    var raw: [16]u8 = undefined;
-    io.random(&raw);
-    for (buf, raw) |*o, r| o.* = alphabet[r % alphabet.len];
+    // Bytes at or past the largest multiple of the alphabet's size would
+    // favor its first letters, so they are drawn again.
+    const limit = 256 - 256 % alphabet.len;
+    var i: usize = 0;
+    while (i < buf.len) {
+        var raw: [32]u8 = undefined;
+        try io.randomSecure(&raw);
+        defer std.crypto.secureZero(u8, &raw);
+        for (raw) |r| {
+            if (r >= limit or i == buf.len) continue;
+            buf[i] = alphabet[r % alphabet.len];
+            i += 1;
+        }
+    }
     return buf;
 }
 
@@ -381,7 +393,7 @@ pub fn bootstrap(gpa: Allocator, io: Io, db: *Db, pw_buf: *[16]u8) !?Bootstrappe
         // Nothing made here would outlast the run, so `admin` is ephemeral.
         .stdin, .memory => {
             if (db.isEphemeralUser("admin")) return null;
-            const pw = randomPassword(io, pw_buf);
+            const pw = try randomPassword(io, pw_buf);
             const phc = try hashPassword(gpa, io, pw);
             defer gpa.free(phc);
             try db.addEphemeralUser(gpa, "admin", null, phc);
@@ -390,7 +402,7 @@ pub fn bootstrap(gpa: Allocator, io: Io, db: *Db, pw_buf: *[16]u8) !?Bootstrappe
         .sqlite, .file => {},
     }
     if (try db.countWebUsers() > 0) return null;
-    const pw = randomPassword(io, pw_buf);
+    const pw = try randomPassword(io, pw_buf);
     if (try db.userAuth(gpa, "admin")) |u| u.free(gpa) else try addUser(io, db, "admin");
     _ = try grantPasswords(gpa, io, db, "admin", .{ .web = pw });
     return .{ .password = pw, .ephemeral = false };

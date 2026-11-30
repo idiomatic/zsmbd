@@ -152,10 +152,16 @@ fn readPassword(c: *Cli, for_smb: bool, for_web: bool) ![]u8 {
     if (saved) |t| {
         var quiet = t;
         quiet.lflag.ECHO = false;
+        EchoGuard.arm(stdin.handle, t);
         std.posix.tcsetattr(stdin.handle, .FLUSH, quiet) catch {};
     }
-    defer if (saved) |t| std.posix.tcsetattr(stdin.handle, .FLUSH, t) catch {};
+    defer if (saved) |t| {
+        std.posix.tcsetattr(stdin.handle, .FLUSH, t) catch {};
+        EchoGuard.disarm();
+    };
     const line = (try c.stdin.?.interface.takeDelimiter('\n')) orelse return error.EmptyPassword;
+    // The line is in the reader's buffer; wipe it once copied.
+    defer std.crypto.secureZero(u8, line);
     const pw = std.mem.trimEnd(u8, line, "\r");
     // Inform about strength; never refuse a password for it.
     if (pw.len > 0) {
@@ -168,6 +174,38 @@ fn readPassword(c: *Cli, for_smb: bool, for_web: bool) ![]u8 {
     } else std.debug.print("\n", .{});
     return c.gpa.dupe(u8, pw);
 }
+
+/// Turns echo back on if SIGINT or SIGTERM ends the process at a password
+/// prompt, then lets the signal do what it would have.
+const EchoGuard = struct {
+    var fd: std.posix.fd_t = -1;
+    var mode: std.posix.termios = undefined;
+    var old_int: std.posix.Sigaction = undefined;
+    var old_term: std.posix.Sigaction = undefined;
+
+    fn arm(tty: std.posix.fd_t, t: std.posix.termios) void {
+        fd = tty;
+        mode = t;
+        const act: std.posix.Sigaction = .{ .handler = .{ .handler = handler }, .mask = std.posix.sigemptyset(), .flags = std.posix.SA.RESETHAND };
+        std.posix.sigaction(.INT, &act, &old_int);
+        std.posix.sigaction(.TERM, &act, &old_term);
+    }
+
+    fn disarm() void {
+        std.posix.sigaction(.INT, &old_int, null);
+        std.posix.sigaction(.TERM, &old_term, null);
+        fd = -1;
+    }
+
+    fn handler(sig: std.posix.SIG) callconv(.c) void {
+        // tcsetattr and raise are async-signal-safe.
+        if (fd >= 0) std.posix.tcsetattr(fd, .FLUSH, mode) catch {};
+        _ = std.c.write(2, "\n", 1);
+        // RESETHAND restored the default, so this ends the process as the
+        // signal would have.
+        _ = std.c.raise(sig);
+    }
+};
 
 fn freeSecret(c: *Cli, p: []const u8) void {
     std.crypto.secureZero(u8, @constCast(p));
@@ -399,14 +437,11 @@ fn serve(c: *Cli) !void {
         else if (std.mem.eql(u8, opt, "--share"))
             spec.addShare(try c.need()) catch |e| return badSpec(opt, e)
         else if (std.mem.eql(u8, opt, "--user") or std.mem.eql(u8, opt, "--smb-user") or std.mem.eql(u8, opt, "--web-user")) {
-            // Copied into the spec, then masked in the process's argument
-            // memory, which `ps` reads, before anything else happens.
+            // `main` already copied it out of argv and masked argv's.
             const value = try c.need();
             secrets = true;
             web_user_given = web_user_given or std.mem.eql(u8, opt, "--web-user");
-            const added = addLogin(c, &spec, opt, value);
-            maskSecret(value);
-            added catch |e| return badSpec(opt, e);
+            addLogin(c, &spec, opt, value) catch |e| return badSpec(opt, e);
         } else return error.Usage;
     }
     if (secrets) std.debug.print(
@@ -701,6 +736,31 @@ fn badSpec(opt: []const u8, e: anyerror) error{Usage} {
     return error.Usage;
 }
 
+/// `args` with each login of `serve` (`--user`, `--smb-user`, `--web-user`)
+/// replaced by a copy in `arena`, and the original masked (`maskSecret`).
+/// Other commands' arguments are returned as they are.
+pub fn copyAndMaskSecrets(arena: Allocator, args: []const [:0]const u8) ![]const [:0]const u8 {
+    // Past the program name and the global flags (some with a value).
+    var at: usize = 1;
+    while (at < args.len and std.mem.startsWith(u8, args[at], "--")) : (at += 1) {
+        for ([_][]const u8{ "--db", "--config", "--users", "--socket" }) |f| {
+            if (std.mem.eql(u8, args[at], f)) at += 1;
+        }
+    }
+    if (at >= args.len or !std.mem.eql(u8, args[at], "serve")) return args;
+    const serve_at = at;
+    const out = try arena.dupe([:0]const u8, args);
+    var i = serve_at + 1;
+    while (i + 1 < out.len) : (i += 1) {
+        const opt = out[i];
+        if (!std.mem.eql(u8, opt, "--user") and !std.mem.eql(u8, opt, "--smb-user") and !std.mem.eql(u8, opt, "--web-user")) continue;
+        out[i + 1] = try arena.dupeSentinel(u8, args[i + 1], 0);
+        maskSecret(args[i + 1]);
+        i += 1;
+    }
+    return out;
+}
+
 /// Masks the secret of a `LOGIN:SECRET` argument with `X`, in place (`args`
 /// point into the process's argv strings), so `ps` still shows the login;
 /// with no colon the whole value is masked. Volatile stores, so the compiler
@@ -729,6 +789,20 @@ fn parseAddr(s: []const u8, default_host: []const u8) !Io.net.IpAddress {
     if (host.len == 0) host = default_host;
     if (host.len >= 2 and host[0] == '[' and host[host.len - 1] == ']') host = host[1 .. host.len - 1];
     return Io.net.IpAddress.parse(host, port);
+}
+
+test "serve's logins are copied out of argv, which is masked" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var argv = [_][:0]const u8{ "zsmbd", "--db", "x.db", "serve", "--smb-user", try a.dupeSentinel(u8, "hal:perihelion", 0), "--share", "d:/srv" };
+    const got = try copyAndMaskSecrets(a, &argv);
+    try std.testing.expectEqualStrings("hal:perihelion", got[5]);
+    try std.testing.expectEqualStrings("hal:XXXXXXXXXX", argv[5]);
+    try std.testing.expectEqualStrings("d:/srv", got[7]);
+    // Other commands are left alone.
+    var other = [_][:0]const u8{ "zsmbd", "--db", "serve", "user", "list" };
+    try std.testing.expectEqual(@as([]const [:0]const u8, &other), try copyAndMaskSecrets(a, &other));
 }
 
 test "masking keeps the login and hides the secret" {
