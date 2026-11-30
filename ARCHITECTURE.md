@@ -1377,8 +1377,13 @@ Supported build targets are macOS and Linux on x86_64 and aarch64.
   with the system C compiler against the packaged `libsmbd.a`, as an
   embedder would (`zig cc` can't link the glibc-2.34 archive, though `gcc`
   links it, static and shared, on RHEL 9, Ubuntu 22.04, and Debian 12). The release job checks that the tag
-  matches `build.zig.zon`, publishes the archives with a `SHA256SUMS` file,
-  and uses the version's CHANGELOG.md section as the notes. Building on
+  matches `build.zig.zon`, attests the archives' build provenance
+  (`gh attestation verify FILE --repo idiomatic/zsmbd`), publishes them with
+  a `SHA256SUMS` file, and uses the version's CHANGELOG.md section as the
+  notes. What CI runs from others is pinned: actions by commit, the Zig the
+  Linux containers download by SHA-256 ([.github/zig.sh](.github/zig.sh);
+  `mlugg/setup-zig` checks Zig's minisign signature), and the release
+  images by digest; the token is read-only except in the release job. Building on
   native runners keeps the system libsqlite3: the glibc builds target glibc
   2.34 (RHEL 9, Ubuntu 22.04, Debian 12, and later; checked on all three),
   and the macOS builds macOS 13. With an explicit target Zig searches no

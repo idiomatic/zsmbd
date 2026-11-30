@@ -11,6 +11,7 @@ the version lives in `build.zig.zon`, and each release is tagged `vX.Y.Z`.
 - `zsmbt` suite `copychunk`: server-side copies, including between two shares of one session, and `--share2`, the second share those tests need (`--server` makes one).
 
 ### Changed
+- CI runs others' code pinned: GitHub actions by commit, Zig in the Linux containers by SHA-256, and the release build images by digest; its token is read-only except where the release is published. Release archives get a build provenance attestation (`gh attestation verify`).
 - The web console's WebAssembly NT hasher is built ReleaseSafe (stripped, 11 KB instead of 6 KB), so a failed safety check traps instead of being undefined behavior; the page then drops it and has the server hash the password.
 
 ### Fixed

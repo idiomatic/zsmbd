@@ -73,11 +73,12 @@ group. Bugs marked "reproduced" were run; the rest were read from code.
   sign-ins, served one at a time, delays a real one. Needs the console on
   `std.Io` (see Design) or a raw `SO_RCVTIMEO` that `Io.Threaded`
   tolerates.
-* **Medium.** Release supply chain: actions on tags, not SHAs
-  (`mlugg/setup-zig@v2` builds the macOS archives); Zig downloaded with
-  no signature or checksum check; `fedora:latest` and `alpine:latest`
-  unpinned; no top-level `permissions: contents: read`; `SHA256SUMS`
-  unsigned, with no provenance.
+* **Low.** CI's actions are pinned at their last v4 (`checkout`,
+  `upload-artifact`, `download-artifact`), which GitHub runs on Node.js
+  24 with a deprecation warning; moving to the current majors (v7, v7,
+  v8) needs a look at their changes. A new `ZIG_VERSION` needs new sums
+  in [.github/zig.sh](.github/zig.sh), checked against the minisign
+  signatures.
 * **Low.** The CLI doesn't check who answers on the control socket; a
   user who can write the store's directory can bind it first, so
   `serve` runs without one and the CLI gets forged replies. Check

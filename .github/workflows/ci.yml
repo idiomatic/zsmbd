@@ -13,6 +13,12 @@ on:
   schedule:
     - cron: "17 4 * * 1" # weekly, for a longer fuzz run
 
+# Third-party code runs pinned: actions by commit (the comment names the
+# tag), Zig by SHA-256 (.github/zig.sh; mlugg/setup-zig checks Zig's
+# minisign signature itself), and the release images by digest.
+permissions:
+  contents: read
+
 env:
   ZIG_VERSION: 0.17.0
 
@@ -24,7 +30,7 @@ jobs:
         runner: [ubuntu-latest, ubuntu-24.04-arm]
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Load the CIFS kernel module on the host
         run: sudo modprobe cifs || { sudo apt-get install -y "linux-modules-extra-$(uname -r)" && sudo modprobe cifs; }
       # A privileged container shares the host's kernel, so the interop tests
@@ -33,8 +39,7 @@ jobs:
         run: |
           docker run --rm --privileged -v "$PWD:/src" -w /src -e ZIG_VERSION fedora:latest sh -euc '
             dnf install -y --setopt=install_weak_deps=False sqlite-devel curl tar xz git samba-client cifs-utils rsync diffutils python3 util-linux kmod
-            curl -fsSL "https://ziglang.org/download/$ZIG_VERSION/zig-$(uname -m)-linux-$ZIG_VERSION.tar.xz" | tar -xJ -C /opt
-            export PATH="/opt/zig-$(uname -m)-linux-$ZIG_VERSION:$PATH"
+            . .github/zig.sh
             zig build test --summary all
             zig build
             zig build lib
@@ -49,7 +54,7 @@ jobs:
         runner: [ubuntu-latest, ubuntu-24.04-arm]
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Load the CIFS kernel module on the host
         run: sudo modprobe cifs || { sudo apt-get install -y "linux-modules-extra-$(uname -r)" && sudo modprobe cifs; }
       # JavaScript actions can't run in Alpine containers, so run it directly.
@@ -57,8 +62,7 @@ jobs:
         run: |
           docker run --rm --privileged -v "$PWD:/src" -w /src -e ZIG_VERSION alpine:latest sh -euc '
             apk add --no-cache sqlite-dev curl tar xz git samba-client cifs-utils rsync diffutils python3 util-linux coreutils kmod
-            curl -fsSL "https://ziglang.org/download/$ZIG_VERSION/zig-$(uname -m)-linux-$ZIG_VERSION.tar.xz" | tar -xJ -C /opt
-            export PATH="/opt/zig-$(uname -m)-linux-$ZIG_VERSION:$PATH"
+            . .github/zig.sh
             zig build test --summary all
             zig build
             zig build lib
@@ -69,8 +73,8 @@ jobs:
   macos:
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: mlugg/setup-zig@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: ${{ env.ZIG_VERSION }}
       - run: zig build test --summary all
@@ -89,8 +93,8 @@ jobs:
     container: fedora:latest
     steps:
       - run: dnf install -y --setopt=install_weak_deps=False sqlite-devel tar xz git
-      - uses: actions/checkout@v4
-      - uses: mlugg/setup-zig@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: ${{ env.ZIG_VERSION }}
       # The fuzzer needs .zig-cache/tmp, which the plain test run creates.
@@ -108,7 +112,7 @@ jobs:
           [ "$s" = 124 ] || grep -q "FUZZING REPORT" fuzz.log
       - name: Keep crashing inputs
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: fuzz-crashes
           path: .zig-cache/f/crash*
@@ -129,13 +133,13 @@ jobs:
     strategy:
       matrix:
         include:
-          - { runner: ubuntu-latest, arch: x86_64, libc: gnu, image: "fedora:latest", cpu: "x86_64_v2+aes+avx+pclmul" }
-          - { runner: ubuntu-24.04-arm, arch: aarch64, libc: gnu, image: "fedora:latest", cpu: "generic+aes+sha2" }
-          - { runner: ubuntu-latest, arch: x86_64, libc: musl, image: "alpine:latest", cpu: "x86_64_v2+aes+avx+pclmul" }
-          - { runner: ubuntu-24.04-arm, arch: aarch64, libc: musl, image: "alpine:latest", cpu: "generic+aes+sha2" }
+          - { runner: ubuntu-latest, arch: x86_64, libc: gnu, image: "fedora:45@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c", cpu: "x86_64_v2+aes+avx+pclmul" }
+          - { runner: ubuntu-24.04-arm, arch: aarch64, libc: gnu, image: "fedora:45@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c", cpu: "generic+aes+sha2" }
+          - { runner: ubuntu-latest, arch: x86_64, libc: musl, image: "alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf", cpu: "x86_64_v2+aes+avx+pclmul" }
+          - { runner: ubuntu-24.04-arm, arch: aarch64, libc: musl, image: "alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf", cpu: "generic+aes+sha2" }
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Build the archive
         run: |
           docker run --rm -v "$PWD:/src" -w /src -e ZIG_VERSION -e LIBC=${{ matrix.libc }} -e CPU=${{ matrix.cpu }} ${{ matrix.image }} sh -euc '
@@ -150,10 +154,9 @@ jobs:
               apk add --no-cache sqlite-dev curl tar xz gcc musl-dev
               set --
             fi
-            curl -fsSL "https://ziglang.org/download/$ZIG_VERSION/zig-$(uname -m)-linux-$ZIG_VERSION.tar.xz" | tar -xJ -C /opt
-            export PATH="/opt/zig-$(uname -m)-linux-$ZIG_VERSION:$PATH"
+            . .github/zig.sh
             sh .github/dist.sh "$(uname -m)-linux-$LIBC" "$@" -Dcpu="$CPU"'
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: dist-${{ matrix.arch }}-linux-${{ matrix.libc }}
           path: dist/*.tar.gz
@@ -171,15 +174,15 @@ jobs:
           - { runner: macos-15-intel, arch: x86_64, cpu: "x86_64_v3+aes+pclmul" }
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: mlugg/setup-zig@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: ${{ env.ZIG_VERSION }}
       # Runs on macOS 13 or later, with the system libsqlite3.
       - name: Build the archive
         run: |
           sh .github/dist.sh ${{ matrix.arch }}-macos -Dtarget=${{ matrix.arch }}-macos.13.0 -Dcpu=${{ matrix.cpu }} -Dsqlite-prefix="$(xcrun --show-sdk-path)/usr"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: dist-${{ matrix.arch }}-macos
           path: dist/*.tar.gz
@@ -190,13 +193,19 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      # Build provenance for the archives (actions/attest-build-provenance).
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: dist-*
           path: dist
           merge-multiple: true
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*.tar.gz
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
