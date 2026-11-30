@@ -601,9 +601,15 @@ fn ctlWeb(ctx: ?*anyopaque, start: bool, arg: ?[]const u8, buf: []u8) control.Re
         parseAddr(a, "127.0.0.1") catch return .{ .err = "expected [ADDR:]PORT" }
     else
         s.admin.last_addr orelse return .{ .err = "give a PORT: the web console has no default port" };
-    var pw_buf: [16]u8 = undefined;
-    const boot = auth.bootstrap(s.c.gpa, s.c.io, s.c.db, &pw_buf) catch |e| return .{ .err = @errorName(e) };
+    // Bind before making `admin`: a password made for a console that then
+    // failed to start would be shown to no one, and the next `web start`,
+    // finding a web login, would make none.
     s.admin.start(addr) catch |e| return .{ .err = @errorName(e) };
+    var pw_buf: [16]u8 = undefined;
+    const boot = auth.bootstrap(s.c.gpa, s.c.io, s.c.db, &pw_buf) catch |e| {
+        _ = s.admin.stop();
+        return .{ .err = @errorName(e) };
+    };
     const text = if (boot) |b|
         std.fmt.bufPrint(buf, "web console on http://{f}/ ; no web login, so user admin got the web password {s} (shown once{s})", .{ addr, b.password, if (b.ephemeral) ", gone when zsmbd exits" else "" })
     else

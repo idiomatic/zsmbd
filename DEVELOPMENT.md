@@ -108,8 +108,6 @@ group. Bugs marked "reproduced" were run; the rest were read from code.
   ephemeral `admin` though FILE has a web login: `ephemeral_only` is
   set for any in-memory SQLite ([auth.zig](src/policy/auth.zig)
   `bootstrap`).
-* **Medium.** `web start` over the socket bootstraps `admin` before
-  binding; a failed bind loses the printed password.
 * **Low.** The users file loses hand comments on every rewrite, and a
   `;` line breaks it; AGENTS.md says both kinds are kept.
 * **Low.** "share [x] has no path" and one other textconf error lack
