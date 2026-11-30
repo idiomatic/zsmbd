@@ -378,9 +378,10 @@ backups than the configuration, which might be kept in version control.
 
 - **Configuration file** (`textconf.Conf`): settings as `key = value` lines before the first section,
   then one `[name]` section per share with `path`, `comment`, `read_only`,
-  and `guest_ok` (yes or no, default no). Boolean settings are yes or no, or
-  true or false; `serve` refuses to start on any other value. `#` and `;`
-  start comment lines; an optional `[global]` section also holds settings. zsmbd edits it line by
+  and `guest_ok` (default no). Booleans, of shares and settings alike, are
+  yes, true, on, or 1, or no, false, off, or 0 (`textconf.parseBool`, the
+  only reading); an unknown setting name is an error with its line number,
+  like every parse error. `#` and `;` start comment lines; an optional `[global]` section also holds settings. zsmbd edits it line by
   line, so comments, order, and layout survive its changes.
 - **Users file** (`textusers.Users`): one user per line, `name:nt_hash:web_hash`.
   A blank hash disables sign-in to that service, and its access follows from
@@ -425,8 +426,10 @@ checked, so the CLI and the web API apply identical rules.
   `true`/`false`. Absent rows mean "use the default", so the database holds
   only what an administrator changed. `serverSettings` reads all four with
   their defaults applied, for `serve` to hand to the SMB server
-  (`Server.setConfig`); a boolean a hand-edited file got wrong is logged and
-  refused, so `serve` won't start, and a reload keeps the old settings.
+  (`Server.setConfig`), each checked as `set` checks it (`normalizeSetting`;
+  a hand edit may hold anything): a bad one is logged and refused, so
+  `serve` won't start, and a reload keeps the old settings. An empty text
+  setting means its default.
 - **Names.** User names are 1–64 UTF-8 characters without `\ / : @ "` or
   control characters, not starting with `#` or `;`. Share names are 1–80
   characters without Windows-illegal characters; `IPC$` and `global` are

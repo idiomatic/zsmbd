@@ -7,6 +7,15 @@ pub const Error = error{ Sqlite, Store, OutOfMemory };
 
 /// Which clients a relaxing share change also drops, once: those that
 /// connected under the stricter rules and still act on them. Never stored.
+/// The names of the server settings, the vocabulary of every store; what
+/// each means is policy's (`auth.settings`).
+pub const setting_keys = [_][]const u8{
+    "server_name",
+    "workgroup",
+    "signing_required",
+    "encrypt",
+};
+
 pub const Kick = enum {
     none,
     /// Trees opened read-only on a share now writable.

@@ -11,6 +11,8 @@ const Allocator = std.mem.Allocator;
 const types = @import("types.zig");
 const Sqlite = @import("sqlite.zig").Sqlite;
 const textconf = @import("textconf.zig");
+pub const parseBool = textconf.parseBool;
+pub const setting_keys = types.setting_keys;
 const textusers = @import("textusers.zig");
 const ephemeral = @import("ephemeral.zig");
 

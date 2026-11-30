@@ -135,12 +135,7 @@ pub fn findSetting(key: []const u8) ?Setting {
     return null;
 }
 
-/// yes, true, or 1; no, false, or 0 (case-insensitive).
-pub fn parseBool(value: []const u8) ?bool {
-    if (std.ascii.eqlIgnoreCase(value, "true") or std.mem.eql(u8, value, "1") or std.ascii.eqlIgnoreCase(value, "yes")) return true;
-    if (std.ascii.eqlIgnoreCase(value, "false") or std.mem.eql(u8, value, "0") or std.ascii.eqlIgnoreCase(value, "no")) return false;
-    return null;
-}
+const parseBool = db_mod.parseBool;
 
 /// Validates and normalizes a setting value (booleans become "true"/"false").
 pub fn normalizeSetting(key: []const u8, value: []const u8) ValidationError![]const u8 {
@@ -173,12 +168,13 @@ pub const ServerSettings = struct {
     }
 };
 
-/// Reads the settings from the store; a boolean that hand-edited text
-/// files got wrong is logged and fails with `InvalidSetting`.
+/// Reads the settings from the store, each checked as `set` checks it (a
+/// hand-edited file may hold anything): a bad one is logged and fails with
+/// `InvalidSetting`. An empty text setting means its default.
 pub fn serverSettings(gpa: Allocator, db: *Db) !ServerSettings {
-    const name = (try db.getSetting(gpa, "server_name")) orelse try defaultServerName(gpa);
+    const name = try textSetting(gpa, db, "server_name") orelse try defaultServerName(gpa);
     errdefer gpa.free(name);
-    const wg = (try db.getSetting(gpa, "workgroup")) orelse try gpa.dupe(u8, "WORKGROUP");
+    const wg = try textSetting(gpa, db, "workgroup") orelse try gpa.dupe(u8, "WORKGROUP");
     errdefer gpa.free(wg);
     return .{
         .server_name = name,
@@ -188,11 +184,26 @@ pub fn serverSettings(gpa: Allocator, db: *Db) !ServerSettings {
     };
 }
 
+/// A text setting as stored, null when absent or empty.
+fn textSetting(gpa: Allocator, db: *Db, key: []const u8) !?[]u8 {
+    const v = (try db.getSetting(gpa, key)) orelse return null;
+    errdefer gpa.free(v);
+    if (v.len == 0) {
+        gpa.free(v);
+        return null;
+    }
+    _ = normalizeSetting(key, v) catch {
+        std.log.warn("setting {s} = {s}: {s}", .{ key, v, describe(error.InvalidSetting) });
+        return error.InvalidSetting;
+    };
+    return v;
+}
+
 fn boolSetting(gpa: Allocator, db: *Db, key: []const u8, default: bool) !bool {
     const v = (try db.getSetting(gpa, key)) orelse return default;
     defer gpa.free(v);
     return parseBool(v) orelse {
-        std.log.err("setting {s} = {s}: expected yes or no", .{ key, v });
+        std.log.warn("setting {s} = {s}: expected yes or no", .{ key, v });
         return error.InvalidSetting;
     };
 }
@@ -595,4 +606,23 @@ test "bootstrap counts web logins in a users file, even beside an in-memory data
     _ = try grantPasswords(gpa, io, &db, "hal", .{ .web = "perihelion-pw" });
     var pw: [16]u8 = undefined;
     try std.testing.expectEqual(null, try bootstrap(gpa, io, &db, &pw));
+}
+
+test "settings: one list of names, empty means default, bad values refused" {
+    for (settings, db_mod.setting_keys) |s, k| try std.testing.expectEqualStrings(k, s.key);
+    const saved = std.testing.log_level;
+    std.testing.log_level = .err;
+    defer std.testing.log_level = saved;
+    const gpa = std.testing.allocator;
+    var db = try testDb();
+    defer db.close();
+    try db.setSetting("workgroup", "");
+    try db.setSetting("encrypt", "on");
+    const s = try serverSettings(gpa, &db);
+    defer s.free(gpa);
+    try std.testing.expectEqualStrings("WORKGROUP", s.workgroup);
+    try std.testing.expect(s.encrypt);
+    // As a hand edit could leave it.
+    try db.setSetting("server_name", "THIS-NAME-IS-TOO-LONG");
+    try std.testing.expectError(error.InvalidSetting, serverSettings(gpa, &db));
 }

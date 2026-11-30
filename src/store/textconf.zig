@@ -194,7 +194,9 @@ fn isGlobal(name: []const u8) bool {
     return std.ascii.eqlIgnoreCase(name, "global");
 }
 
-fn parseBool(v: []const u8) ?bool {
+/// yes, true, on, or 1; no, false, off, or 0 (case-insensitive). The one
+/// reading of a boolean, for share options and settings alike.
+pub fn parseBool(v: []const u8) ?bool {
     for ([_][]const u8{ "yes", "true", "on", "1" }) |t| if (std.ascii.eqlIgnoreCase(v, t)) return true;
     for ([_][]const u8{ "no", "false", "off", "0" }) |f| if (std.ascii.eqlIgnoreCase(v, f)) return false;
     return null;
@@ -202,6 +204,8 @@ fn parseBool(v: []const u8) ?bool {
 
 fn parseConf(gpa: Allocator, file: []const u8, text: []const u8, settings: *std.ArrayList(Setting), shares: *std.ArrayList(Share)) Error!void {
     var share: ?*Share = null;
+    // The line of `share`'s header, for an error about the whole section.
+    var share_line: usize = 0;
     var it = std.mem.splitScalar(u8, text, '\n');
     var n: usize = 0;
     while (it.next()) |raw| {
@@ -210,7 +214,7 @@ fn parseConf(gpa: Allocator, file: []const u8, text: []const u8, settings: *std.
             .blank => {},
             .bad => return fail("{s}:{d}: expected `key = value` or `[share]`", .{ file, n }),
             .header => |name| {
-                if (share) |sh| if (sh.path.len == 0) return fail("{s}: share [{s}] has no path", .{ file, sh.name });
+                if (share) |sh| if (sh.path.len == 0) return fail("{s}:{d}: share [{s}] has no path", .{ file, share_line, sh.name });
                 if (isGlobal(name)) {
                     share = null;
                     continue;
@@ -221,6 +225,7 @@ fn parseConf(gpa: Allocator, file: []const u8, text: []const u8, settings: *std.
                 sh.* = .{ .name = &.{}, .path = &.{}, .comment = &.{} };
                 sh.name = try gpa.dupe(u8, name);
                 share = sh;
+                share_line = n;
             },
             .pair => |p| if (share) |sh| {
                 if (std.mem.eql(u8, p.key, "path")) {
@@ -234,6 +239,10 @@ fn parseConf(gpa: Allocator, file: []const u8, text: []const u8, settings: *std.
                     if (p.key[0] == 'r') sh.read_only = v else sh.guest_ok = v;
                 } else return fail("{s}:{d}: unknown share option `{s}`", .{ file, n, p.key });
             } else {
+                // A misspelled setting would be silently ignored otherwise.
+                for (db.setting_keys) |k| {
+                    if (std.mem.eql(u8, k, p.key)) break;
+                } else return fail("{s}:{d}: unknown setting `{s}`", .{ file, n, p.key });
                 const old = for (settings.items) |*x| {
                     if (std.mem.eql(u8, x.key, p.key)) break x;
                 } else null;
@@ -248,7 +257,7 @@ fn parseConf(gpa: Allocator, file: []const u8, text: []const u8, settings: *std.
             },
         }
     }
-    if (share) |sh| if (sh.path.len == 0) return fail("{s}: share [{s}] has no path", .{ file, sh.name });
+    if (share) |sh| if (sh.path.len == 0) return fail("{s}:{d}: share [{s}] has no path", .{ file, share_line, sh.name });
 }
 
 // ---------------------------------------------------------------- editing
@@ -535,4 +544,34 @@ test "a share the file can't hold is an error, not a crash" {
     defer c.close();
     try testing.expectError(error.Store, c.putShare(.{ .name = "global", .path = "/tmp" }));
     try testing.expectError(error.Store, c.putShare(.{ .name = " docs", .path = "/tmp" }));
+}
+
+test "errors name their line, and unknown settings are errors" {
+    const saved = std.testing.log_level;
+    std.testing.log_level = .err;
+    defer std.testing.log_level = saved;
+    const gpa = testing.allocator;
+    const Parsed = struct {
+        settings: std.ArrayList(Setting) = .empty,
+        shares: std.ArrayList(Share) = .empty,
+        fn deinit(p: *@This()) void {
+            for (p.settings.items) |x| {
+                testing.allocator.free(x.key);
+                testing.allocator.free(x.value);
+            }
+            p.settings.deinit(testing.allocator);
+            for (p.shares.items) |x| x.free(testing.allocator);
+            p.shares.deinit(testing.allocator);
+        }
+    };
+    for ([_][]const u8{ "encrpyt = yes\n", "[data]\ncomment = x\n\n[pub]\npath = /srv\n" }) |text| {
+        var p: Parsed = .{};
+        defer p.deinit();
+        try testing.expectError(error.Store, parseConf(gpa, "c", text, &p.settings, &p.shares));
+    }
+    var p: Parsed = .{};
+    defer p.deinit();
+    try parseConf(gpa, "c", "encrypt = on\n[data]\npath = /srv\nread_only = off\n", &p.settings, &p.shares);
+    try testing.expectEqual(@as(?bool, true), parseBool(p.settings.items[0].value));
+    try testing.expect(!p.shares.items[0].read_only);
 }
