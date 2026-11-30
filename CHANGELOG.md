@@ -15,6 +15,7 @@ the version lives in `build.zig.zon`, and each release is tagged `vX.Y.Z`.
 - The web console's WebAssembly NT hasher is built ReleaseSafe (stripped, 11 KB instead of 6 KB), so a failed safety check traps instead of being undefined behavior; the page then drops it and has the server hash the password.
 
 ### Fixed
+- The user and workstation names a client sends before signing in reached the log raw, so newlines or terminal escapes in them could forge log lines. Control characters in SMB events now become `?`, and a message cut at the event's length no longer ends mid-character.
 - Listing a directory reached through a symlink to the share root showed, as its `..`, the directory above the share. It now shows the root itself.
 - Renames and deletes raced other connections: a rename without replace could overwrite a target created after the check (it now uses `RENAME_NOREPLACE` on Linux and `RENAME_EXCL` on macOS), a rename could act on a path another connection had just moved, delete-on-close unlinked after releasing the lock so a CREATE in between opened a file about to vanish, and CHANGE_NOTIFYs pending on a renamed directory kept watching its old path.
 - An unlock that also set `FAIL_IMMEDIATELY` was refused with `STATUS_INVALID_PARAMETER`; MS-SMB2 3.3.5.14.1 lets the server ignore that flag, and now it does. QUERY_DIRECTORY and path lookups leaked memory when allocation failed partway.

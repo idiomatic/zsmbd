@@ -39,8 +39,6 @@ group. Bugs marked "reproduced" were run; the rest were read from code.
   links or bind mounts shared between shares, a client acts on the
   other share's path (even a read-only one). Keep the path per open, or
   check it is under the tree's root.
-* **Low.** User and workstation names from AUTHENTICATE reach the log
-  raw (newlines, ANSI escapes); escape control characters in `logAt`.
 * **Low.** SMB logons are unthrottled, and an unknown user returns
   before any HMAC (a timing hint for user enumeration).
 * **Low.** CPU amplification for signed-in users: `wildcardMatch` with
@@ -118,8 +116,8 @@ group. Bugs marked "reproduced" were run; the rest were read from code.
   canonicalize the spelling in `resolve`.
 * **Suspicions.** A truncating CREATE of a read-only-attribute file
   without write access, as root; `smbd_share_changed` never returns a
-  negative error but `EINVAL`; `smbd_free` racing `smbd_wait`; `logAt`
-  cutting UTF-8; DesiredAccess 0 becomes read-attributes (SHOULD fail).
+  negative error but `EINVAL`; `smbd_free` racing `smbd_wait`;
+  DesiredAccess 0 becomes read-attributes (SHOULD fail).
 
 #### Design
 

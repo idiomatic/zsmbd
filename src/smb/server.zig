@@ -87,6 +87,36 @@ const Watch = struct {
     since_ms: i64,
 };
 
+/// `s` made safe to log: client-chosen names (user, workstation) could hold
+/// newlines or terminal escapes that forge log lines, so control characters
+/// become `?`; and a message cut at the buffer's end loses its partial last
+/// character, so it stays UTF-8.
+fn cleanText(s: []u8) []u8 {
+    for (s) |*b| if (b.* < 0x20 or b.* == 0x7f) {
+        b.* = '?';
+    };
+    var end = s.len;
+    // Back up over the trailing bytes of a character cut short.
+    var i = end;
+    while (i > 0 and i > end -| 4 and s[i - 1] & 0xC0 == 0x80) i -= 1;
+    if (i > 0 and s[i - 1] >= 0xC0) {
+        const want = std.unicode.utf8ByteSequenceLength(s[i - 1]) catch 1;
+        if (end - (i - 1) < want) end = i - 1;
+    }
+    return s[0..end];
+}
+
+test "log text loses control characters and cut characters" {
+    var a = "hal\n[0] auth: admin logged on\x1b[2J".*;
+    try std.testing.expectEqualStrings("hal?[0] auth: admin logged on?[2J", cleanText(&a));
+    var b = "caf\xc3".*;
+    try std.testing.expectEqualStrings("caf", cleanText(&b));
+    var c = "caf\xc3\xa9".*;
+    try std.testing.expectEqualStrings("caf\xc3\xa9", cleanText(&c));
+    var d = "\xe2\x98".*;
+    try std.testing.expectEqualStrings("", cleanText(&d));
+}
+
 pub const Stats = struct {
     connections_total: std.atomic.Value(u64) = .init(0),
     bytes_in: std.atomic.Value(u64) = .init(0),
@@ -210,7 +240,7 @@ pub const Server = struct {
         e.conn_id = conn_id;
         e.kind_len = @intCast(@min(kind.len, e.kind.len));
         @memcpy(e.kind[0..e.kind_len], kind[0..e.kind_len]);
-        const m = std.fmt.bufPrint(&e.msg, fmt, args) catch e.msg[0..];
+        const m = cleanText(std.fmt.bufPrint(&e.msg, fmt, args) catch e.msg[0..]);
         e.msg_len = @intCast(m.len);
         srv.host.log(level, conn_id, kind, m);
         srv.lock();
