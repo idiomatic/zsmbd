@@ -15,6 +15,7 @@ the version lives in `build.zig.zon`, and each release is tagged `vX.Y.Z`.
 - The web console's WebAssembly NT hasher is built ReleaseSafe (stripped, 11 KB instead of 6 KB), so a failed safety check traps instead of being undefined behavior; the page then drops it and has the server hash the password.
 
 ### Fixed
+- A client could hold a connection forever without signing in, stop halfway through a frame, or stop reading so that writes to it blocked. Before signing in, each frame must now arrive within 60 s; any frame must be finished within 60 s of its length; and a write not taken within 60 s drops the connection. Signed-in clients may still idle indefinitely.
 - On a case-insensitive host file system (APFS by default), a change made through one spelling of a directory (`FOO\x`) didn't complete a CHANGE_NOTIFY on another (`foo`), and a directory could be renamed while something beneath it was open under another spelling. Both now ignore case.
 - A client watching a directory (CHANGE_NOTIFY) that stopped reading its socket froze every other client that changed that directory: the changer's own thread wrote the completion, and blocked. Completions caused by another connection now go to a sender task of the watcher's own.
 - Running out of memory while answering a CREATE (of a file or the `srvsvc` pipe) or a TREE_CONNECT, after the handle or tree was registered, freed it while the connection's tables still held it, a use-after-free when the connection closed. A TREE_CONNECT to a share whose path had become a file, or was gone, leaked the resolved path.

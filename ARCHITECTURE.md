@@ -696,7 +696,12 @@ closes the connection. Before any sign-in a client can hold little: at most
 once), a frame buffer that grows only as the payload arrives (at most twice
 what was sent), at most 64 sessions per connection, and per in-progress
 session at most 1 KiB each of NTLM NEGOTIATE and SPNEGO mechTypes, kept for
-the MICs. Requests on signing sessions, and requests flagged
+the MICs. Until a session signs in (or a guest reaches a share), each frame
+must arrive within 60 s (`Server.io_timeout`); after that a client may idle
+as long as it likes, as with Samba, since mapped drives do. At any time a
+frame's rest must follow its length within 60 s, and a write must be taken
+within 60 s, or the connection is dropped (a write timeout shuts the socket
+down, which ends the connection's own read). Requests on signing sessions, and requests flagged
 signed, must carry a valid AES-CMAC signature (`signatureValid`, constant-time
 compare; sessions without a key never verify), or they get
 `STATUS_ACCESS_DENIED`. Replies are signed on signing sessions, whenever the

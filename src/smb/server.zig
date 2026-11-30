@@ -117,6 +117,10 @@ pub const Server = struct {
     stopping: bool = false,
     /// `max_connections`, lowered by tests.
     conn_limit: usize = max_connections,
+    /// How long a client may take to send a frame's rest once its length
+    /// came, to send anything at all before it has signed in, and to take a
+    /// write (shortened by tests).
+    io_timeout: Io.Clock.Duration = .{ .raw = .fromSeconds(60), .clock = .awake },
     conns: std.ArrayList(*Conn) = .empty,
     nodes: std.AutoHashMapUnmanaged(NodeKey, *Node) = .empty,
     events: [512]Event = undefined,
@@ -687,6 +691,37 @@ test "stop ends a host-adopted connection's task" {
     var buf: [1]u8 = undefined;
     var r = client.reader(io, &buf);
     try testing.expectError(error.EndOfStream, r.interface.takeByte());
+}
+
+test "a client that never signs in is dropped after the timeout" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var th: host_mod.TestHost = .{ .gpa = gpa };
+    defer th.deinit();
+    var srv: Server = try .init(gpa, io, th.host(), .{ .server_name = "hal9000" });
+    defer srv.deinit();
+    srv.io_timeout = .{ .raw = .fromMilliseconds(100), .clock = .awake };
+    const addr: Io.net.IpAddress = try .parse("127.0.0.1", 0);
+    var listener = try addr.listen(io, .{});
+    defer listener.deinit(io);
+    // One sends nothing; one sends half a frame.
+    const idle = try listener.socket.address.connect(io, .{ .mode = .stream });
+    defer idle.close(io);
+    try srv.adopt(try listener.accept(io));
+    const partial = try listener.socket.address.connect(io, .{ .mode = .stream });
+    defer partial.close(io);
+    try srv.adopt(try listener.accept(io));
+    var wbuf: [16]u8 = undefined;
+    var w = partial.writer(io, &wbuf);
+    try w.interface.writeAll(&.{ 0, 0, 0, 100, 0xFE });
+    try w.interface.flush();
+    for ([_]Io.net.Stream{ idle, partial }) |s| {
+        var buf: [1]u8 = undefined;
+        var r = s.reader(io, &buf);
+        try testing.expectError(error.EndOfStream, r.interface.takeByte());
+    }
+    srv.stop();
+    try srv.wait();
 }
 
 test "the activity view lists connections, sessions, trees, and events" {

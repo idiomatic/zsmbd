@@ -371,7 +371,11 @@ pub const Conn = struct {
         c.write_mutex.lockUncancelable(io);
         defer c.write_mutex.unlock(io);
         var wbuf: [4096]u8 = undefined;
-        var w = c.stream.writer(io, &wbuf);
+        var w: TimedWriter = .init(c.stream, io, &wbuf, .{ .duration = c.srv.io_timeout });
+        // A client that won't take a write in time is dropped: its socket
+        // is shut down, which ends its own task's read.
+        errdefer c.stream.shutdown(io, .both) catch {};
+        errdefer if (w.err) |e| if (e == error.Timeout) c.srv.log(c.id, "smb", "dropped: a write timed out", .{});
         try w.interface.writeAll(&frame);
         if (enc_key != null) try w.interface.writeAll(&th);
         try w.interface.writeAll(body);
@@ -429,11 +433,21 @@ const hdr = proto.header_size;
 /// as the payload arrives, so a peer that claims 4 MiB and sends little
 /// holds at most twice what it sent.
 pub fn readFrame(r: *Io.Reader, gpa: Allocator) ![]u8 {
+    return readFrameBody(r, gpa, try readFrameLen(r));
+}
+
+/// A frame's length, checked.
+pub fn readFrameLen(r: *Io.Reader) !u32 {
     var len_buf: [4]u8 = undefined;
     try r.readSliceAll(&len_buf);
     const n = std.mem.readInt(u32, &len_buf, .big);
     if (n > max_frame) return error.FrameTooLarge;
     if (n < 4) return error.Malformed;
+    return n;
+}
+
+/// The `n` bytes of a frame whose length was read.
+pub fn readFrameBody(r: *Io.Reader, gpa: Allocator, n: u32) ![]u8 {
     var frame = try gpa.alloc(u8, @min(n, 64 * 1024));
     errdefer gpa.free(frame);
     var have: usize = 0;
@@ -444,6 +458,92 @@ pub fn readFrame(r: *Io.Reader, gpa: Allocator) ![]u8 {
         frame = try gpa.realloc(frame, @min(n, have * 2));
     }
 }
+
+/// A socket reader whose every read gives up after `timeout`
+/// (`error.ReadFailed`, with `err` set to `error.Timeout`).
+const TimedReader = struct {
+    io: Io,
+    interface: Io.Reader,
+    stream: net.Stream,
+    timeout: Io.Timeout = .none,
+    err: ?anyerror = null,
+
+    fn init(stream: net.Stream, io: Io, buffer: []u8) TimedReader {
+        return .{ .io = io, .stream = stream, .interface = .{
+            .vtable = &.{ .stream = streamImpl, .readVec = readVec },
+            .buffer = buffer,
+            .seek = 0,
+            .end = 0,
+        } };
+    }
+
+    /// The cause of a failed read, for the log.
+    fn errName(r: *const TimedReader, e: anyerror) []const u8 {
+        return @errorName(if (e == error.ReadFailed) r.err orelse e else e);
+    }
+
+    fn streamImpl(io_r: *Io.Reader, io_w: *Io.Writer, limit: Io.Limit) Io.Reader.StreamError!usize {
+        const dest = limit.slice(try io_w.writableSliceGreedy(1));
+        var data: [1][]u8 = .{dest};
+        const n = try readVec(io_r, &data);
+        io_w.advance(n);
+        return n;
+    }
+
+    fn readVec(io_r: *Io.Reader, data: [][]u8) Io.Reader.Error!usize {
+        const r: *TimedReader = @alignCast(@fieldParentPtr("interface", io_r));
+        var iovecs: [8][]u8 = undefined;
+        const dest_n, const data_size = try io_r.writableVector(&iovecs, data);
+        const res = r.io.operateTimeout(.{ .net_read = .{ .socket_handle = r.stream.socket.handle, .data = iovecs[0..dest_n] } }, r.timeout) catch |e| {
+            r.err = e;
+            return error.ReadFailed;
+        };
+        const got = res.net_read catch |e| {
+            r.err = e;
+            return error.ReadFailed;
+        };
+        if (got.data_len == 0) return error.EndOfStream;
+        if (got.data_len > data_size) {
+            io_r.end += got.data_len - data_size;
+            return data_size;
+        }
+        return got.data_len;
+    }
+};
+
+/// A socket writer whose every write gives up after `timeout`.
+const TimedWriter = struct {
+    io: Io,
+    interface: Io.Writer,
+    stream: net.Stream,
+    timeout: Io.Timeout,
+    err: ?anyerror = null,
+
+    fn init(stream: net.Stream, io: Io, buffer: []u8, timeout: Io.Timeout) TimedWriter {
+        return .{ .io = io, .stream = stream, .timeout = timeout, .interface = .{
+            .vtable = &.{ .drain = drain },
+            .buffer = buffer,
+        } };
+    }
+
+    fn drain(io_w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
+        const w: *TimedWriter = @alignCast(@fieldParentPtr("interface", io_w));
+        const res = w.io.operateTimeout(.{ .net_write = .{
+            .socket_handle = w.stream.socket.handle,
+            .header = io_w.buffered(),
+            .data = data,
+            .splat = splat,
+        } }, w.timeout) catch |e| {
+            w.err = e;
+            return error.WriteFailed;
+        };
+        const n = res.net_write catch |e| {
+            w.err = e;
+            return error.WriteFailed;
+        };
+        return io_w.consume(n);
+    }
+};
 
 /// The message of a compound chain that starts at `off`, padding included,
 /// or null at the end of the frame.
@@ -540,16 +640,37 @@ pub fn requiredCharge(cmd: Command, b: []const u8) u64 {
 
 /// Run the connection until the client leaves or breaks the protocol, then
 /// release everything it holds, including the caller's reference.
+/// Whether the client may sit idle between frames: it has signed in, or
+/// reached a share (a guest). Before that, each frame must come within
+/// `Server.io_timeout`, so sockets that never sign in don't hold the server's
+/// connections. Signed-in clients may idle as long as they like, as with
+/// Samba, since mapped drives do.
+fn mayIdle(c: *Conn) bool {
+    var it = c.sessions.valueIterator();
+    while (it.next()) |s| {
+        if (s.*.hasKey()) return true;
+        var trees = s.*.trees.valueIterator();
+        while (trees.next()) |t| if (!t.*.ipc) return true;
+    }
+    return false;
+}
+
 pub fn serve(c: *Conn) void {
     defer shutdown(c);
     const io = c.srv.io;
     var rbuf: [16 * 1024]u8 = undefined;
-    var r = c.stream.reader(io, &rbuf);
+    var r: TimedReader = .init(c.stream, io, &rbuf);
     var out = Buf.init(c.gpa);
     defer out.deinit();
     while (true) {
-        const frame = readFrame(&r.interface, c.gpa) catch |e| {
-            if (e != error.EndOfStream) c.srv.log(c.id, "smb", "dropped while reading: {s}", .{@errorName(e)});
+        r.timeout = if (mayIdle(c)) .none else .{ .duration = c.srv.io_timeout };
+        const n = readFrameLen(&r.interface) catch |e| {
+            if (e != error.EndOfStream) c.srv.log(c.id, "smb", "dropped while reading: {s}", .{r.errName(e)});
+            return;
+        };
+        r.timeout = .{ .duration = c.srv.io_timeout };
+        const frame = readFrameBody(&r.interface, c.gpa, n) catch |e| {
+            if (e != error.EndOfStream) c.srv.log(c.id, "smb", "dropped while reading: {s}", .{r.errName(e)});
             return;
         };
         defer c.gpa.free(frame);
