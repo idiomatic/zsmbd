@@ -550,7 +550,11 @@ pub const Admin = struct {
         };
         if ((in.no_smb_password and pw.hasSmb()) or (in.no_web_password and pw.web != null))
             return respondError(req, .bad_request, "a password can't be both set and cleared");
+        // Everything that can be refused is, before the first change, so a
+        // refused request changes nothing.
+        auth.validatePasswords(pw) catch |e| return respondError(req, .bad_request, auth.describe(e));
         const existing = try a.db.userAuth(arena, in.name);
+        if (existing == null) auth.validateUserName(in.name) catch |e| return respondError(req, .bad_request, auth.describe(e));
         const warning = a.changeUser(in.name, existing == null, in.no_smb_password, in.no_web_password, pw) catch |e|
             return respondError(req, .bad_request, auth.describe(e));
         if (existing) |u| if (in.no_web_password or pw.web != null) a.endUserSessions(u.name);

@@ -274,10 +274,15 @@ pub fn addUser(io: Io, db: *Db, name: []const u8) !void {
 
 /// Set any of a user's passwords; returns the hygiene warnings, judged
 /// against the stored passwords before the write.
-pub fn grantPasswords(gpa: Allocator, io: Io, db: *Db, name: []const u8, pw: Passwords) !Warnings {
+/// What `grantPasswords` refuses, checkable before any other change.
+pub fn validatePasswords(pw: Passwords) (ValidationError || error{InvalidPassword})!void {
     if (pw.smb != null and pw.nt_hash != null) return error.InvalidPassword;
     if (pw.smb) |p| try validatePassword(p);
     if (pw.web) |p| try validatePassword(p);
+}
+
+pub fn grantPasswords(gpa: Allocator, io: Io, db: *Db, name: []const u8, pw: Passwords) !Warnings {
+    try validatePasswords(pw);
     const u = (try db.userAuth(gpa, name)) orelse return error.NotFound;
     defer u.free(gpa);
     var warnings: Warnings = .empty;

@@ -52,8 +52,6 @@ group. Bugs marked "reproduced" were run; the rest were read from code.
 * **Low.** Bootstrap discards the both-passwords warning, and can give
   an ephemeral SMB-only `admin` the web password while printing the
   stored-user text.
-* **Low.** Web `PUT /api/users` creates or revokes before validating,
-  so a 400 can leave a changed user.
 * **Low.** Leaks on allocation failure: `Share.dupe`, and
   `append(try dupe)` in [sqlite.zig](src/store/sqlite.zig) and
   [textusers.zig](src/store/textusers.zig).
