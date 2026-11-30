@@ -100,10 +100,6 @@ group. Bugs marked "reproduced" were run; the rest were read from code.
 
 #### Documents
 
-* [docs/specifications](docs/specifications/README.md): MS-FSA (cited
-  nine times by zsmbt) and the PHC string format aren't collected;
-  rows lack per-row source URLs; the GCM row points at `smb/conn.zig`,
-  not `shared/crypto.zig`.
 * File mentions that aren't links throughout AGENTS.md, ARCHITECTURE.md
   (82), SECURITY.md, CHANGELOG.md, and this file;
   [smbd.h](include/smbd.h) points at `src/smb/README.md`, which ships
