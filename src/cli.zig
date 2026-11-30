@@ -131,16 +131,17 @@ pub fn run(c: *Cli) !void {
     if (std.mem.eql(u8, cmd, "web")) return webCmd(c);
     if (std.mem.eql(u8, cmd, "get")) return getCmd(c);
     if (std.mem.eql(u8, cmd, "hash")) return hashCmd(c);
-    if (std.mem.eql(u8, cmd, "set")) {
-        const key = try c.need();
-        const raw = try c.need();
-        if (c.next() != null) return error.Usage;
-        const value = try auth.normalizeSetting(key, raw);
-        try c.db.setSetting(key, value);
-        tell(c, "settings", "");
-        return;
-    }
+    if (std.mem.eql(u8, cmd, "set")) return setCmd(c);
     return error.Usage;
+}
+
+fn setCmd(c: *Cli) !void {
+    const key = try c.need();
+    const raw = try c.need();
+    if (c.next() != null) return error.Usage;
+    const value = try auth.normalizeSetting(key, raw);
+    try c.db.setSetting(key, value);
+    tell(c, "settings", "");
 }
 
 /// Prompts for an SMB password, a web password, or one for both.
@@ -925,14 +926,17 @@ test "extra arguments are usage errors" {
     defer db.close();
     var buf: [256]u8 = undefined;
     var w: Io.Writer = .fixed(&buf);
-    for ([_][]const [:0]const u8{
-        &.{ "set", "workgroup", "HOME", "extra" },
-        &.{ "user", "list", "extra" },
-        &.{ "share", "list", "x" },
-        &.{ "get", "workgroup", "x" },
-    }) |args| {
-        var c: Cli = .{ .gpa = testing.allocator, .io = testing.io, .db = &db, .out = &w, .args = args };
-        try testing.expectError(error.Usage, run(&c));
+    // Each command's function, not `run`: a test that reaches `serve`
+    // pulls libsmbd's tests, fuzz targets included, into this binary too.
+    const Cmd = *const fn (*Cli) anyerror!void;
+    for ([_]struct { Cmd, []const [:0]const u8 }{
+        .{ setCmd, &.{ "workgroup", "HOME", "extra" } },
+        .{ userCmd, &.{ "list", "extra" } },
+        .{ shareCmd, &.{ "list", "x" } },
+        .{ getCmd, &.{ "workgroup", "x" } },
+    }) |t| {
+        var c: Cli = .{ .gpa = testing.allocator, .io = testing.io, .db = &db, .out = &w, .args = t[1] };
+        try testing.expectError(error.Usage, t[0](&c));
     }
     // Nothing was set.
     try testing.expectEqual(null, try db.getSetting(testing.allocator, "workgroup"));
@@ -944,10 +948,11 @@ test "share add refuses an existing share" {
     defer db.close();
     var buf: [256]u8 = undefined;
     var w: Io.Writer = .fixed(&buf);
+    // `shareCmd`, not `run` (see "extra arguments are usage errors").
     const run_ = struct {
         fn f(d: *Db, out: *Io.Writer, args: []const [:0]const u8) !void {
-            var c: Cli = .{ .gpa = testing.allocator, .io = testing.io, .db = d, .out = out, .args = args };
-            return run(&c);
+            var c: Cli = .{ .gpa = testing.allocator, .io = testing.io, .db = d, .out = out, .args = args[1..] };
+            return shareCmd(&c);
         }
     }.f;
     try run_(&db, &w, &.{ "share", "add", "docs", "/tmp" });
