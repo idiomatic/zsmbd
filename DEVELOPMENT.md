@@ -100,8 +100,6 @@ group. Bugs marked "reproduced" were run; the rest were read from code.
 
 #### Documents
 
-* SECURITY.md: trust-boundary rows out of order; the web API's JSON
-  bodies have no fuzz target or row note.
 * [docs/specifications](docs/specifications/README.md): MS-FSA (cited
   nine times by zsmbt) and the PHC string format aren't collected;
   rows lack per-row source URLs; the GCM row points at `smb/conn.zig`,
