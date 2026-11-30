@@ -279,7 +279,7 @@ export fn smbd_adopt_fd(h: ?*Handle, fd: c_int) c_int {
     s.srv.adopt(.{ .socket = .{ .handle = fd, .address = peer } }) catch |e| return switch (e) {
         error.OutOfMemory => ENOMEM,
         error.Stopped => ESTOPPED,
-        else => EFAIL,
+        else => EFAIL, // the connection limit too
     };
     return OK;
 }

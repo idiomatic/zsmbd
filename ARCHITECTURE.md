@@ -681,7 +681,12 @@ loop (`serve`, `handleFrame`, `processChain`) handles framing, compound
 chains, credits, ECHO, LOGOFF, TREE_DISCONNECT, CANCEL, and dispatch to
 `files.zig`; NEGOTIATE, SESSION_SETUP, and TREE_CONNECT are in `handshake.zig`. Anything
 before NEGOTIATE, a second NEGOTIATE, or a NEGOTIATE inside a compound
-closes the connection. Requests on signing sessions, and requests flagged
+closes the connection. Before any sign-in a client can hold little: at most
+1024 connections in all (`Server.max_connections`; more are closed at
+once), a frame buffer that grows only as the payload arrives (at most twice
+what was sent), at most 64 sessions per connection, and per in-progress
+session at most 1 KiB each of NTLM NEGOTIATE and SPNEGO mechTypes, kept for
+the MICs. Requests on signing sessions, and requests flagged
 signed, must carry a valid AES-CMAC signature (`signatureValid`, constant-time
 compare; sessions without a key never verify), or they get
 `STATUS_ACCESS_DENIED`. Replies are signed on signing sessions, whenever the

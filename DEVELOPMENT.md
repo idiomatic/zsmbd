@@ -35,12 +35,13 @@ group. Bugs marked "reproduced" were run; the rest were read from code.
   completion from the changer's thread under the watcher's
   `write_mutex`, with no timeout. Hand completions to the owning
   connection; add write timeouts.
-* **Medium.** No pre-authentication limits: no connection cap, no
-  idle, handshake, read, or write timeouts; `readFrame` allocates the
-  claimed length (up to 4 MiB) before the bytes arrive; in-progress
-  sessions keep the whole NTLM NEGOTIATE and mechTypes (up to ~4 MiB
-  each, 64 per connection) forever. Cap those at ~2 KiB, expire
-  in-progress sessions, cap connections (total and per address).
+* **Medium.** No timeouts: a client may stay idle, mid-handshake, or
+  mid-frame forever, and a write to a client that stops reading blocks
+  its task; in-progress sessions never expire. Each holds little now
+  (connections capped at 1024, frame buffers grow as data arrives, the
+  NTLM NEGOTIATE and mechTypes at most 1 KiB), but 1024 idle sockets
+  lock out everyone else. Add handshake, idle, read, and write timeouts,
+  expire in-progress sessions, and consider a per-address cap.
 * **Low–medium.** `Node.path` is the last opener's path
   ([server.zig](src/smb/server.zig) `getNode`), and delete-on-close,
   rename, `setTimesPath`, `chmodPath`, and `statOpen` use it: with hard

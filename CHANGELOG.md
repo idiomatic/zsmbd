@@ -14,6 +14,7 @@ the version lives in `build.zig.zon`, and each release is tagged `vX.Y.Z`.
 - The web console's WebAssembly NT hasher is built ReleaseSafe (stripped, 11 KB instead of 6 KB), so a failed safety check traps instead of being undefined behavior; the page then drops it and has the server hash the password.
 
 ### Fixed
+- Before signing in, a client could make the server hold memory without limit: any number of connections, a 4 MiB frame buffer for a frame that never arrived, and up to 64 in-progress sessions per connection each keeping a NEGOTIATE of up to 4 MiB. Connections are now capped at 1024, frame buffers grow as data arrives, and the NTLM NEGOTIATE and SPNEGO mechTypes a session keeps are capped at 1 KiB each.
 - `--db none --users FILE serve --web` gave an ephemeral `admin` a web password even when FILE already had a web login, and said that only what the run created existed. A users file counts as stored now, and `--db none` with a file says the rest is in memory.
 - `zsmbd web start` with no web login gave `admin` a password before binding, so when the port was taken, the password was shown to no one and the next `web start` made none. The console now binds first.
 - A web console session outlived a web password change made outside the console (`zsmbd user passwd --web`, a hand edit of the users file), and outlived deleting the user when the CLI couldn't reach the control socket. Each request now checks the user's current web password, so such a change signs them out.

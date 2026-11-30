@@ -139,7 +139,7 @@ uint16_t smbd_port(smbd_server *server);
 
 /* Serves one connected TCP socket the host accepted. On
    success libsmbd owns `fd` and closes it; on error the host
-   still does. */
+   still does. Past 1024 connections it fails (SMBD_EFAIL). */
 int smbd_adopt_fd(smbd_server *server, int fd);
 
 /* Stops listening, drops every client, and returns once their

@@ -357,17 +357,24 @@ pub fn signMessage(msg: []u8, signing_key: [16]u8) void {
 const hdr = proto.header_size;
 
 /// Read one direct-TCP frame: a big-endian length whose top byte must be
-/// zero, then the payload. The caller frees the result.
+/// zero, then the payload. The caller frees the result. The buffer grows
+/// as the payload arrives, so a peer that claims 4 MiB and sends little
+/// holds at most twice what it sent.
 pub fn readFrame(r: *Io.Reader, gpa: Allocator) ![]u8 {
     var len_buf: [4]u8 = undefined;
     try r.readSliceAll(&len_buf);
     const n = std.mem.readInt(u32, &len_buf, .big);
     if (n > max_frame) return error.FrameTooLarge;
     if (n < 4) return error.Malformed;
-    const frame = try gpa.alloc(u8, n);
+    var frame = try gpa.alloc(u8, @min(n, 64 * 1024));
     errdefer gpa.free(frame);
-    try r.readSliceAll(frame);
-    return frame;
+    var have: usize = 0;
+    while (true) {
+        try r.readSliceAll(frame[have..]);
+        have = frame.len;
+        if (have == n) return frame;
+        frame = try gpa.realloc(frame, @min(n, have * 2));
+    }
 }
 
 /// The message of a compound chain that starts at `off`, padding included,
@@ -853,6 +860,23 @@ test "requiredCharge counts 64 KiB units" {
     wire.put32(&b, 44, 1 << 20);
     try testing.expectEqual(@as(u64, 16), requiredCharge(.ioctl, &b));
     try testing.expectEqual(@as(u64, 1), requiredCharge(.echo, b[0..2]));
+}
+
+test "readFrame grows its buffer as the payload arrives" {
+    const gpa = testing.allocator;
+    const n = 300 * 1000;
+    const data = try gpa.alloc(u8, 4 + n);
+    defer gpa.free(data);
+    std.mem.writeInt(u32, data[0..4], n, .big);
+    for (data[4..], 0..) |*b, i| b.* = @truncate(i);
+    var r: Io.Reader = .fixed(data);
+    const f = try readFrame(&r, gpa);
+    defer gpa.free(f);
+    try testing.expectEqualSlices(u8, data[4..], f);
+    // A claim of 4 MiB with little behind it fails without the full buffer.
+    std.mem.writeInt(u32, data[0..4], max_io_size, .big);
+    r = .fixed(data[0..1004]);
+    try testing.expectError(error.EndOfStream, readFrame(&r, gpa));
 }
 
 test "readFrame enforces the length limit" {

@@ -115,6 +115,8 @@ pub const Server = struct {
     cfg: Config,
     /// No connection starts once set.
     stopping: bool = false,
+    /// `max_connections`, lowered by tests.
+    conn_limit: usize = max_connections,
     conns: std.ArrayList(*Conn) = .empty,
     nodes: std.AutoHashMapUnmanaged(NodeKey, *Node) = .empty,
     events: [512]Event = undefined,
@@ -224,8 +226,12 @@ pub const Server = struct {
     }
 
     const accept_backoff_ms = 100;
+    /// Each connection is a task with its own buffers, so their number is
+    /// capped; a client past it is refused at once.
+    pub const max_connections = 1024;
 
     fn acceptLoop(srv: *Server, listener: *Io.net.Server) void {
+        var last_refusal_ms: i64 = std.math.minInt(i64) / 2;
         while (true) {
             const stream = listener.accept(srv.io) catch |e| switch (e) {
                 error.Canceled, error.SocketNotListening => return,
@@ -243,7 +249,11 @@ pub const Server = struct {
                 },
             };
             srv.adopt(stream) catch |e| {
-                srv.logAt(.warn, 0, "smb", "connection not started: {s}", .{@errorName(e)});
+                // One line per burst, not one per refused client.
+                const now = srv.nowMs();
+                if (e != error.TooManyConnections or now - last_refusal_ms > 10_000)
+                    srv.logAt(.warn, 0, "smb", "connection not started: {s}", .{@errorName(e)});
+                if (e == error.TooManyConnections) last_refusal_ms = now;
                 stream.close(srv.io);
             };
         }
@@ -251,7 +261,7 @@ pub const Server = struct {
 
     /// Serves one client the host accepted; the server closes `stream`
     /// when the client leaves. On error the host still owns `stream`.
-    pub fn adopt(srv: *Server, stream: Io.net.Stream) (Allocator.Error || Io.ConcurrentError || error{Stopped})!void {
+    pub fn adopt(srv: *Server, stream: Io.net.Stream) (Allocator.Error || Io.ConcurrentError || error{ Stopped, TooManyConnections })!void {
         const c = try srv.gpa.create(Conn);
         c.* = .{ .gpa = srv.gpa, .srv = srv, .id = srv.newId(), .stream = stream };
         c.connected_ms = srv.nowMs();
@@ -265,6 +275,7 @@ pub const Server = struct {
         srv.lock();
         defer srv.unlock();
         if (srv.stopping) return error.Stopped;
+        if (srv.conns.items.len >= srv.conn_limit) return error.TooManyConnections;
         try srv.conns.append(srv.gpa, c);
         errdefer _ = srv.conns.pop();
         try srv.group.concurrent(srv.io, conn_mod.serve, .{c});
@@ -663,6 +674,13 @@ test "stop ends a host-adopted connection's task" {
     const client = try listener.socket.address.connect(io, .{ .mode = .stream });
     defer client.close(io);
     try srv.adopt(try listener.accept(io));
+    // Past the limit, a client is refused and its socket left to the host.
+    srv.conn_limit = 1;
+    const extra = try listener.socket.address.connect(io, .{ .mode = .stream });
+    defer extra.close(io);
+    const refused = try listener.accept(io);
+    defer refused.close(io);
+    try testing.expectError(error.TooManyConnections, srv.adopt(refused));
     srv.stop();
     try srv.wait();
     try testing.expectEqual(@as(usize, 0), srv.conns.items.len);

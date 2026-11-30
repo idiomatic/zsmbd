@@ -44,10 +44,15 @@ pub const Server = struct {
         s.* = undefined;
     }
 
+    pub const max_negotiate = 1024;
+
     /// Consumes a NEGOTIATE_MESSAGE and returns a CHALLENGE_MESSAGE (owned by `s`).
     pub fn challengeFor(s: *Server, io: std.Io, negotiate: []const u8, nb_name: []const u8, nb_domain: []const u8, dns_name: []const u8, now_nt: u64) ![]const u8 {
         if (negotiate.len < 16 or !std.mem.eql(u8, negotiate[0..8], "NTLMSSP\x00") or wire.get32(negotiate, 8) != 1)
             return error.Malformed;
+        // Kept until the session is set up (for the MIC); real ones are
+        // tens of bytes, so a large one only pins memory.
+        if (negotiate.len > max_negotiate) return error.Malformed;
         const cflags = wire.get32(negotiate, 12);
         s.negotiate_msg = try s.gpa.dupe(u8, negotiate);
         io.random(&s.challenge);
@@ -532,6 +537,16 @@ fn seedAuthenticate(gpa: Allocator) ![]u8 {
     try m.zeros(24);
     for (parts) |p| try m.bytes(p);
     return m.list.toOwnedSlice(gpa);
+}
+
+test "an oversized NEGOTIATE is refused rather than kept" {
+    var s: Server = .{ .gpa = std.testing.allocator };
+    defer s.deinit();
+    var msg: [Server.max_negotiate + 1]u8 = @splat(0);
+    @memcpy(msg[0..8], "NTLMSSP\x00");
+    wire.put32(&msg, 8, 1);
+    try std.testing.expectError(error.Malformed, s.challengeFor(std.testing.io, &msg, "HAL", "WORKGROUP", "hal", 0));
+    _ = try s.challengeFor(std.testing.io, msg[0..32], "HAL", "WORKGROUP", "hal", 0);
 }
 
 test "fuzz: NEGOTIATE and AUTHENTICATE parsing" {

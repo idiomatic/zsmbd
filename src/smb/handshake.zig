@@ -27,6 +27,7 @@ const sha512_id: u16 = 0x0001;
 pub const max_trees = 256;
 /// Sessions, finished or in progress, one connection may hold.
 pub const max_sessions = 64;
+const max_mech_types = 1024;
 /// Longest share component of a TREE_CONNECT path (MS-SMB2 2.2.9).
 const max_share_name = 80;
 
@@ -298,6 +299,8 @@ fn setupStep(c: *Conn, s: *Session, client_mode: u8, token: []const u8, out: *Bu
     }
     const ct = spnego.parseClientToken(token) catch return logonFailure(c, null);
     if (!ct.offers_ntlm) return logonFailure(c, null);
+    // Kept for the mechListMIC; a few OIDs in practice.
+    if (ct.mech_types_raw.len > max_mech_types) return logonFailure(c, null);
     if (ct.mech_types_raw.len != 0 and s.mech_types.len == 0) s.mech_types = try gpa.dupe(u8, ct.mech_types_raw);
     const nm = ct.mech_token;
     const kind: u32 = if (nm.len >= 12 and std.mem.eql(u8, nm[0..8], "NTLMSSP\x00")) wire.get32(nm, 8) else 0;
