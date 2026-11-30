@@ -117,6 +117,7 @@ src/
     wire.zig         LE codec, output buffer, UTF-16
     crypto.zig       MD4, NT hash, RC4, AES-CCM, AES-GCM,
                      KDF, signatures, preauth hash
+    timed.zig        socket reader and writer with timeouts
   store/
     store.zig        Db: a backend per part, one mutex
     types.zig        User, UserAuth, Share, Change, errors
@@ -458,7 +459,10 @@ checked, so the CLI and the web API apply identical rules.
   a time, and a failure waits 750 ms before the next may start, so guesses
   can't run in parallel and argon2id's 19 MiB is spent once at a time.
 - **Web connections.** At most 64 at once (each is a thread); more are
-  closed. A request whose body is refused (over 64 KiB, or unreadable)
+  closed. Every read and write gives up after 30 s (`Admin.io_timeout`),
+  the wait for a kept-alive connection's next request included, through
+  the timed socket reader and writer in `shared/timed.zig` that the SMB
+  server uses too. A request whose body is refused (over 64 KiB, or unreadable)
   closes its connection instead of reading the body to keep it open.
 
 ---

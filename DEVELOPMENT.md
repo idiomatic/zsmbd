@@ -64,11 +64,8 @@ group. Bugs marked "reproduced" were run; the rest were read from code.
 
 #### Security: host
 
-* **Medium.** The web console has no read timeout: 64 connections that
-  never finish a request lock it out (slowloris), and a stream of failed
-  sign-ins, served one at a time, delays a real one. Needs the console on
-  `std.Io` (see Design) or a raw `SO_RCVTIMEO` that `Io.Threaded`
-  tolerates.
+* **Low.** Web sign-ins run one at a time, so a stream of failed ones
+  delays a real one by 750 ms each.
 * **Low.** CI's actions are pinned at their last v4 (`checkout`,
   `upload-artifact`, `download-artifact`), which GitHub runs on Node.js
   24 with a deprecation warning; moving to the current majors (v7, v7,

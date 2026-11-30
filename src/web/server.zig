@@ -15,6 +15,7 @@ const Allocator = std.mem.Allocator;
 const db_mod = @import("../store/store.zig");
 const Db = db_mod.Db;
 const auth = @import("../policy/auth.zig");
+const timed = @import("../shared/timed.zig");
 
 const index_html = @embedFile("index.html");
 /// crypto.ntHash compiled to WebAssembly (src/nthash_wasm.zig), so the page
@@ -103,6 +104,10 @@ pub const Admin = struct {
     generation: std.atomic.Value(u32) = .init(0),
     /// The console listens on a loopback address, so requests must name it.
     loopback: std.atomic.Value(bool) = .init(false),
+    /// Every read and write on a console connection, including the wait for
+    /// the next request on a kept-alive one, gives up after this, so idle or
+    /// stalled clients can't hold the `max_conns` connections.
+    io_timeout: Io.Clock.Duration = .{ .raw = .fromSeconds(30), .clock = .awake },
     /// Open HTTP connections, each a thread; at most `max_conns`.
     conns: std.atomic.Value(u32) = .init(0),
     /// One sign-in at a time: each costs an argon2id hash (19 MiB), and a
@@ -122,7 +127,10 @@ pub const Admin = struct {
         if (a.running != null) return error.AlreadyRunning;
         const r = try a.gpa.create(Running);
         errdefer a.gpa.destroy(r);
-        r.* = .{ .server = try addr.listen(a.io, .{ .reuse_address = true }), .addr = addr };
+        const server = try addr.listen(a.io, .{ .reuse_address = true });
+        // The bound address (port 0 becomes a real one), which `stop` dials
+        // to wake the accept thread.
+        r.* = .{ .server = server, .addr = server.socket.address };
         errdefer r.server.deinit(a.io);
         const t = try std.Thread.spawn(.{}, acceptMain, .{ a, r });
         t.detach();
@@ -208,8 +216,9 @@ pub const Admin = struct {
         defer stream.close(a.io);
         var rbuf: [16 * 1024]u8 = undefined;
         var wbuf: [16 * 1024]u8 = undefined;
-        var r = stream.reader(a.io, &rbuf);
-        var w = stream.writer(a.io, &wbuf);
+        var r: timed.Reader = .init(stream, a.io, &rbuf);
+        r.timeout = .{ .duration = a.io_timeout };
+        var w: timed.Writer = .init(stream, a.io, &wbuf, .{ .duration = a.io_timeout });
         var hs = http.Server.init(&r.interface, &w.interface);
         const gen = a.generation.load(.acquire);
         while (true) {
@@ -769,4 +778,28 @@ test "a session ends when its user's web password changes elsewhere" {
     _ = try auth.grantPasswords(gpa, io, &db, "hal", .{ .web = "perihelion-two" });
     try std.testing.expectEqual(null, try a.sessionUser(gpa, &token));
     try std.testing.expectEqual(@as(u32, 0), a.sessions.count());
+}
+
+test "a console connection that stalls is closed" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var db = try Db.open(io, ":memory:");
+    defer db.close();
+    var a: Admin = .{ .gpa = gpa, .io = io, .db = &db, .io_timeout = .{ .raw = .fromMilliseconds(100), .clock = .awake } };
+    defer a.sessions.deinit(gpa);
+    // One connection's thread, as the accept loop starts it.
+    var listener = try (try net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{});
+    defer listener.deinit(io);
+    const s = try listener.socket.address.connect(io, .{ .mode = .stream });
+    defer s.close(io);
+    a.conns.store(1, .release);
+    const t = try std.Thread.spawn(.{}, Admin.connMain, .{ &a, try listener.accept(io) });
+    defer t.join();
+    var wbuf: [64]u8 = undefined;
+    var w = s.writer(io, &wbuf);
+    try w.interface.writeAll("GET / HTTP/1.1\r\nHost: localhost\r\n");
+    try w.interface.flush();
+    var buf: [1]u8 = undefined;
+    var r = s.reader(io, &buf);
+    try std.testing.expectError(error.EndOfStream, r.interface.takeByte());
 }

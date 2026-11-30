@@ -12,6 +12,9 @@ const Command = proto.Command;
 const wire = @import("../shared/wire.zig");
 const Buf = wire.Buf;
 const crypto = @import("../shared/crypto.zig");
+const timed = @import("../shared/timed.zig");
+const TimedReader = timed.Reader;
+const TimedWriter = timed.Writer;
 const ntlm = @import("auth/ntlm.zig");
 const spnego = @import("auth/spnego.zig");
 const files = @import("files.zig");
@@ -458,92 +461,6 @@ pub fn readFrameBody(r: *Io.Reader, gpa: Allocator, n: u32) ![]u8 {
         frame = try gpa.realloc(frame, @min(n, have * 2));
     }
 }
-
-/// A socket reader whose every read gives up after `timeout`
-/// (`error.ReadFailed`, with `err` set to `error.Timeout`).
-const TimedReader = struct {
-    io: Io,
-    interface: Io.Reader,
-    stream: net.Stream,
-    timeout: Io.Timeout = .none,
-    err: ?anyerror = null,
-
-    fn init(stream: net.Stream, io: Io, buffer: []u8) TimedReader {
-        return .{ .io = io, .stream = stream, .interface = .{
-            .vtable = &.{ .stream = streamImpl, .readVec = readVec },
-            .buffer = buffer,
-            .seek = 0,
-            .end = 0,
-        } };
-    }
-
-    /// The cause of a failed read, for the log.
-    fn errName(r: *const TimedReader, e: anyerror) []const u8 {
-        return @errorName(if (e == error.ReadFailed) r.err orelse e else e);
-    }
-
-    fn streamImpl(io_r: *Io.Reader, io_w: *Io.Writer, limit: Io.Limit) Io.Reader.StreamError!usize {
-        const dest = limit.slice(try io_w.writableSliceGreedy(1));
-        var data: [1][]u8 = .{dest};
-        const n = try readVec(io_r, &data);
-        io_w.advance(n);
-        return n;
-    }
-
-    fn readVec(io_r: *Io.Reader, data: [][]u8) Io.Reader.Error!usize {
-        const r: *TimedReader = @alignCast(@fieldParentPtr("interface", io_r));
-        var iovecs: [8][]u8 = undefined;
-        const dest_n, const data_size = try io_r.writableVector(&iovecs, data);
-        const res = r.io.operateTimeout(.{ .net_read = .{ .socket_handle = r.stream.socket.handle, .data = iovecs[0..dest_n] } }, r.timeout) catch |e| {
-            r.err = e;
-            return error.ReadFailed;
-        };
-        const got = res.net_read catch |e| {
-            r.err = e;
-            return error.ReadFailed;
-        };
-        if (got.data_len == 0) return error.EndOfStream;
-        if (got.data_len > data_size) {
-            io_r.end += got.data_len - data_size;
-            return data_size;
-        }
-        return got.data_len;
-    }
-};
-
-/// A socket writer whose every write gives up after `timeout`.
-const TimedWriter = struct {
-    io: Io,
-    interface: Io.Writer,
-    stream: net.Stream,
-    timeout: Io.Timeout,
-    err: ?anyerror = null,
-
-    fn init(stream: net.Stream, io: Io, buffer: []u8, timeout: Io.Timeout) TimedWriter {
-        return .{ .io = io, .stream = stream, .timeout = timeout, .interface = .{
-            .vtable = &.{ .drain = drain },
-            .buffer = buffer,
-        } };
-    }
-
-    fn drain(io_w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
-        const w: *TimedWriter = @alignCast(@fieldParentPtr("interface", io_w));
-        const res = w.io.operateTimeout(.{ .net_write = .{
-            .socket_handle = w.stream.socket.handle,
-            .header = io_w.buffered(),
-            .data = data,
-            .splat = splat,
-        } }, w.timeout) catch |e| {
-            w.err = e;
-            return error.WriteFailed;
-        };
-        const n = res.net_write catch |e| {
-            w.err = e;
-            return error.WriteFailed;
-        };
-        return io_w.consume(n);
-    }
-};
 
 /// The message of a compound chain that starts at `off`, padding included,
 /// or null at the end of the frame.

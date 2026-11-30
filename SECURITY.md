@@ -16,7 +16,7 @@ issue.
 | 5 | Authentication tokens | anyone on the network | `spnego.parseClientToken`, `ntlm.authenticate` (NTLMv2 only, constant-time proof check); SMB 3.1.1 or later only, so preauthentication integrity binds session keys to the negotiation and defeats downgrades | MS-NLMP 4.2.4 vectors, `fuzz: parseClientToken`, `fuzz: NEGOTIATE and AUTHENTICATE parsing` |
 | 6 | DCE/RPC on `IPC$` | anonymous sessions | `rpc.Pipe.write` (fragment length, auth trailer, 64 KiB stub cap, 256 KiB unread-response cap, requests only after a bind, one pass over the input) | `bind then NetrShareEnum level 1`, `a flood of PDUs is refused once responses back up`, `fuzz: DCE/RPC pipe` |
 | 7 | UTF-16 names | all of the above | `wire.utf16ToUtf8` (invalid sequences become U+FFFD) | `fuzz: UTF-16 decoding round-trips` |
-| 8 | Admin HTTP API | web pages in the admin's browser; local users | `X-Zsmbd: 1` on every POST, PUT, and DELETE; SameSite=Strict HttpOnly cookie; no CORS; 64 KiB body cap (a larger body closes the connection unread); at most 64 connections; sign-ins one at a time, each failure holding the next for 750 ms; on loopback, a `Host` of `localhost`, `127.x.x.x`, or `[::1]` | `fuzz: cookie and query parsing`, `a loopback console answers only to loopback names` (parsers only; the handlers have no automated tests yet) |
+| 8 | Admin HTTP API | web pages in the admin's browser; local users | `X-Zsmbd: 1` on every POST, PUT, and DELETE; SameSite=Strict HttpOnly cookie; no CORS; 64 KiB body cap (a larger body closes the connection unread); at most 64 connections, each read and write within 30 s; sign-ins one at a time, each failure holding the next for 750 ms; on loopback, a `Host` of `localhost`, `127.x.x.x`, or `[::1]` | `fuzz: cookie and query parsing`, `a loopback console answers only to loopback names` (parsers only; the handlers have no automated tests yet) |
 | 13 | Control socket requests | other processes of the same user (root too); anyone who can reach the socket file | socket mode 0600 (umask 0177 while binding), peer user ID must be the server's or root (`peerUid`), one line of at most 256 bytes, fixed verbs (`control.parse`), 2 s timeouts, a regular file is never replaced and a live socket is never taken over | `control.zig` unit tests, `fuzz: control requests and replies` |
 | 9a | `serve` flags and stdin users: `--share`, `--user`, `--smb-user`, `--web-user`, `--users -` | the invoking user; other local users reading `ps` | `ephemeral.Spec` (`addShare`, `addLine`, `addText`, `addPassword`: the same validators as `share add` and `user add`); ephemeral entries change only in memory, through the web console (`Db`); argv secrets masked right after parsing (`cli.maskSecret`) | `policy/ephemeral.zig` unit tests, `fuzz: ephemeral login and share specs` |
 | 9 | Text configuration and users files | local users who can write them | `textconf.parseConf`, `textusers.parseUsers`; a broken file keeps the last good contents and blocks writes | `fuzz: configuration parsing and editing`, `fuzz: users file parsing` |
@@ -73,8 +73,8 @@ Fuzzing found, and these were fixed:
   (`--web 0.0.0.0:PORT`) accepts any `Host`, so a DNS-rebinding page can reach
   it as same-origin; it has no session cookie for its host name, but it can
   try passwords, one at a time.
-- **No web read timeout.** 64 connections that never finish a request lock
-  out the console, and a stream of failed sign-ins delays a real one.
+- **Sign-ins queue.** A stream of failed sign-ins, served one at a time,
+  delays a real one.
 - **No real clients yet.** Only AES-CMAC has a known-answer test;
   SESSION_SETUP and encryption are checked against in-test clients, and the
   SMB key derivation, signing, and encryption paths lack spec vectors.
