@@ -114,11 +114,6 @@ group. Bugs marked "reproduced" were run; the rest were read from code.
 
 #### Bugs: host
 
-* **High, reproduced.** The console's Read-only and Allow guests
-  switches always fail: the page sends `kick: ""`, and `putShare` in
-  [web/server.zig](src/web/server.zig) accepts only an enum name. Make
-  `kick` a `Kick` defaulting to `.none`; test the HTTP API (nothing
-  does).
 * **High, reproduced.** A config or users file that doesn't parse
   crashes with a double free: `open` in
   [textconf.zig](src/store/textconf.zig) and

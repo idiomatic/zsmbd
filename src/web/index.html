@@ -244,7 +244,7 @@ async function anonymousConnections() {
 // still see the old rules can be dropped to pick up the change: ask for that.
 async function saveShare(share, field, box) {
   const guests = field === "guest_ok";
-  let kick = "";
+  let kick = "none";
   if (guests ? !box.checked : box.checked) {
     const n = await connectionsUsing(share.name, guests, false);
     const who = n === 1 ? "1 connection" : n + " connections";

@@ -1131,7 +1131,8 @@ read-only and the tree was writable, or its path changed, or it was deleted
 (every connection using it), or guests are now off (only connections whose
 session on that share is anonymous). Relaxing changes drop no one and apply
 to new connections, unless the change asks for a kick (`share readwrite
---kick`, `share guest --kick`, or `kick` in the `PUT` body): `staleOnShare`
+--kick`, `share guest --kick`, or `"kick": "writable"` or `"guests"` in the
+`PUT` body, where `"none"` or no `kick` asks for neither): `staleOnShare`
 then also picks, for `writable`, the connections with a tree opened read-only
 on a share now writable, or, for `guests`, those with an anonymous session
 on a share now open to guests (a refused guest has no tree to find it by).

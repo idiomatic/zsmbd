@@ -70,6 +70,15 @@ const Running = struct {
     stopping: std.atomic.Value(bool) = .init(false),
 };
 
+/// The body of `PUT /api/shares`. `kick` ("writable" or "guests"; "none" or
+/// absent for neither) also drops the clients a relaxing change leaves on
+/// the old rules; it is not stored.
+const ShareIn = struct { name: []const u8, path: []const u8, comment: []const u8 = "", read_only: bool = false, guest_ok: bool = false, kick: db_mod.Kick = .none };
+
+fn parseShareIn(arena: Allocator, body: []const u8) !ShareIn {
+    return std.json.parseFromSliceLeaky(ShareIn, arena, body, .{ .ignore_unknown_fields = true });
+}
+
 pub const Admin = struct {
     gpa: Allocator,
     io: Io,
@@ -413,22 +422,17 @@ pub const Admin = struct {
     }
 
     fn putShare(a: *Admin, req: *http.Server.Request, arena: Allocator, body: []const u8) !void {
-        // `kick` ("writable" or "guests") also drops the clients a relaxing
-        // change leaves on the old rules; it is not stored.
-        const In = struct { name: []const u8, path: []const u8, comment: []const u8 = "", read_only: bool = false, guest_ok: bool = false, kick: []const u8 = "" };
-        const in = std.json.parseFromSliceLeaky(In, arena, body, .{ .ignore_unknown_fields = true }) catch
-            return respondError(req, .bad_request, "expected {\"name\",\"path\",...}");
+        const in = parseShareIn(arena, body) catch
+            return respondError(req, .bad_request, "expected {\"name\",\"path\",...}, kick \"none\", \"writable\", or \"guests\"");
         auth.validateShareName(in.name) catch |e| return respondError(req, .bad_request, auth.describe(e));
         auth.validateSharePath(arena, in.path) catch |e| return respondError(req, .bad_request, auth.describe(e));
         auth.validateComment(in.comment) catch |e| return respondError(req, .bad_request, auth.describe(e));
-        const relax = std.meta.stringToEnum(db_mod.Kick, in.kick) orelse
-            return respondError(req, .bad_request, "kick must be \"writable\" or \"guests\"");
         const ephemeral = a.db.isEphemeralShare(in.name);
         try a.db.putShare(.{ .name = in.name, .path = in.path, .comment = in.comment, .read_only = in.read_only, .guest_ok = in.guest_ok });
         // Tightening revokes access clients already have, so they reconnect
         // under the new rules; relaxing changes apply to new connections,
         // unless `kick` asks for the old ones to be dropped too.
-        const disconnected = a.live.shareChanged(a.live.ctx, in.name, relax);
+        const disconnected = a.live.shareChanged(a.live.ctx, in.name, in.kick);
         return respondJson(req, arena, .{ .ok = true, .warnings = ephemeralWarning(ephemeral), .disconnected = disconnected });
     }
 
@@ -630,4 +634,18 @@ test "fuzz: cookie and query parsing" {
             if (try queryParam(arena.allocator(), in, "name")) |v| try std.testing.expect(v.len <= in.len);
         }
     }.one, &.{ "zsmbd_session=abc; other=1", "name=hal%20art&x=%zz", "name=%4", "name=+%41" });
+}
+
+test "a share change parses kick as none, writable, or guests" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const base = "{\"name\":\"docs\",\"path\":\"/srv\",\"read_only\":true";
+    try std.testing.expectEqual(db_mod.Kick.none, (try parseShareIn(a, base ++ "}")).kick);
+    try std.testing.expectEqual(db_mod.Kick.none, (try parseShareIn(a, base ++ ",\"kick\":\"none\"}")).kick);
+    try std.testing.expectEqual(db_mod.Kick.writable, (try parseShareIn(a, base ++ ",\"kick\":\"writable\"}")).kick);
+    try std.testing.expectEqual(db_mod.Kick.guests, (try parseShareIn(a, base ++ ",\"kick\":\"guests\"}")).kick);
+    try std.testing.expectError(error.InvalidEnumTag, parseShareIn(a, base ++ ",\"kick\":\"\"}"));
+    // The page sends one of the accepted values.
+    try std.testing.expect(std.mem.indexOf(u8, index_html, "let kick = \"none\";") != null);
 }
