@@ -43,18 +43,6 @@ group. Bugs marked "reproduced" were run; the rest were read from code.
 
 #### Security: host
 
-* **Low.** Web sign-ins run one at a time, so a stream of failed ones
-  delays a real one by 750 ms each.
-* **Low.** CI's actions are pinned at their last v4 (`checkout`,
-  `upload-artifact`, `download-artifact`), which GitHub runs on Node.js
-  24 with a deprecation warning; moving to the current majors (v7, v7,
-  v8) needs a look at their changes. A new `ZIG_VERSION` needs new sums
-  in [.github/zig.sh](.github/zig.sh), checked against the minisign
-  signatures.
-* **Low.** The CLI doesn't check who answers on the control socket; a
-  user who can write the store's directory can bind it first, so
-  `serve` runs without one and the CLI gets forged replies. Check
-  `peerUid` in `notify`.
 * **Info.** `x86_64_v2+aes+avx` releases SIGILL on AVX-less NAS CPUs
   (Goldmont, Tremont); a generic x86_64 archive would serve them, at
   software-AES speed.

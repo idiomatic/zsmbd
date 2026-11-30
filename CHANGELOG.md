@@ -12,7 +12,7 @@ the version lives in `build.zig.zon`, and each release is tagged `vX.Y.Z`.
 
 ### Changed
 - `serve --web` on an address other than loopback warns that the console is plain HTTP.
-- CI runs others' code pinned: GitHub actions by commit, Zig in the Linux containers by SHA-256, and the release build images by digest; its token is read-only except where the release is published. Release archives get a build provenance attestation (`gh attestation verify`).
+- CI runs others' code pinned: GitHub actions by commit (at their current majors, which run on Node.js 24), Zig in the Linux containers by SHA-256, and the release build images by digest; its token is read-only except where the release is published. Release archives get a build provenance attestation (`gh attestation verify`).
 - The web console's WebAssembly NT hasher is built ReleaseSafe (stripped, 11 KB instead of 6 KB), so a failed safety check traps instead of being undefined behavior; the page then drops it and has the server hash the password.
 
 ### Fixed
