@@ -14,6 +14,7 @@ the version lives in `build.zig.zon`, and each release is tagged `vX.Y.Z`.
 - The web console's WebAssembly NT hasher is built ReleaseSafe (stripped, 11 KB instead of 6 KB), so a failed safety check traps instead of being undefined behavior; the page then drops it and has the server hash the password.
 
 ### Fixed
+- `--db none --users FILE serve --web` gave an ephemeral `admin` a web password even when FILE already had a web login, and said that only what the run created existed. A users file counts as stored now, and `--db none` with a file says the rest is in memory.
 - `zsmbd web start` with no web login gave `admin` a password before binding, so when the port was taken, the password was shown to no one and the next `web start` made none. The console now binds first.
 - A web console session outlived a web password change made outside the console (`zsmbd user passwd --web`, a hand edit of the users file), and outlived deleting the user when the CLI couldn't reach the control socket. Each request now checks the user's current web password, so such a change signs them out.
 - A web page whose name was made to resolve to 127.0.0.1 (DNS rebinding) could reach a loopback web console as same-origin and try passwords. On a loopback address the console now answers only requests whose `Host` is `localhost`, a `127.x.x.x` address, or `[::1]`, and others get 421.

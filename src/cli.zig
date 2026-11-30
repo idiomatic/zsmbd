@@ -415,7 +415,7 @@ fn serve(c: *Cli) !void {
         \\  prefer --users FILE or --users -.
         \\
     , .{});
-    if (c.db.users_stdin) {
+    if (c.db.users_in == .stdin) {
         const text = try readStdin(c);
         defer freeSecret(c, text);
         spec.addText("stdin", text, false) catch |e| return badSpec("--users -", e);

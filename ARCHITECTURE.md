@@ -448,8 +448,9 @@ checked, so the CLI and the web API apply identical rules.
 - **Bootstrap.** When nobody can sign in to the web console, `serve` gives
   user `admin` (creating it if missing) a random 16-character web password
   from an unambiguous alphabet, and prints the password once to stderr. An
-  existing `admin` keeps its SMB password. When nothing can be stored (no
-  `--db`, or `--users -`) and no web login is given, the `admin` is an
+  existing `admin` keeps its SMB password. When users can't be stored
+  (`Db.users_in` is `.memory`, users in an in-memory database, or `.stdin`,
+  `--users -`) and no web login is given, the `admin` is an
   ephemeral login with a web password only, printed once and gone at exit
   (none is made if an ephemeral `admin` already exists).
 - **Login timing.** An unknown user name still costs one argon2id hash, so

@@ -317,7 +317,7 @@ test "users from stdin are the only users" {
     var db = try store.Db.open(testing.io, ":memory:");
     defer db.close();
     try db.putUser("old", .{ .set = @splat(1) }, .keep, 1);
-    db.users_stdin = true;
+    db.users_in = .stdin;
     var s: Spec = .init(testing.allocator);
     defer s.deinit();
     try s.addText("stdin", "art:" ++ hash_a ++ ":\n", false);
@@ -354,7 +354,7 @@ test "users from stdin are the only users" {
 test "in-memory mode makes an ephemeral admin unless the name is taken" {
     var db = try store.Db.open(testing.io, ":memory:");
     defer db.close();
-    db.ephemeral_only = true;
+    db.users_in = .memory;
     var s: Spec = .init(testing.allocator);
     defer s.deinit();
     try s.addLine("admin:" ++ hash_a ++ ":");
@@ -364,7 +364,7 @@ test "in-memory mode makes an ephemeral admin unless the name is taken" {
     try testing.expectEqual(null, try auth.bootstrap(testing.allocator, testing.io, &db, &pw));
     var db2 = try store.Db.open(testing.io, ":memory:");
     defer db2.close();
-    db2.ephemeral_only = true;
+    db2.users_in = .memory;
     const b = (try auth.bootstrap(testing.allocator, testing.io, &db2, &pw)).?;
     try testing.expect(b.ephemeral);
     try testing.expectEqual(@as(i64, 0), try db2.countWebUsers());

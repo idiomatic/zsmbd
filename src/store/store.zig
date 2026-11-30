@@ -28,6 +28,18 @@ pub const parseUsers = textusers.parseUsers;
 pub const UserRec = textusers.UserRec;
 pub const freeUserRec = textusers.freeUser;
 
+pub const UsersIn = enum {
+    /// An SQLite database file.
+    sqlite,
+    /// A users file (`--users FILE`).
+    file,
+    /// Stdin (`--users -`): none are stored; every user is ephemeral.
+    stdin,
+    /// An in-memory SQLite database (`--db none`, or no `--db`): what is
+    /// made ends with the run.
+    memory,
+};
+
 pub const Db = struct {
     /// Set when either part uses SQLite.
     sqlite: ?Sqlite = null,
@@ -37,10 +49,8 @@ pub const Db = struct {
     users: ?*textusers.Users = null,
     /// Shares and users given on the command line or stdin (null: none).
     ephemeral: ?*ephemeral.Ephemeral = null,
-    /// `--users -`: no users are stored; those on stdin are ephemeral.
-    users_stdin: bool = false,
-    /// No `--db`: the store is in memory and only ephemeral entries exist.
-    ephemeral_only: bool = false,
+    /// Where users live, which decides whether a new one outlasts the run.
+    users_in: UsersIn = .sqlite,
     mutex: Io.Mutex = .init,
     io: Io,
 
@@ -61,7 +71,7 @@ pub const Db = struct {
     };
 
     pub fn openAt(gpa: Allocator, io: Io, loc: Location) Error!Db {
-        var d: Db = .{ .io = io, .users_stdin = loc.users_stdin };
+        var d: Db = .{ .io = io, .users_in = if (loc.users_stdin) .stdin else if (loc.users != null) .file else .sqlite };
         errdefer d.close();
         // With `--users -` the users are ephemeral, so the layer holds them.
         if (loc.users_stdin) d.ephemeral = try ephemeral.Ephemeral.create(gpa);
@@ -166,7 +176,7 @@ pub const Db = struct {
         db.mutex.lockUncancelable(db.io);
         defer db.mutex.unlock(db.io);
         if (db.ephemeral) |e| if (e.findUser(name)) |u| return u.nt_hash;
-        if (db.users_stdin) return null;
+        if ((db.users_in == .stdin)) return null;
         if (db.users) |t| return t.ntHash(name);
         return db.sqlite.?.ntHash(name);
     }
@@ -179,7 +189,7 @@ pub const Db = struct {
             errdefer gpa.free(n);
             return .{ .name = n, .web_hash = try gpa.dupe(u8, u.web_hash), .has_smb = u.nt_hash != null };
         };
-        if (db.users_stdin) return null;
+        if ((db.users_in == .stdin)) return null;
         if (db.users) |t| return t.userAuth(gpa, name);
         return db.sqlite.?.userAuth(gpa, name);
     }
@@ -192,7 +202,7 @@ pub const Db = struct {
         db.mutex.lockUncancelable(db.io);
         defer db.mutex.unlock(db.io);
         if (db.ephemeral) |e| if (e.findUser(name)) |u| return e.changeUser(u, nt_hash, web_hash);
-        if (db.users_stdin) {
+        if ((db.users_in == .stdin)) {
             const e = db.ephemeral orelse return error.Store;
             return e.addUser(name, switch (nt_hash) {
                 .set => |h| h,
@@ -210,7 +220,7 @@ pub const Db = struct {
         db.mutex.lockUncancelable(db.io);
         defer db.mutex.unlock(db.io);
         if (db.ephemeral) |e| if (e.removeUser(name)) return true;
-        if (db.users_stdin) return false;
+        if ((db.users_in == .stdin)) return false;
         if (db.users) |t| return t.deleteUser(name);
         return db.sqlite.?.deleteUser(name);
     }
@@ -220,7 +230,7 @@ pub const Db = struct {
     pub fn countWebUsers(db: *Db) Error!i64 {
         db.mutex.lockUncancelable(db.io);
         defer db.mutex.unlock(db.io);
-        if (db.users_stdin) return 0;
+        if ((db.users_in == .stdin)) return 0;
         if (db.users) |t| return t.countWebUsers();
         return db.sqlite.?.countWebUsers();
     }
@@ -230,7 +240,7 @@ pub const Db = struct {
     pub fn listUsers(db: *Db, gpa: Allocator) Error![]User {
         db.mutex.lockUncancelable(db.io);
         defer db.mutex.unlock(db.io);
-        const stored: []User = if (db.users_stdin) try gpa.alloc(User, 0) else if (db.users) |t| try t.listUsers(gpa) else try db.sqlite.?.listUsers(gpa);
+        const stored: []User = if ((db.users_in == .stdin)) try gpa.alloc(User, 0) else if (db.users) |t| try t.listUsers(gpa) else try db.sqlite.?.listUsers(gpa);
         const e = db.ephemeral orelse return stored;
         var out: std.ArrayList(User) = .fromOwnedSlice(stored);
         errdefer {
@@ -259,7 +269,7 @@ pub const Db = struct {
     fn storedUser(db: *Db, gpa: Allocator, name: []const u8) Error!bool {
         db.mutex.lockUncancelable(db.io);
         defer db.mutex.unlock(db.io);
-        if (db.users_stdin) return false;
+        if ((db.users_in == .stdin)) return false;
         const u = (if (db.users) |t| try t.userAuth(gpa, name) else try db.sqlite.?.userAuth(gpa, name)) orelse return false;
         u.free(gpa);
         return true;

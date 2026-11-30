@@ -84,7 +84,10 @@ pub fn main(init: std.process.Init) !void {
         if (db_none) {
             loc.db = memory_db;
             memory_only = true;
-            std.log.info("--db none: the store is in memory, so only what this run creates exists", .{});
+            if (loc.config != null or loc.users != null)
+                std.log.info("--db none: what isn't in --config or --users is in memory, so it ends with this run", .{})
+            else
+                std.log.info("--db none: the store is in memory, so only what this run creates exists", .{});
         } else if (std.mem.eql(u8, args[i], "serve") and givesEphemeral(args[i + 1 ..], loc.users_stdin)) {
             loc.db = memory_db;
             memory_only = true;
@@ -113,7 +116,7 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(1);
     };
     defer if (!no_store) db.close();
-    if (!no_store) db.ephemeral_only = memory_only;
+    if (!no_store and memory_only and db.users_in == .sqlite) db.users_in = .memory;
 
     var c: cli.Cli = .{ .gpa = gpa, .io = io, .db = &db, .out = out, .args = args[i..], .control = control_path };
     cli.run(&c) catch |e| {

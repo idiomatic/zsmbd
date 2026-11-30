@@ -377,13 +377,17 @@ pub const Bootstrapped = struct {
 /// null when a web login exists, stored or ephemeral.
 pub fn bootstrap(gpa: Allocator, io: Io, db: *Db, pw_buf: *[16]u8) !?Bootstrapped {
     if (db.hasEphemeralWebLogin()) return null;
-    if (db.users_stdin or db.ephemeral_only) {
-        if (db.isEphemeralUser("admin")) return null;
-        const pw = randomPassword(io, pw_buf);
-        const phc = try hashPassword(gpa, io, pw);
-        defer gpa.free(phc);
-        try db.addEphemeralUser(gpa, "admin", null, phc);
-        return .{ .password = pw, .ephemeral = true };
+    switch (db.users_in) {
+        // Nothing made here would outlast the run, so `admin` is ephemeral.
+        .stdin, .memory => {
+            if (db.isEphemeralUser("admin")) return null;
+            const pw = randomPassword(io, pw_buf);
+            const phc = try hashPassword(gpa, io, pw);
+            defer gpa.free(phc);
+            try db.addEphemeralUser(gpa, "admin", null, phc);
+            return .{ .password = pw, .ephemeral = true };
+        },
+        .sqlite, .file => {},
     }
     if (try db.countWebUsers() > 0) return null;
     const pw = randomPassword(io, pw_buf);
@@ -560,4 +564,23 @@ test "a new user has no passwords" {
     try std.testing.expect(both.contains(.both_passwords) and both.contains(.same_password));
     try std.testing.expect(try canWebLogin(&db, "hal", "murderbot"));
     try std.testing.expectEqual(try crypto.ntHash(gpa, "murderbot"), (try db.ntHash("hal")).?);
+}
+
+test "bootstrap counts web logins in a users file, even beside an in-memory database" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &buf);
+    const path = try std.fmt.allocPrint(gpa, "{s}/users", .{buf[0..n]});
+    defer gpa.free(path);
+    // As `--db none --users FILE`, after main marks the database in memory.
+    var db = try Db.openAt(gpa, io, .{ .db = ":memory:", .users = path });
+    defer db.close();
+    try std.testing.expectEqual(db_mod.UsersIn.file, db.users_in);
+    try addUser(io, &db, "hal");
+    _ = try grantPasswords(gpa, io, &db, "hal", .{ .web = "perihelion-pw" });
+    var pw: [16]u8 = undefined;
+    try std.testing.expectEqual(null, try bootstrap(gpa, io, &db, &pw));
 }

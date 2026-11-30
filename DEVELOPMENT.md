@@ -104,10 +104,6 @@ group. Bugs marked "reproduced" were run; the rest were read from code.
 
 #### Bugs: host
 
-* **Medium, reproduced.** `--db none --users FILE serve --web` makes an
-  ephemeral `admin` though FILE has a web login: `ephemeral_only` is
-  set for any in-memory SQLite ([auth.zig](src/policy/auth.zig)
-  `bootstrap`).
 * **Low.** The users file loses hand comments on every rewrite, and a
   `;` line breaks it; AGENTS.md says both kinds are kept.
 * **Low.** "share [x] has no path" and one other textconf error lack
@@ -166,9 +162,9 @@ group. Bugs marked "reproduced" were run; the rest were read from code.
 * **Stringly typed:** `smbd_activity_json` (C hosts parse JSON to find
   connection IDs for `smbd_kick`); `Server.writeActivity` carries the
   web API's schema. Return an `Activity` snapshot; let `web/` serialize.
-* **Boolean blindness:** storage mode as `users_stdin` plus
-  `ephemeral_only` plus `Location.users` (the cause of the spurious
-  `admin`), and again in `main`; `--web`/`--both` compared as strings;
+* **Boolean blindness:** `Location.users` plus `users_stdin`, and
+  `db_given`, `db_none`, and `memory_only` in `main` (`Db.users_in` is
+  an enum now); `--web`/`--both` compared as strings;
   `shareCmd`'s `kick: bool`; event kinds as strings through `Host.log`
   and the C callback; `Negotiated.dialect` and `cipher` as `u16`s;
   `Watch` rows told apart by `tree_id == 0`; `sign`/`encrypt` bools
