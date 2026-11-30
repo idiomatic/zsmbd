@@ -261,6 +261,31 @@ pub fn rename(old: [:0]const u8, new: [:0]const u8) Error!void {
     try check(c.renameat(c.AT.FDCWD, old.ptr, c.AT.FDCWD, new.ptr));
 }
 
+/// `rename` that fails with `error.Exists` rather than replace `new`, even
+/// if `new` appears after the caller looked. A file system that can't do
+/// that atomically gets a plain rename.
+pub fn renameNew(old: [:0]const u8, new: [:0]const u8) Error!void {
+    if (is_linux) {
+        const linux = std.os.linux;
+        const rc = linux.renameat2(c.AT.FDCWD, old.ptr, c.AT.FDCWD, new.ptr, .{ .NOREPLACE = true });
+        switch (linux.errno(rc)) {
+            .SUCCESS => return,
+            .INVAL, .NOSYS => {},
+            else => |e| return mapErrno(@fromBackingInt(@intCast(@backingInt(e)))),
+        }
+    } else if (is_darwin) {
+        const RENAME_EXCL: c_uint = 0x4;
+        if (renamex_np(old.ptr, new.ptr, RENAME_EXCL) == 0) return;
+        switch (c.errno(@as(c_int, -1))) {
+            .OPNOTSUPP, .INVAL => {},
+            else => |e| return mapErrno(e),
+        }
+    }
+    return rename(old, new);
+}
+
+extern "c" fn renamex_np(from: [*:0]const u8, to: [*:0]const u8, flags: c_uint) c_int;
+
 /// Offsets and sizes come from clients; POSIX takes a signed 64-bit off_t.
 fn checkRange(off: u64, len: usize) Error!void {
     const max: u64 = std.math.maxInt(i64);
@@ -736,6 +761,25 @@ test "volume sizes are plausible" {
     const v = try volInfo(fd);
     try std.testing.expect(v.block_size >= 512 and v.block_size <= 1 << 20 and std.math.isPowerOfTwo(v.block_size));
     try std.testing.expect(v.total > 0 and v.free <= v.total and v.avail <= v.free);
+}
+
+test "renameNew never replaces" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(std.testing.io, &buf);
+    const gpa = std.testing.allocator;
+    const a = try std.fmt.allocPrintSentinel(gpa, "{s}/a", .{buf[0..n]}, 0);
+    defer gpa.free(a);
+    const b = try std.fmt.allocPrintSentinel(gpa, "{s}/b", .{buf[0..n]}, 0);
+    defer gpa.free(b);
+    const c2 = try std.fmt.allocPrintSentinel(gpa, "{s}/c", .{buf[0..n]}, 0);
+    defer gpa.free(c2);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a", .data = "a" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "b", .data = "b" });
+    try std.testing.expectError(error.Exists, renameNew(a, b));
+    try renameNew(a, c2);
+    try std.testing.expectError(error.NotFound, lstatPath(a));
 }
 
 test "underFold ignores case and needs a separator" {

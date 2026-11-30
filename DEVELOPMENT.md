@@ -39,8 +39,6 @@ group. Bugs marked "reproduced" were run; the rest were read from code.
   links or bind mounts shared between shares, a client acts on the
   other share's path (even a read-only one). Keep the path per open, or
   check it is under the tree's root.
-* **Low.** Rename reads `n.path` outside the server lock and uses it
-  inside ([files.zig](src/smb/files.zig) `rename`).
 * **Low.** User and workstation names from AUTHENTICATE reach the log
   raw (newlines, ANSI escapes); escape control characters in `logAt`.
 * **Low.** SMB logons are unthrottled, and an unknown user returns
@@ -112,16 +110,12 @@ group. Bugs marked "reproduced" were run; the rest were read from code.
   its latest opener's spelling, and `renameNodes` rewrites paths by exact
   prefix, so renaming `foo` leaves a node opened as `FOO/x` with a stale
   path; delete-pending `unlink`, `setTimesPath`, `chmodPath`, and
-  `statOpen` without a descriptor then use it. (Notifies and the
-  open-beneath check now ignore case.) Key on `(dev, ino)`, or
+  `statOpen` without a descriptor then use it. Likewise a rename updates
+  only the renaming handle's `rel_path`, so other handles on the node
+  (perhaps another connection's) report the old name. (Notifies and the
+  open-beneath check now ignore case, and pending notifies follow a
+  renamed directory.) Key on `(dev, ino)`, or
   canonicalize the spelling in `resolve`.
-* **Low.** Delete-on-close unlinks after the server lock drops, so a
-  CREATE in between opens a file about to vanish.
-* **Low.** A rename without replace uses `renameat`, overwriting a
-  target that appears after the check; use `RENAME_NOREPLACE` /
-  `RENAME_EXCL`.
-* **Low.** A rename updates only the renaming handle's `rel_path` and
-  not pending `Notify.dir_path`s.
 * **Low.** `..` of a directory reached through a symlink to the share
   root reports the share's parent.
 * **Suspicions.** A truncating CREATE of a read-only-attribute file

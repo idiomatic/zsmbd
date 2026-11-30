@@ -249,6 +249,19 @@ pub const Conn = struct {
         }
     }
 
+    /// Point pending notifies on `old`, or beneath it, at `new`. Called from
+    /// any thread; one whose new path can't be allocated keeps the old.
+    pub fn renameNotifies(c: *Conn, old: []const u8, new: []const u8) void {
+        c.notify_mutex.lockUncancelable(c.srv.io);
+        defer c.notify_mutex.unlock(c.srv.io);
+        for (c.notifies.items) |*n| {
+            if (!std.mem.eql(u8, n.dir_path, old) and !(std.mem.startsWith(u8, n.dir_path, old) and n.dir_path.len > old.len and n.dir_path[old.len] == '/')) continue;
+            const moved = std.fmt.allocPrintSentinel(c.gpa, "{s}{s}", .{ new, n.dir_path[old.len..] }, 0) catch continue;
+            c.gpa.free(n.dir_path);
+            n.dir_path = moved;
+        }
+    }
+
     /// Complete the notifies on a closed handle with STATUS_NOTIFY_CLEANUP.
     pub fn cleanupNotifies(c: *Conn, volatile_id: u64) void {
         c.finishNotifies(.{ .handle = volatile_id }, Status.notify_cleanup);
@@ -1428,6 +1441,23 @@ test "a compound's responses stop short of a frame's limit" {
     // Three 4 MiB reads fit; the rest of the chain fails.
     try testing.expectEqualSlices(u32, &.{ Status.success, Status.success, Status.success, Status.success, Status.insufficient_resources, Status.insufficient_resources }, &statuses);
     try testing.expect(out.len() <= 0xFFFFFF - transform_size);
+}
+
+test "pending notifies follow a renamed directory" {
+    var t: TestConn = undefined;
+    try t.init();
+    defer t.deinit();
+    const gpa = testing.allocator;
+    const base: Notify = .{ .async_id = 0, .msg_id = 9, .session_id = 7, .tree_id = 3, .volatile_id = 1, .dir_path = undefined, .watch_tree = false, .sign = false, .signing_key = @splat(0), .encrypt = false, .enc_key = @splat(0) };
+    for ([_][]const u8{ "/srv/a", "/srv/a/sub", "/srv/ab" }) |p| {
+        var n = base;
+        n.dir_path = try gpa.dupeSentinel(u8, p, 0);
+        _ = try t.conn.queueNotify(n);
+    }
+    t.conn.renameNotifies("/srv/a", "/srv/b");
+    try testing.expectEqualStrings("/srv/b", t.conn.notifies.items[0].dir_path);
+    try testing.expectEqualStrings("/srv/b/sub", t.conn.notifies.items[1].dir_path);
+    try testing.expectEqualStrings("/srv/ab", t.conn.notifies.items[2].dir_path);
 }
 
 test "a change completes a notify on any spelling of its directory" {

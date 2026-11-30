@@ -607,6 +607,23 @@ pub const Server = struct {
         }
     }
 
+    /// A directory moved from `old` to `new`: pending CHANGE_NOTIFYs on it
+    /// or beneath it, on every connection, follow it.
+    pub fn dirRenamed(srv: *Server, old: []const u8, new: []const u8) void {
+        srv.lock();
+        const conns = srv.gpa.dupe(*Conn, srv.conns.items) catch {
+            srv.unlock();
+            return;
+        };
+        for (conns) |c| c.ref();
+        srv.unlock();
+        defer {
+            for (conns) |c| c.unref();
+            srv.gpa.free(conns);
+        }
+        for (conns) |c| c.renameNotifies(old, new);
+    }
+
     /// Notify connections with CHANGE_NOTIFY requests pending on `dir_path`
     /// (an absolute host path) that its contents changed.
     pub fn dirChanged(srv: *Server, dir_path: []const u8, origin: *Conn) void {

@@ -598,6 +598,9 @@ pub fn closeOpen(conn: *Conn, o: *Open) void {
             if (n.opens.items.len == 0 and n.delete_pending) {
                 gone = gpa.dupeSentinel(u8, n.path, 0) catch null;
                 gone_dir = n.is_dir;
+                // Under the lock, so no CREATE finds the file between the
+                // node's end and the unlink (a syscall, not socket I/O).
+                if (gone) |p| vfs.unlink(p, gone_dir) catch {};
             } else if (o.bytes_written > 0) {
                 written = gpa.dupeSentinel(u8, n.path, 0) catch null;
             }
@@ -611,7 +614,6 @@ pub fn closeOpen(conn: *Conn, o: *Open) void {
         gpa.destroy(p);
     }
     if (gone) |p| {
-        vfs.unlink(p, gone_dir) catch {};
         srv.dirChanged(vfs.dirname(p), conn);
         gpa.free(p);
     }
@@ -1355,18 +1357,30 @@ fn rename(ctx: *Ctx, o: *Open, data: []const u8) !?u32 {
     {
         srv.lock();
         defer srv.unlock();
+        // Moved by another connection since `old_path` was read.
+        if (!std.mem.eql(u8, o.node.?.path, old_path)) return Status.access_denied;
         // A directory can't be renamed while anything beneath it is open.
         var it = srv.nodes.valueIterator();
         while (it.next()) |np| {
             const p = np.*.path;
             if (vfs.underFold(p, old_path)) return Status.access_denied;
         }
-        if (case_only) try renameCase(gpa, old_path, target, o.volatile_id) else try vfs.rename(old_path, target);
+        if (case_only)
+            try renameCase(gpa, old_path, target, o.volatile_id)
+        else if (res.info == null and !replace)
+            // The target was absent; one that appeared since stays.
+            vfs.renameNew(old_path, target) catch |e| switch (e) {
+                error.Exists => return Status.object_name_collision,
+                else => |x| return x,
+            }
+        else
+            try vfs.rename(old_path, target);
         srv.renameNodes(old_path, target);
     }
     const rel = try gpa.dupe(u8, new_rel);
     gpa.free(o.rel_path);
     o.rel_path = rel;
+    if (o.kind == .dir) srv.dirRenamed(old_path, target);
     parentChanged(ctx, old_path);
     if (!std.mem.eql(u8, vfs.dirname(old_path), vfs.dirname(target))) parentChanged(ctx, target);
     return null;
