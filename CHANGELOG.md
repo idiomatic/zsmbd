@@ -15,6 +15,7 @@ the version lives in `build.zig.zon`, and each release is tagged `vX.Y.Z`.
 - The web console's WebAssembly NT hasher is built ReleaseSafe (stripped, 11 KB instead of 6 KB), so a failed safety check traps instead of being undefined behavior; the page then drops it and has the server hash the password.
 
 ### Fixed
+- The web console's in-browser NT hasher copied a password over 1024 bytes past its input buffer, into the rest of the WebAssembly module's memory, before refusing it. It now checks the length first and leaves such a password to the server.
 - Turning on `signing_required` or `encrypt` left existing clients as they were: guests kept their shares, and unencrypted sessions kept working, until they reconnected. Now the change drops them (guests on shares for signing, every session for encryption), so each reconnects under the new setting.
 - A plain CANCEL naming an unknown session could end a CHANGE_NOTIFY requested sealed, SET_INFO's payload wasn't charged credits (MS-SMB2 3.3.5.2.5), and NTLM verification left the NT hash and its derived keys on the stack.
 - One host could take all 1024 connections. A single address may now hold at most 256.

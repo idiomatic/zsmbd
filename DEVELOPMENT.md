@@ -59,11 +59,6 @@ group. Bugs marked "reproduced" were run; the rest were read from code.
   and arenas; argv is masked after the store opens and, for
   `--web-user`, after an argon2 hash; Ctrl-C at the prompt leaves echo
   off; tokens use `io.random`, not `randomSecure`.
-* **Low.** The browser's NT hasher writes a password over 1024 bytes
-  past its buffer ([index.html](src/web/index.html) `ntHashWith`), then
-  falls back to server hashing while claiming otherwise.
-* **Low.** `umask(0o177)` around the socket's bind changes it for the
-  whole process ([control.zig](src/control/control.zig)).
 * **Info.** `x86_64_v2+aes+avx` releases SIGILL on AVX-less NAS CPUs
   (Goldmont); `--web 0.0.0.0` doesn't warn that it is plain HTTP.
 

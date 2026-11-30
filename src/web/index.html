@@ -133,8 +133,14 @@ function show(el, text, kind) {
 // the server hashes the password instead.
 let hasher = null;
 
+// A password longer than the module's 1024-byte input is hashed by the
+// server instead (null), as the result message then says.
 function ntHashWith(e, password) {
   const utf8 = new TextEncoder().encode(password);
+  if (utf8.length > 1024) {
+    utf8.fill(0);
+    return null;
+  }
   const mem = new Uint8Array(e.memory.buffer);
   const inPtr = e.input_ptr();
   mem.set(utf8, inPtr);
