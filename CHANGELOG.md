@@ -14,6 +14,7 @@ the version lives in `build.zig.zon`, and each release is tagged `vX.Y.Z`.
 - The web console's WebAssembly NT hasher is built ReleaseSafe (stripped, 11 KB instead of 6 KB), so a failed safety check traps instead of being undefined behavior; the page then drops it and has the server hash the password.
 
 ### Fixed
+- On Intel Macs, zsmbd called the legacy `fstatfs`, which fills a 32-bit layout that zsmbd read as the 64-bit one, so clients saw wrong free and total space. It now calls `fstatfs$INODE64`. Found by review; not seen on hardware.
 - libsmbd: a connection adopted (`smbd_adopt_fd`) while another thread called `smbd_stop` could start its task after `stop` returned, so `smbd_free` freed a server still in use. Registering and starting the task now happen under one lock.
 - `share add` of a name that already exists quietly replaced that share, making it writable, closed to guests, and without its comment. It now refuses, as `user add` does.
 - A compound's responses were buffered without limit: a frame of related 4 MiB READs could make the server hold over 100 GiB before failing to send it. Once the responses near the 16 MiB a frame can carry, the rest of the chain now fails with `STATUS_INSUFFICIENT_RESOURCES`.

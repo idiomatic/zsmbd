@@ -428,7 +428,13 @@ const StatfsDarwin = extern struct {
 
 const sys = struct {
     extern "c" fn fstatvfs(fd: c_int, buf: *StatvfsLinux) c_int;
-    extern "c" fn fstatfs(fd: c_int, buf: *StatfsDarwin) c_int;
+    /// On x86_64 the plain symbol fills the legacy 32-bit `struct statfs`;
+    /// the layout above is `fstatfs$INODE64`'s (aarch64 has only that one).
+    const fstatfs = if (builtin.cpu.arch == .x86_64) private.@"fstatfs$INODE64" else private.fstatfs;
+    const private = struct {
+        extern "c" fn @"fstatfs$INODE64"(fd: c_int, buf: *StatfsDarwin) c_int;
+        extern "c" fn fstatfs(fd: c_int, buf: *StatfsDarwin) c_int;
+    };
 };
 
 pub fn volInfo(fd: Fd) Error!VolInfo {
@@ -701,6 +707,20 @@ test "file IDs stay unique across nested mounts" {
     var d = b;
     d.ino = 35;
     try std.testing.expect(d.fileId(25) != b.fileId(25));
+}
+
+test "volume sizes are plausible" {
+    // A struct layout that doesn't match the call reads garbage here.
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const n = try tmp.dir.realPath(std.testing.io, &buf);
+    buf[n] = 0;
+    const fd = try openDir(buf[0..n :0]);
+    defer closeFd(fd);
+    const v = try volInfo(fd);
+    try std.testing.expect(v.block_size >= 512 and v.block_size <= 1 << 20 and std.math.isPowerOfTwo(v.block_size));
+    try std.testing.expect(v.total > 0 and v.free <= v.total and v.avail <= v.free);
 }
 
 test "wildcards" {
