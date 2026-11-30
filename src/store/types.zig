@@ -34,9 +34,13 @@ pub const Share = struct {
     ephemeral: bool = false,
 
     pub fn dupe(s: Share, gpa: Allocator) !Share {
+        const name = try gpa.dupe(u8, s.name);
+        errdefer gpa.free(name);
+        const path = try gpa.dupe(u8, s.path);
+        errdefer gpa.free(path);
         return .{
-            .name = try gpa.dupe(u8, s.name),
-            .path = try gpa.dupe(u8, s.path),
+            .name = name,
+            .path = path,
             .comment = try gpa.dupe(u8, s.comment),
             .read_only = s.read_only,
             .guest_ok = s.guest_ok,

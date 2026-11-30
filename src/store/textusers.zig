@@ -205,7 +205,8 @@ pub const Users = struct {
             for (out.items) |x| gpa.free(x.name);
             out.deinit(gpa);
         }
-        for (u.users.items) |x| try out.append(gpa, .{ .name = try gpa.dupe(u8, x.name), .has_smb = x.nt_hash != null, .has_web = x.web_hash.len > 0, .created = 0 });
+        try out.ensureUnusedCapacity(gpa, u.users.items.len);
+        for (u.users.items) |x| out.appendAssumeCapacity(.{ .name = try gpa.dupe(u8, x.name), .has_smb = x.nt_hash != null, .has_web = x.web_hash.len > 0, .created = 0 });
         std.mem.sort(User, out.items, {}, struct {
             fn lt(_: void, a: User, b: User) bool {
                 return std.ascii.lessThanIgnoreCase(a.name, b.name);

@@ -49,9 +49,6 @@ group. Bugs marked "reproduced" were run; the rest were read from code.
 
 #### Bugs: host
 
-* **Low.** Leaks on allocation failure: `Share.dupe`, and
-  `append(try dupe)` in [sqlite.zig](src/store/sqlite.zig) and
-  [textusers.zig](src/store/textusers.zig).
 #### Bugs: SMB
 
 * **Medium.** On case-insensitive host file systems a node's path keeps

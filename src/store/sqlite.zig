@@ -229,7 +229,9 @@ pub const Sqlite = struct {
             out.deinit(gpa);
         }
         while (try st.step()) {
-            try out.append(gpa, .{ .name = try gpa.dupe(u8, st.text(0)), .has_smb = st.int(1) != 0, .has_web = st.int(2) != 0, .created = st.int(3) });
+            // Room first, so a failed append can't strand the copy.
+            try out.ensureUnusedCapacity(gpa, 1);
+            out.appendAssumeCapacity(.{ .name = try gpa.dupe(u8, st.text(0)), .has_smb = st.int(1) != 0, .has_web = st.int(2) != 0, .created = st.int(3) });
         }
         return out.toOwnedSlice(gpa);
     }
@@ -246,7 +248,8 @@ pub const Sqlite = struct {
         }
         while (try st.step()) {
             const s: Share = .{ .name = st.text(0), .path = st.text(1), .comment = st.text(2), .read_only = st.int(3) != 0, .guest_ok = st.int(4) != 0 };
-            try out.append(gpa, try s.dupe(gpa));
+            try out.ensureUnusedCapacity(gpa, 1);
+            out.appendAssumeCapacity(try s.dupe(gpa));
         }
         return out.toOwnedSlice(gpa);
     }

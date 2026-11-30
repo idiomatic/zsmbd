@@ -136,7 +136,8 @@ pub const Conf = struct {
             for (out.items) |x| x.free(gpa);
             out.deinit(gpa);
         }
-        for (c.shares.items) |x| try out.append(gpa, try x.dupe(gpa));
+        try out.ensureUnusedCapacity(gpa, c.shares.items.len);
+        for (c.shares.items) |x| out.appendAssumeCapacity(try x.dupe(gpa));
         std.mem.sort(Share, out.items, {}, struct {
             fn lt(_: void, a: Share, b: Share) bool {
                 return std.ascii.lessThanIgnoreCase(a.name, b.name);
@@ -229,11 +230,14 @@ fn parseConf(gpa: Allocator, file: []const u8, text: []const u8, settings: *std.
             },
             .pair => |p| if (share) |sh| {
                 if (std.mem.eql(u8, p.key, "path")) {
+                    // Copy before freeing, so a failed copy leaves no freed slice.
+                    const v = try gpa.dupe(u8, p.value);
                     gpa.free(sh.path);
-                    sh.path = try gpa.dupe(u8, p.value);
+                    sh.path = v;
                 } else if (std.mem.eql(u8, p.key, "comment")) {
+                    const v = try gpa.dupe(u8, p.value);
                     gpa.free(sh.comment);
-                    sh.comment = try gpa.dupe(u8, p.value);
+                    sh.comment = v;
                 } else if (std.mem.eql(u8, p.key, "read_only") or std.mem.eql(u8, p.key, "guest_ok")) {
                     const v = parseBool(p.value) orelse return fail("{s}:{d}: {s} is yes or no", .{ file, n, p.key });
                     if (p.key[0] == 'r') sh.read_only = v else sh.guest_ok = v;
@@ -247,12 +251,14 @@ fn parseConf(gpa: Allocator, file: []const u8, text: []const u8, settings: *std.
                     if (std.mem.eql(u8, x.key, p.key)) break x;
                 } else null;
                 if (old) |x| {
+                    const v = try gpa.dupe(u8, p.value);
                     gpa.free(x.value);
-                    x.value = try gpa.dupe(u8, p.value);
+                    x.value = v;
                 } else {
+                    try settings.ensureUnusedCapacity(gpa, 1);
                     const k = try gpa.dupe(u8, p.key);
                     errdefer gpa.free(k);
-                    try settings.append(gpa, .{ .key = k, .value = try gpa.dupe(u8, p.value) });
+                    settings.appendAssumeCapacity(.{ .key = k, .value = try gpa.dupe(u8, p.value) });
                 }
             },
         }
@@ -574,4 +580,28 @@ test "errors name their line, and unknown settings are errors" {
     try parseConf(gpa, "c", "encrypt = on\n[data]\npath = /srv\nread_only = off\n", &p.settings, &p.shares);
     try testing.expectEqual(@as(?bool, true), parseBool(p.settings.items[0].value));
     try testing.expect(!p.shares.items[0].read_only);
+}
+
+test "parsing frees what it made at every allocation failure" {
+    const saved = std.testing.log_level;
+    std.testing.log_level = .err;
+    defer std.testing.log_level = saved;
+    try std.testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn parse(gpa: Allocator) !void {
+            var settings: std.ArrayList(Setting) = .empty;
+            var shares: std.ArrayList(Share) = .empty;
+            defer {
+                for (settings.items) |x| {
+                    gpa.free(x.key);
+                    gpa.free(x.value);
+                }
+                settings.deinit(gpa);
+                for (shares.items) |x| x.free(gpa);
+                shares.deinit(gpa);
+            }
+            try parseConf(gpa, "c", "workgroup = A\nworkgroup = B\n[data]\npath = /a\npath = /b\ncomment = x\ncomment = y\n", &settings, &shares);
+            const copy = try shares.items[0].dupe(gpa);
+            copy.free(gpa);
+        }
+    }.parse, .{});
 }
