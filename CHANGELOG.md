@@ -67,8 +67,8 @@ the version lives in `build.zig.zon`, and each release is tagged `vX.Y.Z`.
 - A rename with a nonzero `RootDirectory` fails with `STATUS_INVALID_PARAMETER` instead of ignoring it (MS-SMB2 3.3.5.21.1). Found by `zsmbt`.
 - A case-only rename (`name.txt` to `NAME.TXT`) on Linux, of a share on a case-insensitive file system, reported success and changed nothing; it now goes through a temporary name. Found by `zsmbt`.
 - CANCEL was ignored unless signed when the session signs, and unless it named the target's session; MS-SMB2 3.3.5.16 verifies only a CANCEL flagged signed and finds the target on the connection. A client whose CANCEL was ignored waited forever for the notify's final response, a suspect in macOS unmount hangs reported by Humboldt.
-- The `QFid` create context carried the raw inode, not the file ID of directory listings, so on a filesystem mounted inside a share (a child ZFS dataset) macOS could take two files for one and drop one. It now carries the same ID, with the share root's device as its volume ID. Reported by Humboldt.
-- A rename across filesystems inside a share failed with `STATUS_UNEXPECTED_IO_ERROR` (an I/O error on the Mac); it is now `STATUS_NOT_SAME_DEVICE`, which tells clients to copy instead. Reported by Humboldt.
+- The `QFid` create context carried the raw inode, not the file ID of directory listings, so on a file system mounted inside a share (a child ZFS dataset) macOS could take two files for one and drop one. It now carries the same ID, with the share root's device as its volume ID. Reported by Humboldt.
+- A rename across file systems inside a share failed with `STATUS_UNEXPECTED_IO_ERROR` (an I/O error on the Mac); it is now `STATUS_NOT_SAME_DEVICE`, which tells clients to copy instead. Reported by Humboldt.
 - A related CLOSE after a failed request in a compound (a name probe answered `STATUS_NO_SUCH_FILE`, a refused delete) closed the handle but reported the failure, so macOS closed it again and got `STATUS_FILE_CLOSED`: an extra round trip on each of the many lookups Finder makes. It now reports its own status, as Samba does. Found with macOS 27.2.
 - A CHANGE_NOTIFY completed while its frame was still being answered (by a later request in the same compound, or by another connection's change) could reach the client before its interim `STATUS_PENDING`. Completions now wait until the frame's responses are written.
 - `zig build test` printed the warnings that tests of bad input expect, under the build runner's misleading `failed command:` label, though every test passed; those tests now silence them.
@@ -77,7 +77,7 @@ the version lives in `build.zig.zon`, and each release is tagged `vX.Y.Z`.
 ## 0.2.2 (2026-11-11)
 
 ### Fixed
-- A filesystem mounted inside a share (such as a child ZFS dataset) could be missing from macOS directory listings: 64-bit file IDs were inode numbers alone, so its root collided with its parent's. IDs on other devices than the share root's are now a hash of device and inode with the top bit set; IDs on the root's device are unchanged.
+- A file system mounted inside a share (such as a child ZFS dataset) could be missing from macOS directory listings: 64-bit file IDs were inode numbers alone, so its root collided with its parent's. IDs on other devices than the share root's are now a hash of device and inode with the top bit set; IDs on the root's device are unchanged.
 
 ## 0.2.1 (2026-11-11)
 

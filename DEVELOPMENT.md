@@ -100,18 +100,6 @@ group. Bugs marked "reproduced" were run; the rest were read from code.
 
 #### Documents
 
-* ARCHITECTURE.md: control imports `store/` (§3 says std only);
-  "zsmbd is its one user" (Humboldt embeds libsmbd); `handshake.zig`
-  "not yet tried with real clients" and SECURITY.md "No real clients
-  yet" contradict §13; the web UI is said to lack the Shares panel it
-  has; plans ("Still to come" tabs, "Planned order of work", "the parts
-  still to be written") belong here, and the browser UI has no plan
-  here; §1's command-line summary and §2's command list are stale;
-  "None of these opens a store, without opening any store"; "Admins
-  have no SMB password" (pre-0.1.0 wording); §3's layout omits
-  `shared/fuzz.zig`, `wire_fuzz.zig`, `test/`, `docs/`, `.github/`;
-  the fuzz row omits the 5-hour cap; the CI row repeats a sentence and
-  omits zsmbt and releases; "filesystem" and "file system" mixed.
 * This file cites `7b0fd77`, which folding renamed `8d38c66`; "Access
   checks added for MS-SMB2" records built work (only the Windows
   recheck is open); the zsmbt table's `ioctl` suite has no work item.
@@ -125,6 +113,19 @@ group. Bugs marked "reproduced" were run; the rest were read from code.
   (82), SECURITY.md, CHANGELOG.md, and this file;
   [smbd.h](include/smbd.h) points at `src/smb/README.md`, which ships
   as the archive's root README.
+
+### Browser UI
+
+The web console has sign-in, the SMB password form, and the Shares panel
+(ARCHITECTURE.md section 8). Still to build:
+
+* Activity, polled every few seconds: connections with user, client
+  address, dialect, signing and encryption state, trees, and open
+  files; a kick button; the event log; and the counters.
+* Users: add, delete, and set or clear each password, with the
+  hygiene warnings.
+* Settings: the four, with their defaults and help.
+* Shares: add, rename, and delete.
 
 ### Interoperability
 

@@ -14,9 +14,9 @@ SQLite database file or, if preferred, in two plain-text files.
 
 This document describes how the pieces fit together: the process and thread
 model, each module's responsibility, the data that flows between them, and the
-security decisions behind them. It covers both what exists today and the parts
-still to be written; each section says which. The requirements themselves live
-in [AGENTS.md](AGENTS.md). Section references written as "MS-SMB2 x.y" are to
+security decisions behind them. It covers what exists; plans not yet built
+are in [DEVELOPMENT.md](DEVELOPMENT.md), and the requirements themselves in
+[AGENTS.md](AGENTS.md). Section references written as "MS-SMB2 x.y" are to
 Microsoft's SMB2/3 protocol specification.
 
 ---
@@ -25,7 +25,7 @@ Microsoft's SMB2/3 protocol specification.
 
 | Goal | Consequence for the design |
 |---|---|
-| Fewest configuration options | Every setting has a working default. No configuration file is needed. The command line takes only a store location (a database path, or a directory of plain-text files) and a web listen address. Four settings exist in total, edited from the web UI, the CLI, or the text file. |
+| Fewest configuration options | Every setting has a working default. No configuration file is needed. The command line takes where things are stored (a database, plain-text files for settings with shares and for users, or memory), listen addresses, the control socket's path, and `serve`'s ephemeral shares and logins. Four settings exist in total, edited from the web UI, the CLI, or the text file. |
 | SMB 3.1.1 as the minimum | No older dialect is negotiated, so there is one signing algorithm, one key derivation, and preauthentication integrity on every connection. Windows 10 and later, macOS, and Linux all speak it; Windows 8.1 and older, and embedded clients limited to 2.x or 3.0, cannot connect. SMB1 is never spoken. |
 | Modern clients | Signing is required by default because Windows 11 24H2 refuses unsigned sessions with non-domain servers. NTLMv2 is the only accepted authentication. |
 | Linux and macOS hosts | File access goes through a thin POSIX layer (`vfs.zig`) with small per-OS branches (`statx` on Linux, `statfs` layout on Darwin). |
@@ -100,12 +100,12 @@ take effect on the next restart, or on the next reload.
 ```
 build.zig            build, test, type-check, lib steps
 include/smbd.h       libsmbd's C header
-test/c/smoke.c       the C interface, end to end
 examples/            example --config and --users files
 src/
   main.zig           global flags, store, run a command
-  cli.zig            serve, user, share, get, set, hash;
-                     libsmbd's host over the store
+  cli.zig            serve, user, share, web, get, set,
+                     hash, help; libsmbd's host over
+                     the store
   smbd.zig           libsmbd's root: the public API of
                      smb/ (top level, so its module can
                      reach shared/)
@@ -119,6 +119,10 @@ src/
     crypto.zig       MD4, NT hash, RC4, AES-CCM, AES-GCM,
                      KDF, signatures, preauth hash
     timed.zig        socket reader and writer with timeouts
+    fuzz.zig         the fuzz harness (zig build test
+                     --fuzz)
+    wire_fuzz.zig    wire.zig's fuzz target, in libsmbd's
+                     test binary only
   store/
     store.zig        Db: a backend per part, one mutex
     types.zig        User, UserAuth, Share, Change, errors
@@ -155,7 +159,17 @@ src/
   web/
     server.zig       admin HTTP server and JSON API
     index.html       single-page UI via @embedFile
-                     (sign-in and SMB password form so far)
+                     (sign-in, SMB password, and Shares)
+test/
+  c/smoke.c          the C interface, end to end
+  interop/           Linux clients against a real zsmbd
+  torture/           zsmbt, the protocol test client
+docs/
+  specifications/    the specifications zsmbd follows
+  images/            figures for the README
+.github/
+  workflows/ci.yml   CI and releases
+  dist.sh, zig.sh    release archives; a pinned Zig
 ```
 
 ### Module dependencies
@@ -164,7 +178,7 @@ Each folder is a component, and dependencies point one way:
 
 ```
 main ──► cli ──┬──► web ──► policy ──► store ──► shared
-               ├──► control (std only)
+               ├──► control ──► store (for `Kick`)
                ├──► policy
                └──► smbd (smb/) ──► shared
 ```
@@ -176,8 +190,8 @@ main ──► cli ──┬──► web ──► policy ──► store ─�
   `smb/`.
 - `web/` uses `policy/` and `store/` and reaches the SMB side only through
   the `web.Live` hooks (section 8).
-- `control/` imports only `std` and `shared/fuzz.zig` (for its fuzz
-  target) and reaches the SMB side only through its `Hooks` (section 8,
+- `control/` imports `store/` (for `Kick`) and `shared/fuzz.zig` (for its
+  fuzz target) and reaches the SMB side only through its `Hooks` (section 8,
   "Control socket").
 - `smb/` is libsmbd (root `src/smbd.zig`, the `smbd` module of
   `build.zig`): it imports only `shared/` and knows nothing of the store,
@@ -390,7 +404,7 @@ backups than the configuration, which might be kept in version control.
   LOGIN` reads one password and prints a line with its SMB hash (the
   default), its web hash (`--web`), or both from that same password
   (`--both`, with the identical-passwords warning); without LOGIN, `zsmbd
-  hash` or `zsmbd hash --web` prints just the hash. None of these opens a store, without opening any store, so passwords can be
+  hash` or `zsmbd hash --web` prints just the hash. None of these opens a store, so passwords can be
   hashed on another machine and only hashes copied to the server. Both the
   command and the file writer format lines with `textusers.formatLine`. zsmbd
   rewrites it whole, with mode 0600, and warns when it is
@@ -864,7 +878,7 @@ response, and derives the session key and the SMB keys.
 - An empty user with empty responses is an anonymous (null) session. It may
   connect only to `IPC$` and to shares marked `guest_ok`, and it cannot sign,
   so it is refused when signing is required unless it touches only `IPC$`.
-- Admins have no SMB password and fail like unknown users.
+- Users without an SMB password fail like unknown users.
 - Every failure increments `logon_failures` and is logged with the
   connection and user name, but the response never says whether the user or
   the password was wrong. A failed exchange removes its session.
@@ -1044,7 +1058,7 @@ and NT (100-nanosecond intervals since 1601) in `proto.zig`. Attributes are
 derived: directory, read-only (no owner write bit), hidden (name starts with
 a dot), and archive or normal for regular files. A 64-bit file ID is the
 inode number on the share root's device (kept in the tree at tree connect);
-on a filesystem mounted inside the share, it is a fixed hash of device and
+on a file system mounted inside the share, it is a fixed hash of device and
 inode with the top bit set, so nested mounts (such as a child ZFS dataset,
 whose root has the same inode as its parent's) don't collide. The `QFid`
 create context carries the same ID, with the share root's device as its
@@ -1276,10 +1290,6 @@ A single page with no build step and no external assets. So far it has:
   apply to new connections, since each `Tree` copies the share's flags at
   TREE_CONNECT (section 8, "Coupling to the SMB side").
 
-Still to come: tabs for Activity (polled every few seconds; connections with user, client
-address, dialect, signing and encryption state, trees, and open files, plus a
-kick button, the event log, and counters), Users, and Settings, and adding,
-renaming, and deleting shares.
 Every mutating `fetch` sends `X-Zsmbd: 1`.
 
 ---
@@ -1397,7 +1407,8 @@ Supported build targets are macOS and Linux on x86_64 and aarch64.
   development machine.
 - CI (`.github/workflows/ci.yml`) builds and tests on Fedora and Alpine
   (x86_64 and aarch64) and macOS, runs the type checks, and fuzzes for 100K
-  runs per push and 20M weekly, keeping crashing inputs as artifacts. The
+  runs per push and up to 20M weekly (stopped after 5 hours, inside the job
+  limit), keeping crashing inputs as artifacts. The
   Linux jobs also run `test/interop/run.sh` in a privileged container.
 - Releases: a `vX.Y.Z` tag that passes those jobs is built (ReleaseSafe)
   on a runner of each platform's own: Fedora for x86_64 and aarch64 glibc,
@@ -1455,20 +1466,15 @@ Supported build targets are macOS and Linux on x86_64 and aarch64.
 | Admin JSON API | Written; exercised with curl. |
 | `nthash_wasm` | Written; unit-tested natively, and checked in a browser against server-side hashing. |
 | `smb/server.zig` | Written; exercised through the `files.zig` tests and a start-and-stop test over TCP. `serve` runs it through libsmbd's `start` and `wait`. |
-| libsmbd (`src/smbd.zig`, `smb/host.zig`) | Written: the `smbd` module, a `Host` interface, and `start`/`adopt`/`stop`/`wait`; zsmbd is its one user, checked with macOS `mount_smbfs`, the web console's activity view, and a control-socket kick. |
+| libsmbd (`src/smbd.zig`, `smb/host.zig`) | Written: the `smbd` module, a `Host` interface, and `start`/`adopt`/`stop`/`wait`; zsmbd and Humboldt (in its file system VMs) use it, checked with macOS `mount_smbfs`, the web console's activity view, and a control-socket kick. |
 | libsmbd C interface (`smbd_c.zig`, `include/smbd.h`) | Written; `test/c/smoke.c` runs it from C against the static library, and it was checked once by hand against the shared one. The header also compiles as C99 and C++17. A pluggable file system is proposed in [DEVELOPMENT.md](DEVELOPMENT.md). |
 | `smb/conn.zig` | `Conn` core and the request loop (framing, chains, credits, ECHO, LOGOFF, TREE_DISCONNECT, CANCEL, dispatch), signature verification, and decryption, unit-tested and fuzzed; tried with Linux clients (test/interop). |
-| `smb/handshake.zig` | NEGOTIATE, the SMB1 upgrade, SESSION_SETUP, and TREE_CONNECT, unit-tested (SESSION_SETUP against an in-test NTLMv2 client) and fuzzed; not yet tried with real clients. |
+| `smb/handshake.zig` | NEGOTIATE, the SMB1 upgrade, SESSION_SETUP, and TREE_CONNECT, unit-tested (SESSION_SETUP against an in-test NTLMv2 client) and fuzzed, and used by the real clients of the rows below. |
 | `smb/files.zig` | Written and unit-tested; tried with Linux, macOS, and Windows clients (rows below). |
 | macOS interop | macOS 15: keys and signatures verified independently from a capture. `smbutil view` lists shares through `srvsvc` on port 445; on any other port it fails ("Broken pipe", RPC error `0x16c9a042`) because macOS's RPC layer dials 445 for the pipe. macOS 27.2 (a terrarium VM, `serve --smb ADDR:4450`, signing required), with captures: `mount_smbfs` and Finder's Connect to Server (NetFS). Shell: list, `ls -l`, 20 MB reads and writes byte-identical, mkdir, append, rename (also case-only), case-insensitive lookup, refused rmdir of a non-empty directory, a 200-character name, `cp -R`, `ditto`, `rsync -a`, `rm -rf`, `cp -c`, `chmod 444` refusing writes, `flock`, a read-only share, and `df`. Finder: icon and list views of 200 files, delete, Duplicate, New Folder, Get Info, a 300-file copy with a tagged 30 MB file (identical, the tag kept in a `._` file), and eject. No `STATUS_ACCESS_DENIED` anywhere, so the access checks `zsmbt` found are safe for Finder. It found the related CLOSE after a failed request reporting failure while closing the handle (now fixed). Client-side oddities are in [DEVELOPMENT.md](DEVELOPMENT.md). |
 | Windows 11 interop | Tried by hand on build 26300 (arm64, a terrarium VM) against `serve --smb 0.0.0.0:4450`, mapped with `net use ... /TCPPORT:4450` or `New-SmbMapping -TcpPort` (a mapping belongs to one logon session). SMB 3.1.1 with signing, and with encryption after `set encrypt yes` and a restart (Windows reconnected by itself). PowerShell: list, read, write, append, mkdir, copy, rename (also case-only), 12 MB round trips with matching hashes, the read-only attribute, setting times, recursive delete, free space, a Unicode name, a dot-file shown hidden, and robocopy of 60 files whose second pass skips all. Explorer: browsing, a new folder, and a file made over another connection appearing at once (CHANGE_NOTIFY). Revocation: `share readonly` dropped the client, which came back read-only (writes and deletes refused), and clearing the user's SMB password in the console dropped it and refused its logon. SIGTERM with Windows connected stopped cleanly. No server errors. Not yet tried: guests (Windows refuses insecure guest logons by default), port 445, and Office-style locking. |
 | `web.Live` over `server.Server` | Written: activity, kick, and settings reload, with unit tests and a live run (a raw TCP client listed, kicked, and gone; a settings save reloaded), and a macOS `mount_smbfs` session and tree appeared and vanished on unmount. |
-| `web/index.html` | Sign-in and SMB password form; the rest is still to come. |
+| `web/index.html` | Sign-in, the SMB password form, and the Shares panel. |
 | Linux interop | `test/interop/run.sh` passes on Fedora and Alpine (aarch64, checked locally): `smbclient` and the kernel CIFS client, with signing, encryption, guests, and the control socket. It found, and now guards, two kernel-client bugs. |
 | `zsmbt` | `test/torture`: the client, runner, and the `negotiate`, `session`, `tcon`, `create`, `readwrite`, `dir`, `info`, `rename`, `lock`, `copychunk`, and `notify` suites (169 tests, passing on macOS, and on Fedora and Alpine, aarch64, checked locally); a changed server status fails the matching test. It found four departures from MS-SMB2, now fixed: listing and attribute queries through handles without the right access, short buffers for variable-size QUERY_INFO classes, and a rename's `RootDirectory` being ignored. On Linux it also found case-only renames doing nothing on a case-insensitive file system, now fixed. Its `notify` suite guards CANCEL, which ignored unsigned requests and those naming no session, leaving a client waiting forever (a suspect in macOS unmount hangs found by Humboldt). Raw mode, compounds and credits, encryption, and hostile input are still to come. |
-| CI | Build, unit tests, Linux type checks, a coverage-guided fuzz run, and the Linux interop tests, on Fedora and Alpine (x86_64 and aarch64) and macOS. The interop tests run there too. Windows is tried by hand (row above). |
-
-Planned order of work:
-
-1. Finish the browser UI (activity table, kick, shares, users,
-   settings); share changes for connected clients.
+| CI | Build, unit tests, `zsmbt`, Linux type checks, a coverage-guided fuzz run, and the Linux interop tests, on Fedora and Alpine (x86_64 and aarch64) and macOS; a `vX.Y.Z` tag also builds and publishes the release archives. Windows and macOS clients are tried by hand (rows above). |

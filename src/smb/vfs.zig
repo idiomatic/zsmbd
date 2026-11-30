@@ -110,7 +110,7 @@ pub const Info = struct {
     }
 
     /// The 64-bit SMB file ID: the inode number on the share root's
-    /// device (`root_dev`), and for a filesystem mounted inside the share,
+    /// device (`root_dev`), and for a file system mounted inside the share,
     /// a fixed hash of device and inode with the top bit set, so that IDs
     /// stay unique and stable across mounts.
     pub fn fileId(i: Info, root_dev: u64) u64 {
