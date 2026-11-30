@@ -24,6 +24,9 @@ const TestHost = @import("host.zig").TestHost;
 
 pub const max_io_size: u32 = 4 * 1024 * 1024;
 const max_frame: usize = max_io_size + 64 * 1024;
+/// A compound's responses go out in one frame of at most 16 MiB, so once
+/// they reach this, the rest of the chain fails rather than buffering more.
+const max_chain_reply: usize = 0xFFFFFF - transform_size - max_frame;
 
 pub const Session = struct {
     id: u64,
@@ -603,7 +606,9 @@ fn walkChain(c: *Conn, frame: []const u8, out: *Buf, enc_sid: ?u64) !bool {
 
         one.clear();
         try responseHeader(&one, msg, granted);
-        var res = if (cmd == .negotiate) blk: {
+        var res = if (out.len() >= max_chain_reply)
+            Result{ .status = Status.insufficient_resources, .session = chain.session }
+        else if (cmd == .negotiate) blk: {
             const n = try handshake.negotiate(c, msg, &one);
             break :blk Result{ .status = n.status, .disconnect = n.disconnect };
         } else handle(c, cmd, msg, &chain, &one) catch |e| Result{ .status = vfs.status(e), .session = chain.session };
@@ -1213,21 +1218,84 @@ test "a related CLOSE after a failure still closes the handle" {
     }
 }
 
-test "a notify completed in its own compound waits for the interim" {
-    var t: TestConn = undefined;
-    try t.init();
-    defer t.deinit();
-    const s = try t.addSession(false);
+/// Point tree 3 of a new session 7 at `tmp`.
+fn testShare(t: *TestConn, tmp: *testing.TmpDir) !void {
     const gpa = testing.allocator;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
+    const s = try t.addSession(false);
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const n = try tmp.dir.realPath(testing.io, &buf);
     const root = try gpa.dupeSentinel(u8, buf[0..n], 0);
+    errdefer gpa.free(root);
     const tree = try gpa.create(Tree);
     tree.* = .{ .id = 3, .session_id = 7, .share = try gpa.dupe(u8, "data"), .root = root, .dev = (try vfs.statPath(root)).dev, .ipc = false, .read_only = false, .connected_ms = 0 };
     freeTree(gpa, s.trees.get(3).?);
     try s.trees.put(gpa, 3, tree);
+}
+
+test "a compound's responses stop short of a frame's limit" {
+    var t: TestConn = undefined;
+    try t.init();
+    defer t.deinit();
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const big = try gpa.alloc(u8, max_io_size);
+    defer gpa.free(big);
+    @memset(big, 'x');
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "big", .data = big });
+    try testShare(&t, &tmp);
+    t.conn.credits.high = 1024;
+
+    var create: Buf = .init(gpa);
+    defer create.deinit();
+    try create.u16_(57);
+    try create.zeros(22);
+    try create.u32_(proto.Access.read_data);
+    try create.u32_(0);
+    try create.u32_(7);
+    try create.u32_(1); // open
+    try create.u32_(0);
+    try create.u16_(hdr + 56);
+    try create.u16_(@intCast(wire.utf16Len("big")));
+    try create.u32_(0);
+    try create.u32_(0);
+    _ = try create.utf16("big");
+    var read: [49]u8 = @splat(0);
+    wire.put16(&read, 0, 49);
+    wire.put32(&read, 4, max_io_size);
+    @memset(read[16..32], 0xFF);
+
+    var f: Buf = .init(gpa);
+    defer f.deinit();
+    var last: ?usize = null;
+    try chainAppend(&f, &last, .create, 0, create.items());
+    const charge = max_io_size / (64 * 1024);
+    for (0..5) |i| {
+        try chainAppend(&f, &last, .read, 1 + i * charge, &read);
+        wire.put16(f.items(), last.? + 6, charge);
+    }
+    var out: Buf = .init(gpa);
+    defer out.deinit();
+    _ = try processChain(t.conn, f.items(), &out);
+    var statuses: [6]u32 = undefined;
+    var at: usize = 0;
+    for (&statuses) |*st| {
+        st.* = statusAt(&out, at);
+        at += wire.get32(out.items(), at + 20);
+    }
+    // Three 4 MiB reads fit; the rest of the chain fails.
+    try testing.expectEqualSlices(u32, &.{ Status.success, Status.success, Status.success, Status.success, Status.insufficient_resources, Status.insufficient_resources }, &statuses);
+    try testing.expect(out.len() <= 0xFFFFFF - transform_size);
+}
+
+test "a notify completed in its own compound waits for the interim" {
+    var t: TestConn = undefined;
+    try t.init();
+    defer t.deinit();
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try testShare(&t, &tmp);
     t.conn.credits.high = 8;
 
     var create: Buf = .init(gpa);

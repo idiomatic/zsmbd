@@ -35,9 +35,6 @@ group. Bugs marked "reproduced" were run; the rest were read from code.
   completion from the changer's thread under the watcher's
   `write_mutex`, with no timeout. Hand completions to the owning
   connection; add write timeouts.
-* **Medium.** A compound's responses are unbounded: ~35k related 4 MiB
-  READs fit one frame ([conn.zig](src/smb/conn.zig) `walkChain`). Fail
-  the rest of the chain with `STATUS_INSUFFICIENT_RESOURCES` past 16 MiB.
 * **Medium.** No pre-authentication limits: no connection cap, no
   idle, handshake, read, or write timeouts; `readFrame` allocates the
   claimed length (up to 4 MiB) before the bytes arrive; in-progress

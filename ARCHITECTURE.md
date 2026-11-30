@@ -724,6 +724,9 @@ spent closes the connection, and a charge below one per 64 KiB of payload
 gets `STATUS_INVALID_PARAMETER`. CANCEL spends no ID.
 
 Compound chains: each message must be 8-byte aligned and inside the frame.
+The responses go out in one frame of at most 16 MiB, so once they come within
+one maximal response of that, the rest of the chain fails with
+`STATUS_INSUFFICIENT_RESOURCES` (as Windows does) rather than buffering more.
 A related request inherits the previous one's session, tree, and file ID; it
 is invalid first in a chain, and it fails with its predecessor's status. The
 exception is a CLOSE whose handle a CREATE in the chain opened: it closes
