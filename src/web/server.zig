@@ -23,6 +23,7 @@ const nthash_wasm = @import("nthash_wasm").bytes;
 const cookie_name = "zsmbd_session";
 const session_ttl_ms: i64 = 12 * 60 * 60 * 1000;
 const max_body = 64 * 1024;
+const max_conns = 64;
 
 /// Hooks into the running SMB server. The defaults report no activity, so the
 /// admin server works on its own (e.g. before the SMB side is wired up).
@@ -102,6 +103,12 @@ pub const Admin = struct {
     generation: std.atomic.Value(u32) = .init(0),
     /// The console listens on a loopback address, so requests must name it.
     loopback: std.atomic.Value(bool) = .init(false),
+    /// Open HTTP connections, each a thread; at most `max_conns`.
+    conns: std.atomic.Value(u32) = .init(0),
+    /// One sign-in at a time: each costs an argon2id hash (19 MiB), and a
+    /// failure's delay is served while holding it, so password guesses
+    /// can't run in parallel.
+    login_mutex: Io.Mutex = .init,
 
     fn nowMs(a: *Admin) i64 {
         return Io.Clock.real.now(a.io).toMilliseconds();
@@ -182,7 +189,13 @@ pub const Admin = struct {
                 stream.close(a.io);
                 return;
             }
+            if (a.conns.fetchAdd(1, .acq_rel) >= max_conns) {
+                _ = a.conns.fetchSub(1, .acq_rel);
+                stream.close(a.io);
+                continue;
+            }
             const t = std.Thread.spawn(.{}, connMain, .{ a, stream }) catch {
+                _ = a.conns.fetchSub(1, .acq_rel);
                 stream.close(a.io);
                 continue;
             };
@@ -191,6 +204,7 @@ pub const Admin = struct {
     }
 
     fn connMain(a: *Admin, stream: net.Stream) void {
+        defer _ = a.conns.fetchSub(1, .acq_rel);
         defer stream.close(a.io);
         var rbuf: [16 * 1024]u8 = undefined;
         var wbuf: [16 * 1024]u8 = undefined;
@@ -205,7 +219,8 @@ pub const Admin = struct {
                 std.log.warn("admin request failed: {s}", .{@errorName(e)});
                 return;
             };
-            if (!req.head.keep_alive) return;
+            // A response that left the body unread closes the connection.
+            if (!req.head.keep_alive or hs.reader.state != .ready) return;
         }
     }
 
@@ -378,10 +393,12 @@ pub const Admin = struct {
         const has_body = req.head.content_length != null or req.head.transfer_encoding == .chunked;
         if (method.requestHasBody() and has_body) {
             if (req.head.expect != null) return respondError(req, .expectation_failed, "expect not supported");
-            if ((req.head.content_length orelse 0) > max_body) return respondError(req, .payload_too_large, "body too large");
+            // Close after refusing a body rather than read it all to keep
+            // the connection alive.
+            if ((req.head.content_length orelse 0) > max_body) return respondErrorClose(req, .payload_too_large, "body too large");
             var bbuf: [4096]u8 = undefined;
             const br = req.readerExpectNone(&bbuf);
-            body = br.allocRemaining(arena, .limited(max_body)) catch return respondError(req, .bad_request, "cannot read body");
+            body = br.allocRemaining(arena, .limited(max_body)) catch return respondErrorClose(req, .bad_request, "cannot read body");
         }
 
         if (method == .POST and std.mem.eql(u8, path, "/api/login")) return a.login(req, arena, body);
@@ -419,11 +436,17 @@ pub const Admin = struct {
         const In = struct { user: []const u8, password: []const u8 };
         const in = std.json.parseFromSliceLeaky(In, arena, body, .{ .ignore_unknown_fields = true }) catch
             return respondError(req, .bad_request, "expected {\"user\",\"password\"}");
-        const name = try auth.checkWebLogin(a.gpa, a.io, a.db, in.user, in.password) orelse {
-            // Slow down password guessing.
-            a.io.sleep(.fromMilliseconds(750), .awake) catch {};
-            return respondError(req, .unauthorized, "wrong user name or password, or no web console access");
+        const checked = blk: {
+            a.login_mutex.lockUncancelable(a.io);
+            defer a.login_mutex.unlock(a.io);
+            const n = try auth.checkWebLogin(a.gpa, a.io, a.db, in.user, in.password);
+            // Slow down password guessing, for every connection at once.
+            if (n == null) a.io.sleep(.fromMilliseconds(750), .awake) catch {};
+            break :blk n;
         };
+        // Replies go out after the lock: a client that doesn't read them
+        // must not hold up everyone else's sign-in.
+        const name = checked orelse return respondError(req, .unauthorized, "wrong user name or password, or no web console access");
         defer a.gpa.free(name);
         const u = try a.db.userAuth(a.gpa, name) orelse return respondError(req, .unauthorized, "wrong user name or password, or no web console access");
         defer u.free(a.gpa);
@@ -616,11 +639,20 @@ fn loopbackHost(host: []const u8) bool {
 }
 
 fn respondError(req: *http.Server.Request, status: http.Status, msg: []const u8) !void {
+    return respondErrorKeep(req, status, msg, true);
+}
+
+/// An error after which the connection closes, leaving any body unread.
+fn respondErrorClose(req: *http.Server.Request, status: http.Status, msg: []const u8) !void {
+    return respondErrorKeep(req, status, msg, false);
+}
+
+fn respondErrorKeep(req: *http.Server.Request, status: http.Status, msg: []const u8, keep_alive: bool) !void {
     // Escaping grows a message at most sixfold; the cut keeps it in `buf`.
     var buf: [4096]u8 = undefined;
     var w: Io.Writer = .fixed(&buf);
     std.json.Stringify.value(.{ .@"error" = cutUtf8(msg, 512) }, .{}, &w) catch {};
-    return req.respond(w.buffered(), .{ .status = status, .extra_headers = &json_headers });
+    return req.respond(w.buffered(), .{ .status = status, .keep_alive = keep_alive, .extra_headers = &json_headers });
 }
 
 /// At most `max` bytes of `s`, cut between characters so the result stays

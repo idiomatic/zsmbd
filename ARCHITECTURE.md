@@ -454,7 +454,12 @@ checked, so the CLI and the web API apply identical rules.
   ephemeral login with a web password only, printed once and gone at exit
   (none is made if an ephemeral `admin` already exists).
 - **Login timing.** An unknown user name still costs one argon2id hash, so
-  response time does not reveal which names exist.
+  response time does not reveal which names exist. Web sign-ins run one at
+  a time, and a failure waits 750 ms before the next may start, so guesses
+  can't run in parallel and argon2id's 19 MiB is spent once at a time.
+- **Web connections.** At most 64 at once (each is a thread); more are
+  closed. A request whose body is refused (over 64 KiB, or unreadable)
+  closes its connection instead of reading the body to keep it open.
 
 ---
 

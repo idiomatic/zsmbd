@@ -73,12 +73,11 @@ group. Bugs marked "reproduced" were run; the rest were read from code.
 
 #### Security: host
 
-* **Medium.** The web console has no connection cap (a thread each), no
-  read timeout (slowloris), unlimited parallel argon2id (19 MiB each:
-  500 logins ≈ 9.5 GB), a login delay that only slows one connection,
-  and std's `discardBody` reading any oversized body. Cap connections,
-  time out reads, serialize argon2, back off failures globally, close
-  after an unread body.
+* **Medium.** The web console has no read timeout: 64 connections that
+  never finish a request lock it out (slowloris), and a stream of failed
+  sign-ins, served one at a time, delays a real one. Needs the console on
+  `std.Io` (see Design) or a raw `SO_RCVTIMEO` that `Io.Threaded`
+  tolerates.
 * **Medium.** Release supply chain: actions on tags, not SHAs
   (`mlugg/setup-zig@v2` builds the macOS archives); Zig downloaded with
   no signature or checksum check; `fedora:latest` and `alpine:latest`
@@ -100,8 +99,7 @@ group. Bugs marked "reproduced" were run; the rest were read from code.
 * **Low.** `umask(0o177)` around the socket's bind changes it for the
   whole process ([control.zig](src/control/control.zig)).
 * **Info.** `x86_64_v2+aes+avx` releases SIGILL on AVX-less NAS CPUs
-  (Goldmont); `--web 0.0.0.0` doesn't warn that it is plain HTTP;
-  [SECURITY.md](SECURITY.md) overstates the login delay.
+  (Goldmont); `--web 0.0.0.0` doesn't warn that it is plain HTTP.
 
 #### Bugs: host
 
