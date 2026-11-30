@@ -31,6 +31,9 @@ pub const UserRec = struct {
 pub const Users = struct {
     file: File,
     users: std.ArrayList(UserRec) = .empty,
+    /// The file as last read or written, so a rewrite keeps its comments,
+    /// blank lines, and order. Holds hashes: wiped when replaced.
+    text: []u8 = &.{},
 
     pub fn open(gpa: Allocator, io: Io, path: []const u8) Error!*Users {
         const u = try gpa.create(Users);
@@ -48,6 +51,7 @@ pub const Users = struct {
     pub fn close(u: *Users) void {
         const gpa = u.file.gpa;
         u.clear();
+        freeSecret(gpa, u.text);
         u.file.close();
         gpa.destroy(u);
     }
@@ -60,13 +64,15 @@ pub const Users = struct {
     fn refresh(u: *Users) Error!void {
         const gpa = u.file.gpa;
         const text = try u.file.changed() orelse return;
-        defer freeSecret(gpa, text);
         if (parseUsers(gpa, u.file.path, text)) |users| {
             u.clear();
             u.users = users;
+            freeSecret(gpa, u.text);
+            u.text = text;
             u.file.broken = false;
             if (u.file.stamp.exists) u.file.checkPrivate();
         } else |e| {
+            freeSecret(gpa, text);
             if (e == error.OutOfMemory) return e;
             u.file.broken = true;
         }
@@ -79,19 +85,46 @@ pub const Users = struct {
             std.crypto.secureZero(u8, out.items);
             out.deinit(gpa);
         }
-        try out.appendSlice(gpa,
+        // A new file gets a header; an existing one keeps its comments and
+        // blank lines, each user's line rewritten in place (or dropped if
+        // the user is gone), and new users at the end.
+        if (u.text.len == 0) try out.appendSlice(gpa,
             \\# zsmbd users, one per line: name:nt_hash:web_hash
             \\# A blank hash disables sign-in to SMB (nt_hash) or the web console (web_hash).
             \\# nt_hash is password-equivalent: keep this file private.
             \\# Use `zsmbd user` to change passwords.
             \\
         );
-        for (u.users.items) |x| {
-            const line = try formatLine(gpa, x.name, x.nt_hash, x.web_hash);
-            defer freeSecret(gpa, line);
-            try out.appendSlice(gpa, line);
+        const written = try gpa.alloc(bool, u.users.items.len);
+        defer gpa.free(written);
+        @memset(written, false);
+        var it = std.mem.splitScalar(u8, u.text, '\n');
+        while (it.next()) |raw| {
+            if (it.index == null and raw.len == 0) break; // after the last newline
+            const l = trim(raw);
+            if (l.len == 0 or l[0] == '#' or l[0] == ';') {
+                try out.appendSlice(gpa, raw);
+                try out.append(gpa, '\n');
+                continue;
+            }
+            const name = trim(l[0 .. std.mem.indexOfScalar(u8, l, ':') orelse l.len]);
+            const i = u.find(name) orelse continue;
+            if (written[i]) continue;
+            written[i] = true;
+            try u.appendLine(&out, u.users.items[i]);
         }
+        for (u.users.items, written) |x, w| if (!w) try u.appendLine(&out, x);
         try u.file.write(out.items, 0o600);
+        const copy = try gpa.dupe(u8, out.items);
+        freeSecret(gpa, u.text);
+        u.text = copy;
+    }
+
+    fn appendLine(u: *Users, out: *std.ArrayList(u8), x: UserRec) Error!void {
+        const gpa = u.file.gpa;
+        const line = try formatLine(gpa, x.name, x.nt_hash, x.web_hash);
+        defer freeSecret(gpa, line);
+        try out.appendSlice(gpa, line);
     }
 
     fn find(u: *Users, name: []const u8) ?usize {
@@ -210,7 +243,7 @@ pub fn parseUsers(gpa: Allocator, file: []const u8, text: []const u8) Error!std.
     while (it.next()) |raw| {
         n += 1;
         const l = trim(raw);
-        if (l.len == 0 or l[0] == '#') continue;
+        if (l.len == 0 or l[0] == '#' or l[0] == ';') continue;
         var f: [3][]const u8 = undefined;
         var fields = std.mem.splitScalar(u8, l, ':');
         for (&f) |*x| x.* = trim(fields.next() orelse return fail("{s}:{d}: expected name:nt_hash:web_hash", .{ file, n }));
@@ -320,4 +353,40 @@ test "a file that doesn't parse fails to open" {
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "users", .data = "hal:nothex:\n" });
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     try testing.expectError(error.Store, Users.open(testing.allocator, testing.io, try tmpPath(&tmp, &buf, "users")));
+}
+
+test "rewrites keep comments, blank lines, and order" {
+    // The test file is readable by others, which is logged as a warning.
+    const saved = std.testing.log_level;
+    std.testing.log_level = .err;
+    defer std.testing.log_level = saved;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "users", .data =
+        \\# the team
+        \\hal::
+        \\; old accounts
+        \\art::
+        \\
+        \\perihelion::
+        \\
+    });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const u = try Users.open(testing.allocator, testing.io, try tmpPath(&tmp, &buf, "users"));
+    defer u.close();
+    const h: [16]u8 = @splat(0xab);
+    try u.putUser("art", .{ .set = h }, .keep, 0);
+    try testing.expect(try u.deleteUser("perihelion"));
+    try u.putUser("skynet", .keep, .keep, 0);
+    const text = try readBack(&tmp, "users");
+    defer testing.allocator.free(text);
+    try testing.expectEqualStrings(
+        \\# the team
+        \\hal::
+        \\; old accounts
+        \\art:abababababababababababababababab:
+        \\
+        \\skynet::
+        \\
+    , text);
 }

@@ -49,8 +49,6 @@ group. Bugs marked "reproduced" were run; the rest were read from code.
 
 #### Bugs: host
 
-* **Low.** The users file loses hand comments on every rewrite, and a
-  `;` line breaks it; AGENTS.md says both kinds are kept.
 * **Low.** "share [x] has no path" and one other textconf error lack
   line numbers.
 * **Low.** Bootstrap discards the both-passwords warning, and can give
