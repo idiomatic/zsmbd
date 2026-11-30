@@ -485,6 +485,7 @@ fn serve(c: *Cli) !void {
             \\
             \\
         , .{ b.password, addr.? });
+        report(b.warnings);
     }
 
     const settings = try auth.serverSettings(c.gpa, c.db);
@@ -650,7 +651,13 @@ fn ctlWeb(ctx: ?*anyopaque, start: bool, arg: ?[]const u8, buf: []u8) control.Re
         return .{ .err = @errorName(e) };
     };
     const text = if (boot) |b|
-        std.fmt.bufPrint(buf, "web console on http://{f}/ ; no web login, so user admin got the web password {s} (shown once{s})", .{ addr, b.password, if (b.ephemeral) ", gone when zsmbd exits" else "" })
+        std.fmt.bufPrint(buf, "web console on http://{f}/ ; no web login, so user admin got the web password {s} (shown once{s}){s}{s}", .{
+            addr,
+            b.password,
+            if (b.ephemeral) ", gone when zsmbd exits" else "",
+            if (b.warnings.contains(.both_passwords)) "; warning: " else "",
+            if (b.warnings.contains(.both_passwords)) auth.Warning.both_passwords.text() else "",
+        })
     else
         std.fmt.bufPrint(buf, "web console on http://{f}/", .{addr});
     return .{ .text = text catch "web console started" };

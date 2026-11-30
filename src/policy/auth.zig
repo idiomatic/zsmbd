@@ -395,6 +395,9 @@ pub const Bootstrapped = struct {
     password: []const u8,
     /// The `admin` login lives in memory only and ends with the process.
     ephemeral: bool,
+    /// About the password just given (a stored `admin` that has an SMB
+    /// password now has both).
+    warnings: Warnings = .empty,
 };
 
 /// First-run setup: when nobody can sign in to the web console, give user
@@ -418,10 +421,14 @@ pub fn bootstrap(gpa: Allocator, io: Io, db: *Db, pw_buf: *[16]u8) !?Bootstrappe
         .sqlite, .file => {},
     }
     if (try db.countWebUsers() > 0) return null;
+    // An ephemeral `admin` (with no web password, or there would be a web
+    // login) hides the stored one, which a password would then not reach;
+    // the name is taken, as in memory.
+    if (db.isEphemeralUser("admin")) return null;
     const pw = try randomPassword(io, pw_buf);
     if (try db.userAuth(gpa, "admin")) |u| u.free(gpa) else try addUser(io, db, "admin");
-    _ = try grantPasswords(gpa, io, db, "admin", .{ .web = pw });
-    return .{ .password = pw, .ephemeral = false };
+    const warnings = try grantPasswords(gpa, io, db, "admin", .{ .web = pw });
+    return .{ .password = pw, .ephemeral = false, .warnings = warnings };
 }
 
 test "validation" {
@@ -630,4 +637,22 @@ test "settings: one list of names, empty means default, bad values refused" {
     // As a hand edit could leave it.
     try db.setSetting("server_name", "THIS-NAME-IS-TOO-LONG");
     try std.testing.expectError(error.InvalidSetting, serverSettings(gpa, &db));
+}
+
+test "bootstrap warns about both passwords, and leaves a hidden admin alone" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var pw: [16]u8 = undefined;
+    var db = try testDb();
+    defer db.close();
+    _ = try newUser(&db, "admin", .{ .smb = "smb-secret" });
+    const b = (try bootstrap(gpa, io, &db, &pw)).?;
+    try std.testing.expect(!b.ephemeral and b.warnings.contains(.both_passwords));
+
+    // An ephemeral, SMB-only admin hides the stored one.
+    var db2 = try testDb();
+    defer db2.close();
+    try db2.addEphemeralUser(gpa, "admin", @splat(1), "");
+    try std.testing.expectEqual(null, try bootstrap(gpa, io, &db2, &pw));
+    try std.testing.expectEqual(@as(i64, 0), try db2.countWebUsers());
 }

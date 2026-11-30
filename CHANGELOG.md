@@ -16,6 +16,7 @@ the version lives in `build.zig.zon`, and each release is tagged `vX.Y.Z`.
 - The web console's WebAssembly NT hasher is built ReleaseSafe (stripped, 11 KB instead of 6 KB), so a failed safety check traps instead of being undefined behavior; the page then drops it and has the server hash the password.
 
 ### Fixed
+- The first-run `admin` password skipped the both-passwords warning when the stored `admin` already had an SMB password, and an ephemeral SMB-only `admin` (hiding the stored one) could get the web password while `serve` said it was stored. The warning is printed now, and a hidden `admin` gets none, as in memory.
 - A web `PUT /api/users` that was refused (an SMB password given both as text and as a hash) could already have created the user or cleared a password. Everything it can refuse is now checked before the first change.
 - `set KEY VALUE extra`, `user list extra`, and `share list extra` ignored the extra argument; like other usage errors, they now print the synopsis and exit 2.
 - Settings parsing disagreed with itself: `read_only = on` worked but `encrypt = on` stopped `serve`; a misspelled setting in the config file was silently ignored; a hand-edited `server_name` skipped the checks `set` makes; `set server_name ""` (or `workgroup`) set an empty name instead of the default; and "share [x] has no path" named no line. Booleans now read one way everywhere (yes, true, on, 1, and their opposites), unknown settings are errors with their line number, settings from any source are checked, and an empty text setting means its default.
