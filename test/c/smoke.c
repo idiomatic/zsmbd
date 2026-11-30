@@ -153,6 +153,7 @@ int main(void) {
     char c;
     CHECK(read(fd, &c, 1) == 0); /* dropped */
     CHECK(read(pair[1], &c, 1) == 0);
+    CHECK(logged > 0); /* the host's log callback was called */
     CHECK(smbd_get_stats(srv, &st) == SMBD_OK);
     CHECK(st.connections_now == 0);
     CHECK(smbd_listen(srv, "127.0.0.1", 0) == SMBD_ESTOPPED);
@@ -167,7 +168,6 @@ int main(void) {
     CHECK(smbd_listen(srv, "127.0.0.1", 0) == SMBD_OK);
     smbd_free(srv);
 
-    (void)logged;
     if (failures) fprintf(stderr, "%d failure(s)\n", failures);
     return failures != 0;
 }

@@ -24,7 +24,7 @@ pub const tests = [_]h.Test{
     .{ .name = "rename.same-name", .spec = "MS-FSCC 2.4.42.2", .run = sameName },
     .{ .name = "rename.needs-delete", .spec = "MS-SMB2 3.3.5.21.1", .run = needsDelete },
     .{ .name = "rename.missing-parent", .spec = "MS-FSA 2.1.5.15.12", .run = missingParent },
-    .{ .name = "rename.invalid-name", .spec = "MS-FSCC 2.1.5.1", .run = invalidName },
+    .{ .name = "rename.invalid-name", .spec = "MS-FSCC 2.1.5.2", .run = invalidName },
     .{ .name = "rename.dot-dot", .spec = "MS-SMB2 3.3.5.21.1", .run = dotDot },
     .{ .name = "rename.root-directory", .spec = "MS-SMB2 3.3.5.21.1", .run = rootDirectory },
     .{ .name = "rename.short-buffer", .spec = "MS-SMB2 3.3.5.21.1", .run = shortBuffer },

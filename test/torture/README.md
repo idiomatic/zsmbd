@@ -13,7 +13,8 @@ zig-out/bin/zsmbt --server zig-out/bin/zsmbd
 zig-out/bin/zsmbt --target 10.0.0.5:445 --profile samba --user u%pw
 ```
 
-* `--server PATH` starts that `zsmbd` on a random loopback port with a
+* `--server PATH` starts that `zsmbd` on a loopback port it picks (read
+  back from its log, so no other server can answer instead) with a
   share and a user of its own (in `var/torture/`, removed afterward unless
   `--keep`), and judges it as profile `zsmbd`. Its log is printed after a
   failure.
@@ -25,7 +26,7 @@ zig-out/bin/zsmbt --target 10.0.0.5:445 --profile samba --user u%pw
   own (no older dialect, AES-CMAC only, signing required) skips under the
   others.
 * `-f PATTERN` selects tests (`*` and `?`; a bare suite name matches its
-  tests), `--list` lists them, `--timeout` bounds each read, `-v` shows the
+  tests; one that matches none is a usage error), `--list` lists them, `--timeout` bounds each read, `-v` shows the
   frames of passing tests.
 
 Output is `PASS`, `FAIL`, or `SKIP` per test, then a summary. A failure

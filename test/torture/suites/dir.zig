@@ -15,7 +15,7 @@ const QF = proto.QueryDirFlags;
 pub const tests = [_]h.Test{
     .{ .name = "dir.list", .spec = "MS-SMB2 3.3.5.18", .run = list },
     .{ .name = "dir.classes", .spec = "MS-FSCC 2.4", .run = classes },
-    .{ .name = "dir.entry-fields", .spec = "MS-FSCC 2.4.17", .run = entryFields },
+    .{ .name = "dir.entry-fields", .spec = "MS-FSCC 2.4.22", .run = entryFields },
     .{ .name = "dir.wildcards", .spec = "MS-FSA 2.1.4.4", .run = wildcards },
     .{ .name = "dir.dos-wildcards", .spec = "MS-FSA 2.1.4.4", .run = dosWildcards },
     .{ .name = "dir.no-match", .spec = "MS-SMB2 3.3.5.18", .run = noMatch },
@@ -101,6 +101,13 @@ fn entryFields(t: *T) !void {
     try populate(sh);
     for ([_]u8{ Info.directory, Info.full_directory, Info.both_directory, Info.id_both_directory, Info.id_full_directory }) |class| {
         const entries = try sh.list("", .{ .class = class });
+        // Every expected entry must be there, or the checks below pass on
+        // an empty listing.
+        for ([_][]const u8{ ".", "a.txt", "b.txt", "c.dat", "sub" }) |want| {
+            for (entries) |e| {
+                if (std.mem.eql(u8, e.name, want)) break;
+            } else return t.fail("class {d}: no entry {s}", .{ class, want });
+        }
         for (entries) |e| {
             const want_eof: u64 = if (std.mem.eql(u8, e.name, "a.txt")) 1 else if (std.mem.eql(u8, e.name, "b.txt")) 2 else if (std.mem.eql(u8, e.name, "c.dat")) 3 else continue;
             if (e.eof != want_eof) return t.fail("class {d}, {s}: EndOfFile {d}, want {d}", .{ class, e.name, e.eof, want_eof });

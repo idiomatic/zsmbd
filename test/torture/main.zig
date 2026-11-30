@@ -158,7 +158,6 @@ const Fixture = struct {
         var rnd: [8]u8 = undefined;
         io.random(&rnd);
         const id = std.fmt.bytesToHex(rnd[0..4].*, .lower);
-        const port: u16 = 20000 + std.mem.readInt(u16, rnd[4..6], .little) % 40000;
         const password = try std.fmt.allocPrint(gpa, "{x}", .{std.mem.readInt(u64, &rnd, .little)});
         errdefer gpa.free(password);
         const dir = try std.fmt.allocPrint(gpa, "var/torture/{s}", .{id});
@@ -174,8 +173,9 @@ const Fixture = struct {
         const log_file = try Io.Dir.cwd().createFile(io, log, .{});
         defer log_file.close(io);
 
-        const listen = try std.fmt.allocPrint(gpa, "127.0.0.1:{d}", .{port});
-        defer gpa.free(listen);
+        // Port 0: the server picks a free one and logs it, so a server
+        // already on some port can't be mistaken for this one.
+        const listen = "127.0.0.1:0";
         const share_arg = try std.fmt.allocPrint(gpa, "data:{s}", .{share_dir});
         defer gpa.free(share_arg);
         const share2_arg = try std.fmt.allocPrint(gpa, "data2:{s}", .{share2_dir});
@@ -190,18 +190,21 @@ const Fixture = struct {
         });
         errdefer child.kill(io);
 
-        const addr = try net.IpAddress.parse("127.0.0.1", port);
-        // Wait for the listener.
+        // Wait for its log to say where it listens.
+        const marker = "SMB on 127.0.0.1:";
         var tries: u32 = 0;
-        while (true) : (tries += 1) {
-            if (addr.connect(io, .{ .mode = .stream })) |s| {
-                s.close(io);
-                break;
-            } else |_| {
-                if (tries >= 100) return error.ServerDidNotStart;
-                try io.sleep(Io.Duration.fromMilliseconds(50), .awake);
+        const port: u16 = while (true) : (tries += 1) {
+            const text = Io.Dir.cwd().readFileAlloc(io, log, gpa, .limited(1 << 16)) catch "";
+            defer if (text.len > 0) gpa.free(text);
+            if (std.mem.indexOf(u8, text, marker)) |i| {
+                const rest = text[i + marker.len ..];
+                const end = std.mem.indexOfNone(u8, rest, "0123456789") orelse rest.len;
+                break std.fmt.parseInt(u16, rest[0..end], 10) catch return error.ServerDidNotStart;
             }
-        }
+            if (tries >= 100) return error.ServerDidNotStart;
+            try io.sleep(Io.Duration.fromMilliseconds(50), .awake);
+        };
+        const addr = try net.IpAddress.parse("127.0.0.1", port);
         return .{ .child = child, .dir = dir, .log = log, .password = password, .addr = addr };
     }
 
@@ -293,6 +296,12 @@ fn run(init: std.process.Init) !u8 {
             try out.flush();
         }
     };
+    // A filter that matches nothing is a mistake, not a pass.
+    if (pass + failed + skipped == 0) {
+        try out.flush();
+        std.debug.print("zsmbt: no test matches -f {s}\n", .{o.filter.?});
+        std.process.exit(2);
+    }
     try out.print("\n{d} passed, {d} failed, {d} skipped\n", .{ pass, failed, skipped });
 
     if (failed > 0) {

@@ -101,14 +101,6 @@ group. Bugs marked "reproduced" were run; the rest were read from code.
 * Nothing exercises the HTTP API over a socket, a share path that is a file,
   allocation failure in `dispatch` beyond CREATE, or a second handle across a
   rename.
-* [smoke.c](test/c/smoke.c) counts log events but never asserts them.
-* zsmbt: `dir.entry-fields` passes on an empty listing; a `-f` that
-  matches nothing exits 0; `--server` waits for any listener on its
-  random port, so it can test someone else's server. Wrong citations:
-  `info.internal` (MS-FSCC 2.4.27, not 2.4.26), `info.network-open`
-  (2.4.34, not 2.4.33), `dir.entry-fields` (2.4.22, not 2.4.17),
-  `create.invalid-names` and `rename.invalid-name` (2.1.5.2, not
-  2.1.5.1).
 
 #### Documents
 

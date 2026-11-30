@@ -25,7 +25,7 @@ pub const tests = [_]h.Test{
     .{ .name = "create.both-kind-options", .spec = "MS-SMB2 3.3.5.9", .run = bothKindOptions },
     .{ .name = "create.case-insensitive", .spec = "MS-SMB2 3.3.5.9", .run = caseInsensitive },
     .{ .name = "create.unicode-name", .spec = "MS-SMB2 3.3.5.9", .run = unicodeName },
-    .{ .name = "create.invalid-names", .spec = "MS-FSCC 2.1.5.1", .run = invalidNames },
+    .{ .name = "create.invalid-names", .spec = "MS-FSCC 2.1.5.2", .run = invalidNames },
     .{ .name = "create.dot-dot", .spec = "MS-SMB2 3.3.5.9", .run = dotDot },
     .{ .name = "create.stream-name", .spec = "MS-SMB2 3.3.5.9", .run = streamName },
     .{ .name = "create.share-modes", .spec = "MS-SMB2 3.3.5.9", .run = shareModes },
