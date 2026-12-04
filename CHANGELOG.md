@@ -3,6 +3,25 @@
 All notable changes to zsmbd. Versions follow [Semantic Versioning](https://semver.org/);
 the version lives in [build.zig.zon](build.zig.zon), and each release is tagged `vX.Y.Z`.
 
+## Unreleased
+
+### Changed
+- zsmbd is simpler, and several features are gone; the list below says what to do instead. zsmbd now needs no library beyond libc, so a musl build is fully static.
+- The web console signs in with a token, as Jupyter does, instead of web passwords. Each start of the console makes a new one. `serve --web` prints a sign-in link (`http://ADDR/#token=TOKEN`), and `zsmbd web start` prints it again while the console runs. `web stop` ends the token and every session.
+- Ephemeral entries (`serve --share`, `--users -`) can't be changed or deleted, the web console included, and one that takes a stored entry's name is refused at startup (`serve` exits 1).
+- The web console's SMB password form sends the password to the server, which hashes it.
+- `user list` prints `password` or `no password` for each user.
+
+### Removed
+- SQLite and `--db`. Settings and shares live in `--config FILE`, and users in `--users FILE`; `serve` keeps a part with no file in memory. To move a 0.3 database to files, with the `sqlite3` tool:
+  - users: `sqlite3 -list -noheader z.db "select name||':'||lower(hex(nt_hash)) from users" > users`, then `chmod 600 users`;
+  - settings: `sqlite3 -list -noheader z.db "select key||' = '||value from settings" > zsmbd.conf`;
+  - shares: `sqlite3 -list -noheader z.db "select '['||name||']'||char(10)||'path = '||path||char(10)||'comment = '||comment||char(10)||'read_only = '||read_only||char(10)||'guest_ok = '||guest_ok||char(10) from shares" >> zsmbd.conf`.
+- Web passwords: `user passwd --web` and `--both`, `user nopasswd --web` and `--both`, `hash --web` and `--both`, the both-passwords and same-password warnings, and the first-run `admin` user. Users files keep working: a third field (the web password hash) is read and dropped at the next rewrite.
+- `serve --user`, `--smb-user`, and `--web-user`, and their masking in argv: no secret goes on a command line. Give logins in `--users FILE`, or as `name:nt_hash` lines on stdin with `--users -` (`zsmbd hash LOGIN` makes one).
+- `share readwrite --kick` and `share guest --kick`, the control socket's `share-kick`, and the console's offer to disconnect clients after a relaxing change; clients pick up a relaxing change when they reconnect. libsmbd's kicks (`SMBD_KICK_*`) are unchanged.
+- The password strength meter, in the CLI and the console, and the console's WebAssembly NT hasher.
+
 ## 0.3.0 (2026-11-30)
 
 ### Added

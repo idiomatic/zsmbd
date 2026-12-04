@@ -1,6 +1,6 @@
-//! A plain-text file that zsmbd keeps in place of a SQLite table and that
-//! may also be edited by hand: change detection, reading, and atomic
-//! replacement. Shared by textconf.zig and textusers.zig.
+//! A plain-text file that zsmbd keeps and that may also be edited by hand:
+//! change detection, reading, and atomic replacement. Shared by
+//! textconf.zig and textusers.zig.
 
 const std = @import("std");
 const Io = std.Io;

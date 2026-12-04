@@ -1,12 +1,20 @@
-//! Records shared by every store backend and its callers.
+//! Records shared by the store's parts and their callers.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
-pub const Error = error{ Sqlite, Store, OutOfMemory };
+pub const Error = error{
+    /// A file couldn't be read, parsed, or written (logged where it happened).
+    Store,
+    /// The entry was given to `serve` (command line or stdin) and can't change.
+    Ephemeral,
+    /// Users come from stdin (`--users -`), so none can be added or changed.
+    NoUserStore,
+    /// An ephemeral entry would hide a stored one of the same name.
+    NameTaken,
+    OutOfMemory,
+};
 
-/// Which clients a relaxing share change also drops, once: those that
-/// connected under the stricter rules and still act on them. Never stored.
 /// The names of the server settings, the vocabulary of every store; what
 /// each means is policy's (`auth.settings`).
 pub const setting_keys = [_][]const u8{
@@ -16,21 +24,13 @@ pub const setting_keys = [_][]const u8{
     "encrypt",
 };
 
-pub const Kick = enum {
-    none,
-    /// Trees opened read-only on a share now writable.
-    writable,
-    /// Connections with an anonymous session, on a share now open to guests.
-    guests,
-};
-
 pub const Share = struct {
     name: []const u8,
     path: []const u8,
     comment: []const u8 = "",
     read_only: bool = false,
     guest_ok: bool = false,
-    /// Given on the command line; kept in memory only.
+    /// Given to `serve` on its command line; in memory only, and unchangeable.
     ephemeral: bool = false,
 
     pub fn dupe(s: Share, gpa: Allocator) !Share {
@@ -54,32 +54,18 @@ pub const Share = struct {
     }
 };
 
-/// How `putUser` treats one stored password hash.
+/// How `putUser` treats the stored NT hash.
 pub fn Change(comptime T: type) type {
     return union(enum) { keep, clear, set: T };
 }
 
-/// A user signs in to SMB with an SMB password and to the web console with a
-/// web password; a user may have either, both, or neither.
+/// A user signs in to SMB with a password, stored as its NT hash; a user
+/// without one can't sign in.
 pub const User = struct {
     name: []const u8,
-    has_smb: bool,
-    has_web: bool,
-    created: i64,
-    /// Given on the command line or stdin; kept in memory only.
+    has_password: bool,
+    /// Given to `serve` on stdin; in memory only, and unchangeable.
     ephemeral: bool = false,
-};
-
-pub const UserAuth = struct {
-    name: []u8,
-    /// argon2id PHC string; empty when the user has no web password.
-    web_hash: []u8,
-    has_smb: bool,
-
-    pub fn free(u: UserAuth, gpa: Allocator) void {
-        gpa.free(u.name);
-        gpa.free(u.web_hash);
-    }
 };
 
 pub fn freeShares(gpa: Allocator, shares: []Share) void {
@@ -90,4 +76,13 @@ pub fn freeShares(gpa: Allocator, shares: []Share) void {
 pub fn freeUsers(gpa: Allocator, users: []User) void {
     for (users) |u| gpa.free(u.name);
     gpa.free(users);
+}
+
+/// `items` sorted by name, ignoring ASCII case.
+pub fn sortByName(comptime T: type, items: []T) void {
+    std.mem.sort(T, items, {}, struct {
+        fn lt(_: void, a: T, b: T) bool {
+            return std.ascii.lessThanIgnoreCase(a.name, b.name);
+        }
+    }.lt);
 }

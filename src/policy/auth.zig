@@ -1,28 +1,12 @@
 //! User/share management shared by the CLI and the admin web server:
-//! password hashing, input validation and first-run bootstrap.
+//! input validation, settings, and SMB passwords.
 
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
-const argon2 = std.crypto.pwhash.argon2;
 const db_mod = @import("../store/store.zig");
 const Db = db_mod.Db;
 const crypto = @import("../shared/crypto.zig");
-const strength = @import("strength.zig");
-
-/// OWASP-recommended argon2id baseline: t=2, m=19 MiB, p=1.
-const argon_params = argon2.Params.fromLimits(2, 19 * 1024 * 1024);
-
-pub fn hashPassword(gpa: Allocator, io: Io, password: []const u8) ![]u8 {
-    var buf: [128]u8 = undefined;
-    const s = try argon2.strHash(password, .{ .allocator = gpa, .params = argon_params, .mode = .argon2id }, &buf, io);
-    return gpa.dupe(u8, s);
-}
-
-pub fn verifyPassword(gpa: Allocator, io: Io, phc: []const u8, password: []const u8) bool {
-    argon2.strVerify(phc, password, .{ .allocator = gpa }, io) catch return false;
-    return true;
-}
 
 pub const ValidationError = error{
     InvalidUserName,
@@ -47,17 +31,18 @@ pub fn describe(err: anyerror) []const u8 {
         error.InvalidPath => "the share path may not contain control characters or end with a space",
         error.InvalidComment => "share comments are at most 256 characters, without control characters",
         error.InvalidSetting => "unknown setting or invalid value",
-        error.InvalidPassword => "give the SMB password either as a password or as a 32-digit hex NT hash, not both",
         error.InvalidNtHash => "an NT hash is 32 hexadecimal digits",
         error.NotFound => "not found",
         error.Store => "a configuration or users file has errors (see above)",
-        error.WebOff => "web passwords need the web console: add --web PORT",
+        error.Ephemeral => "it was given to serve (--share or --users -), so it can't change until serve restarts",
+        error.NoUserStore => "users come from stdin (--users -), so none can be added or changed",
+        error.NameTaken => "a stored entry has that name",
         error.InvalidShareSpec => "expected NAME:PATH[:OPTIONS[:TEXT]]",
         error.InvalidOption => "share options are ro, rw, guest, and noguest, separated by commas",
-        error.InvalidLogin => "expected LOGIN:NT_HASH:WEB_HASH, or LOGIN:PASSWORD",
-        error.DuplicateLogin => "a login may be given once for SMB and once for the web console",
+        error.InvalidLogin => "expected users-file lines, name:nt_hash",
+        error.DuplicateLogin => "a login may be given once",
         error.DuplicateShare => "a share name may be given once",
-        error.UserExists => "user exists; set its passwords with `user passwd [--web]`",
+        error.UserExists => "user exists; set its password with `user passwd`",
         error.ShareExists => "share exists; change it with `share comment`, `readonly`, `readwrite`, `guest`, or `noguest`, or `share del` it first",
         else => @errorName(err),
     };
@@ -84,7 +69,7 @@ pub fn validateUserName(name: []const u8) ValidationError!void {
     if (spaceAtEdge(name) or name[0] == '#' or name[0] == ';') return error.InvalidUserName;
 }
 
-/// Strength is reported (see `Warning.weak_smb`), never enforced.
+/// Only an empty password is refused; strength is the user's call.
 pub fn validatePassword(pw: []const u8) ValidationError!void {
     if (pw.len == 0) return error.EmptyPassword;
 }
@@ -218,217 +203,30 @@ fn defaultServerName(gpa: Allocator) ![]u8 {
 
 // ---------------------------------------------------------------- users
 
-pub fn nowSeconds(io: Io) i64 {
-    return Io.Clock.real.now(io).toSeconds();
-}
-
-/// What a user may sign in to, as `user list` and the web API show it, named
-/// like the `user passwd` flags: "smb", "web", "both", or "none".
-pub fn accessName(has_smb: bool, has_web: bool) []const u8 {
-    if (has_smb and has_web) return "both";
-    if (has_smb) return "smb";
-    return if (has_web) "web" else "none";
-}
-
-/// Passwords to set; null means unchanged. SMB passwords are stored as the
-/// NT hash NTLM needs and web passwords as argon2id; they are never the same
-/// secret by design, so a web login sent over the network does not reveal SMB
-/// credentials. The SMB password may instead arrive already hashed
-/// (`nt_hash`), as the web page does when it can hash in the browser.
-pub const Passwords = struct {
-    smb: ?[]const u8 = null,
-    nt_hash: ?[16]u8 = null,
-    web: ?[]const u8 = null,
-
-    pub fn hasSmb(pw: Passwords) bool {
-        return pw.smb != null or pw.nt_hash != null;
-    }
-};
-
-/// Password hygiene warnings. The operation they come from still succeeds.
-pub const Warning = enum {
-    both_passwords,
-    same_password,
-    weak_smb,
-    weak_web,
-    ephemeral,
-
-    pub fn text(w: Warning) []const u8 {
-        return switch (w) {
-            .weak_smb => "the SMB password is weak: a longer passphrase is much harder to guess",
-            .weak_web => "the web password is weak: a longer passphrase is much harder to guess",
-            .both_passwords => "users with both passwords sign in to SMB and the web console: give them different passwords, and keep the web console on localhost or behind TLS",
-            .ephemeral => "this entry is ephemeral: the change lasts only until zsmbd exits",
-            .same_password => "the SMB and web passwords are identical: anyone who captures the web login can also connect over SMB; set different passwords",
-        };
-    }
-};
-
-pub const Warnings = std.EnumSet(Warning);
-
-/// Create a user with no passwords, who can't sign in until one is set.
-pub fn addUser(io: Io, db: *Db, name: []const u8) !void {
+/// Create a user with no password, who can't sign in until one is set.
+pub fn addUser(db: *Db, name: []const u8) !void {
     try validateUserName(name);
-    try db.putUser(name, .keep, .keep, nowSeconds(io));
+    try db.putUser(name, .keep);
 }
 
-/// Set any of a user's passwords; returns the hygiene warnings, judged
-/// against the stored passwords before the write.
-/// What `grantPasswords` refuses, checkable before any other change.
-pub fn validatePasswords(pw: Passwords) (ValidationError || error{InvalidPassword})!void {
-    if (pw.smb != null and pw.nt_hash != null) return error.InvalidPassword;
-    if (pw.smb) |p| try validatePassword(p);
-    if (pw.web) |p| try validatePassword(p);
+/// Set a user's SMB password, stored as the NT hash NTLM needs.
+pub fn setPassword(gpa: Allocator, db: *Db, name: []const u8, password: []const u8) !void {
+    try validatePassword(password);
+    const u = (try db.findUser(gpa, name)) orelse return error.NotFound;
+    defer gpa.free(u.name);
+    try db.putUser(u.name, .{ .set = try crypto.ntHash(gpa, password) });
 }
 
-pub fn grantPasswords(gpa: Allocator, io: Io, db: *Db, name: []const u8, pw: Passwords) !Warnings {
-    try validatePasswords(pw);
-    const u = (try db.userAuth(gpa, name)) orelse return error.NotFound;
-    defer u.free(gpa);
-    var warnings: Warnings = .empty;
-    if (db.isEphemeralUser(u.name)) warnings.insert(.ephemeral);
-    if (!pw.hasSmb() and pw.web == null) return warnings;
-    // Only plaintext can be rated; a pre-hashed password was rated in the browser.
-    if (pw.smb) |p| if (strength.estimate(p).level == .weak) warnings.insert(.weak_smb);
-    if (pw.web) |p| if (strength.estimate(p).level == .weak) warnings.insert(.weak_web);
-    if ((pw.hasSmb() or u.has_smb) and (pw.web != null or u.web_hash.len > 0)) {
-        warnings.insert(.both_passwords);
-        const same = blk: {
-            if (pw.web) |w| {
-                if (pw.smb) |p| break :blk std.mem.eql(u8, p, w);
-                const stored_nt = pw.nt_hash orelse (try db.ntHash(u.name)) orelse break :blk false;
-                break :blk std.crypto.timing_safe.eql([16]u8, stored_nt, try crypto.ntHash(gpa, w));
-            }
-            if (pw.smb) |p| break :blk u.web_hash.len > 0 and verifyPassword(gpa, io, u.web_hash, p);
-            // A pre-hashed SMB password can't be checked against argon2id.
-            break :blk false;
-        };
-        if (same) warnings.insert(.same_password);
-    }
-    const nt: ?[16]u8 = if (pw.smb) |p| try crypto.ntHash(gpa, p) else pw.nt_hash;
-    const phc: ?[]u8 = if (pw.web) |p| try hashPassword(gpa, io, p) else null;
-    defer if (phc) |h| gpa.free(h);
-    try db.putUser(u.name, if (nt) |h| .{ .set = h } else .keep, if (phc) |h| .{ .set = h } else .keep, nowSeconds(io));
-    return warnings;
-}
-
-/// Clear a user's SMB password, web password, or both, closing those
-/// services to them.
-pub fn revokePasswords(gpa: Allocator, io: Io, db: *Db, name: []const u8, smb: bool, web: bool) !void {
-    const u = (try db.userAuth(gpa, name)) orelse return error.NotFound;
-    defer u.free(gpa);
-    try db.putUser(u.name, if (smb) .clear else .keep, if (web) .clear else .keep, nowSeconds(io));
+/// Clear a user's password, so they can't sign in.
+pub fn clearPassword(gpa: Allocator, db: *Db, name: []const u8) !void {
+    const u = (try db.findUser(gpa, name)) orelse return error.NotFound;
+    defer gpa.free(u.name);
+    try db.putUser(u.name, .clear);
 }
 
 /// Delete a user.
-pub fn deleteUser(gpa: Allocator, db: *Db, name: []const u8) !void {
-    const u = (try db.userAuth(gpa, name)) orelse return error.NotFound;
-    defer u.free(gpa);
-    _ = try db.deleteUser(name);
-}
-
-/// Hash passwords without a store, for a users file on another machine
-/// (`zsmbd hash`). Supplied passwords must be non-empty; the caller frees
-/// `web`. Only the identical-passwords warning applies: strength is rated as
-/// passwords are read.
-pub fn hashPasswords(gpa: Allocator, io: Io, pw: Passwords) !struct { nt: ?[16]u8, web: ?[]u8, same: bool } {
-    if (pw.smb) |p| try validatePassword(p);
-    if (pw.web) |p| try validatePassword(p);
-    const same = pw.smb != null and pw.web != null and std.mem.eql(u8, pw.smb.?, pw.web.?);
-    return .{
-        .nt = if (pw.smb) |p| try crypto.ntHash(gpa, p) else null,
-        .web = if (pw.web) |p| try hashPassword(gpa, io, p) else null,
-        .same = same,
-    };
-}
-
-/// Spend the time of a password check, so a failure takes as long whether
-/// or not the user exists or has web access.
-fn burnHash(gpa: Allocator, io: Io, password: []const u8) !void {
-    const dummy = try hashPassword(gpa, io, password);
-    gpa.free(dummy);
-}
-
-/// Returns the canonical user name when `password` is the user's web password.
-pub fn checkWebLogin(gpa: Allocator, io: Io, db: *Db, name: []const u8, password: []const u8) !?[]u8 {
-    const u = (try db.userAuth(gpa, name)) orelse {
-        try burnHash(gpa, io, password);
-        return null;
-    };
-    defer gpa.free(u.web_hash);
-    errdefer gpa.free(u.name);
-    if (u.web_hash.len == 0) {
-        try burnHash(gpa, io, password);
-        gpa.free(u.name);
-        return null;
-    }
-    if (!verifyPassword(gpa, io, u.web_hash, password)) {
-        gpa.free(u.name);
-        return null;
-    }
-    return u.name;
-}
-
-/// Random password from an unambiguous alphabet, from the OS's entropy
-/// (no process-held RNG state), each character equally likely.
-pub fn randomPassword(io: Io, buf: *[16]u8) Io.RandomSecureError![]const u8 {
-    const alphabet = "abcdefghjkmnpqrstuvwxyzABCDEFGHJKMNPQRSTUVWXYZ23456789";
-    // Bytes at or past the largest multiple of the alphabet's size would
-    // favor its first letters, so they are drawn again.
-    const limit = 256 - 256 % alphabet.len;
-    var i: usize = 0;
-    while (i < buf.len) {
-        var raw: [32]u8 = undefined;
-        try io.randomSecure(&raw);
-        defer std.crypto.secureZero(u8, &raw);
-        for (raw) |r| {
-            if (r >= limit or i == buf.len) continue;
-            buf[i] = alphabet[r % alphabet.len];
-            i += 1;
-        }
-    }
-    return buf;
-}
-
-pub const Bootstrapped = struct {
-    /// Point into the caller's buffer; print once.
-    password: []const u8,
-    /// The `admin` login lives in memory only and ends with the process.
-    ephemeral: bool,
-    /// About the password just given (a stored `admin` that has an SMB
-    /// password now has both).
-    warnings: Warnings = .empty,
-};
-
-/// First-run setup: when nobody can sign in to the web console, give user
-/// "admin" a random web password (no SMB password) and return it (caller
-/// prints it once). The user is stored (created if missing), except when
-/// nothing can be stored (no `--db`, or `--users -`): then it is an
-/// ephemeral login, unless the name is already an ephemeral user. Returns
-/// null when a web login exists, stored or ephemeral.
-pub fn bootstrap(gpa: Allocator, io: Io, db: *Db, pw_buf: *[16]u8) !?Bootstrapped {
-    if (db.hasEphemeralWebLogin()) return null;
-    switch (db.users_in) {
-        // Nothing made here would outlast the run, so `admin` is ephemeral.
-        .stdin, .memory => {
-            if (db.isEphemeralUser("admin")) return null;
-            const pw = try randomPassword(io, pw_buf);
-            const phc = try hashPassword(gpa, io, pw);
-            defer gpa.free(phc);
-            try db.addEphemeralUser(gpa, "admin", null, phc);
-            return .{ .password = pw, .ephemeral = true };
-        },
-        .sqlite, .file => {},
-    }
-    if (try db.countWebUsers() > 0) return null;
-    // An ephemeral `admin` (with no web password, or there would be a web
-    // login) hides the stored one, which a password would then not reach;
-    // the name is taken, as in memory.
-    if (db.isEphemeralUser("admin")) return null;
-    const pw = try randomPassword(io, pw_buf);
-    if (try db.userAuth(gpa, "admin")) |u| u.free(gpa) else try addUser(io, db, "admin");
-    const warnings = try grantPasswords(gpa, io, db, "admin", .{ .web = pw });
-    return .{ .password = pw, .ephemeral = false, .warnings = warnings };
+pub fn deleteUser(db: *Db, name: []const u8) !void {
+    if (!try db.deleteUser(name)) return error.NotFound;
 }
 
 test "validation" {
@@ -453,7 +251,7 @@ test "validation" {
 }
 
 fn testDb() !Db {
-    return Db.open(std.testing.io, ":memory:");
+    return Db.memory(std.testing.allocator, std.testing.io);
 }
 
 test "settings read yes and no as hand-edited text files write them" {
@@ -471,153 +269,21 @@ test "settings read yes and no as hand-edited text files write them" {
     try std.testing.expect(s.encrypt and !s.signing_required);
 }
 
-fn canWebLogin(db: *Db, name: []const u8, pw: []const u8) !bool {
-    const n = (try checkWebLogin(std.testing.allocator, std.testing.io, db, name, pw)) orelse return false;
-    std.testing.allocator.free(n);
-    return true;
-}
-
-/// A new user with these passwords.
-fn newUser(db: *Db, name: []const u8, pw: Passwords) !Warnings {
-    try addUser(std.testing.io, db, name);
-    return grantPasswords(std.testing.allocator, std.testing.io, db, name, pw);
-}
-
-test "passwords open and close each service" {
+test "a user's password is set and cleared" {
     const gpa = std.testing.allocator;
-    const io = std.testing.io;
     var db = try testDb();
     defer db.close();
-
-    try std.testing.expectEqual(0, (try newUser(&db, "ann", .{ .web = "web-secret" })).count());
-    try std.testing.expectEqual(0, (try newUser(&db, "cal", .{ .smb = "smb-secret" })).count());
-    try std.testing.expect((try db.ntHash("ann")) == null);
-    try std.testing.expect((try db.ntHash("cal")) != null);
-    try std.testing.expect(try canWebLogin(&db, "ann", "web-secret"));
-    try std.testing.expect(!try canWebLogin(&db, "cal", "smb-secret"));
-
-    // Adding a web password gives both; clearing the SMB one leaves web.
-    try std.testing.expect((try grantPasswords(gpa, io, &db, "cal", .{ .web = "web-other" })).contains(.both_passwords));
-    try std.testing.expect(try canWebLogin(&db, "cal", "web-other"));
-    try revokePasswords(gpa, io, &db, "cal", true, false);
-    try std.testing.expect((try db.ntHash("cal")) == null);
-    try std.testing.expect(try canWebLogin(&db, "cal", "web-other"));
-
-    // Any web login may go, even the last one.
-    try revokePasswords(gpa, io, &db, "cal", false, true);
-    try std.testing.expect(!try canWebLogin(&db, "cal", "web-other"));
-    try deleteUser(gpa, &db, "cal");
-    try std.testing.expectError(error.NotFound, revokePasswords(gpa, io, &db, "cal", true, true));
-
-    const users = try db.listUsers(gpa);
-    defer db_mod.freeUsers(gpa, users);
-    try std.testing.expect(!users[0].has_smb and users[0].has_web);
-    try std.testing.expectEqualStrings("web", accessName(users[0].has_smb, users[0].has_web));
-    try std.testing.expectEqualStrings("none", accessName(false, false));
-}
-
-test "users with both passwords are warned about identical passwords" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    var db = try testDb();
-    defer db.close();
-
-    try std.testing.expect((try newUser(&db, "hal", .{ .smb = "same-secret", .web = "same-secret" })).contains(.same_password));
-    try std.testing.expect((try grantPasswords(gpa, io, &db, "hal", .{ .web = "web-secret" })).contains(.both_passwords));
-    // Matching the stored web password (argon2id) or SMB password (NT hash).
-    try std.testing.expect((try grantPasswords(gpa, io, &db, "hal", .{ .smb = "web-secret" })).contains(.same_password));
-    try std.testing.expect((try grantPasswords(gpa, io, &db, "hal", .{ .web = "web-secret" })).contains(.same_password));
-}
-
-test "SMB passwords may arrive pre-hashed" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    var db = try testDb();
-    defer db.close();
-
-    const nt = try crypto.ntHash(gpa, "smb-secret");
-    try std.testing.expectEqual(0, (try newUser(&db, "cal", .{ .nt_hash = nt })).count());
-    try std.testing.expectEqual(nt, (try db.ntHash("cal")).?);
-    try std.testing.expectError(error.InvalidPassword, grantPasswords(gpa, io, &db, "cal", .{ .smb = "smb-secret", .nt_hash = nt }));
-
-    // A pre-hashed SMB password is still compared with a new web password.
-    try std.testing.expect((try newUser(&db, "hal", .{ .nt_hash = nt, .web = "smb-secret" })).contains(.same_password));
-    try std.testing.expect((try grantPasswords(gpa, io, &db, "hal", .{ .nt_hash = try crypto.ntHash(gpa, "other-secret") })).contains(.both_passwords));
-}
-
-test "weak passwords are reported, not refused" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    var db = try testDb();
-    defer db.close();
-
-    try std.testing.expect((try newUser(&db, "cal", .{ .smb = "abc" })).contains(.weak_smb));
-    try std.testing.expect((try db.ntHash("cal")) != null);
-    try std.testing.expect((try newUser(&db, "ann", .{ .web = "Password1!" })).contains(.weak_web));
-    try std.testing.expect(try canWebLogin(&db, "ann", "Password1!"));
-    try std.testing.expectEqual(0, (try grantPasswords(gpa, io, &db, "cal", .{ .smb = "correct horse battery staple" })).count());
-    try std.testing.expectError(error.EmptyPassword, grantPasswords(gpa, io, &db, "cal", .{ .smb = "" }));
-}
-
-test "bootstrap creates an admin" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    var db = try testDb();
-    defer db.close();
-    var buf: [16]u8 = undefined;
-    const b = (try bootstrap(gpa, io, &db, &buf)).?;
-    const pw = b.password;
-    try std.testing.expect(!b.ephemeral);
-    try std.testing.expect((try db.ntHash("admin")) == null);
-    try std.testing.expect(try canWebLogin(&db, "admin", pw));
-    try std.testing.expect((try bootstrap(gpa, io, &db, &buf)) == null);
-}
-
-test "hashPasswords without a store" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    const h = try hashPasswords(gpa, io, .{ .smb = "open-the-pod-bay-doors", .web = "open-the-pod-bay-doors" });
-    defer gpa.free(h.web.?);
-    try std.testing.expect(h.same and verifyPassword(gpa, io, h.web.?, "open-the-pod-bay-doors"));
-    try std.testing.expectEqual(try crypto.ntHash(gpa, "open-the-pod-bay-doors"), h.nt.?);
-    const line = try db_mod.userLine(gpa, "hal", h.nt, "");
-    defer gpa.free(line);
-    try std.testing.expectEqualStrings("hal:942ebbe1a8d15349adc17914761007a3:\n", line);
-    try std.testing.expectError(error.EmptyPassword, hashPasswords(gpa, io, .{ .web = "" }));
-}
-
-test "a new user has no passwords" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    var db = try testDb();
-    defer db.close();
-    try addUser(io, &db, "hal");
+    try addUser(&db, "hal");
     try std.testing.expectEqual(null, try db.ntHash("hal"));
-    try std.testing.expect(!try canWebLogin(&db, "hal", ""));
-    try std.testing.expectError(error.NotFound, grantPasswords(gpa, io, &db, "skynet", .{ .smb = "x" }));
-    const both = try grantPasswords(gpa, io, &db, "hal", .{ .smb = "murderbot", .web = "murderbot" });
-    try std.testing.expect(both.contains(.both_passwords) and both.contains(.same_password));
-    try std.testing.expect(try canWebLogin(&db, "hal", "murderbot"));
-    try std.testing.expectEqual(try crypto.ntHash(gpa, "murderbot"), (try db.ntHash("hal")).?);
-}
-
-test "bootstrap counts web logins in a users file, even beside an in-memory database" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
-    const n = try tmp.dir.realPath(io, &buf);
-    const path = try std.fmt.allocPrint(gpa, "{s}/users", .{buf[0..n]});
-    defer gpa.free(path);
-    // As `--db none --users FILE`, after main marks the database in memory.
-    var db = try Db.openAt(gpa, io, .{ .db = ":memory:", .users = path });
-    defer db.close();
-    try std.testing.expectEqual(db_mod.UsersIn.file, db.users_in);
-    try addUser(io, &db, "hal");
-    _ = try grantPasswords(gpa, io, &db, "hal", .{ .web = "perihelion-pw" });
-    var pw: [16]u8 = undefined;
-    try std.testing.expectEqual(null, try bootstrap(gpa, io, &db, &pw));
+    try std.testing.expectError(error.EmptyPassword, setPassword(gpa, &db, "hal", ""));
+    try setPassword(gpa, &db, "HAL", "open-the-pod-bay-doors");
+    try std.testing.expectEqual(try crypto.ntHash(gpa, "open-the-pod-bay-doors"), (try db.ntHash("hal")).?);
+    try clearPassword(gpa, &db, "hal");
+    try std.testing.expectEqual(null, try db.ntHash("hal"));
+    try std.testing.expectError(error.NotFound, setPassword(gpa, &db, "skynet", "x"));
+    try deleteUser(&db, "hal");
+    try std.testing.expectError(error.NotFound, deleteUser(&db, "hal"));
+    try std.testing.expectError(error.InvalidUserName, addUser(&db, "a/b"));
 }
 
 test "settings: one list of names, empty means default, bad values refused" {
@@ -637,22 +303,4 @@ test "settings: one list of names, empty means default, bad values refused" {
     // As a hand edit could leave it.
     try db.setSetting("server_name", "THIS-NAME-IS-TOO-LONG");
     try std.testing.expectError(error.InvalidSetting, serverSettings(gpa, &db));
-}
-
-test "bootstrap warns about both passwords, and leaves a hidden admin alone" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    var pw: [16]u8 = undefined;
-    var db = try testDb();
-    defer db.close();
-    _ = try newUser(&db, "admin", .{ .smb = "smb-secret" });
-    const b = (try bootstrap(gpa, io, &db, &pw)).?;
-    try std.testing.expect(!b.ephemeral and b.warnings.contains(.both_passwords));
-
-    // An ephemeral, SMB-only admin hides the stored one.
-    var db2 = try testDb();
-    defer db2.close();
-    try db2.addEphemeralUser(gpa, "admin", @splat(1), "");
-    try std.testing.expectEqual(null, try bootstrap(gpa, io, &db2, &pw));
-    try std.testing.expectEqual(@as(i64, 0), try db2.countWebUsers());
 }

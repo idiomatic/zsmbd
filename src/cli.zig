@@ -8,67 +8,52 @@ const db_mod = @import("store/store.zig");
 const auth = @import("policy/auth.zig");
 const web = @import("web/server.zig");
 const smbd = @import("smbd.zig");
-const strength = @import("policy/strength.zig");
 const ephemeral = @import("policy/ephemeral.zig");
 const control = @import("control/control.zig");
+const crypto = @import("shared/crypto.zig");
 
 pub const usage =
-    \\usage: zsmbd [--db PATH|none] [--config FILE] [--users FILE|-] [--socket PATH] <command>
+    \\usage: zsmbd [--config FILE] [--users FILE|-] [--socket PATH] <command>
     \\       zsmbd --version
     \\
     \\  serve [--smb [ADDR:]PORT]    default: 0.0.0.0:445 (0.0.0.0:4450 as user)
     \\        [--web [ADDR:]PORT]    admin web console, off unless given
     \\        [--share NAME:PATH[:OPTIONS[:TEXT]]]    ephemeral
-    \\        [--user LOGIN:NT_HASH:WEB_HASH]    ephemeral
-    \\        [--smb-user LOGIN:PASSWORD]    ephemeral
-    \\        [--web-user LOGIN:PASSWORD]    ephemeral
     \\  user list
     \\  user add LOGIN                 no password: can't sign in until one is set
-    \\  user passwd [--web] LOGIN      prompts for the SMB (or web console) password
-    \\  user passwd --both LOGIN       prompts for one password for both
-    \\  user nopasswd [--web] LOGIN    clears the SMB (or web console) password
-    \\  user nopasswd --both LOGIN     clears both
+    \\  user passwd LOGIN              prompts for the SMB password
+    \\  user nopasswd LOGIN            clears it
     \\  user del LOGIN
     \\  share list
     \\  share add SHARE PATH           new shares only
     \\  share comment SHARE TEXT
     \\  share readonly SHARE
-    \\  share readwrite [--kick] SHARE   --kick: drop clients still read-only
-    \\  share guest [--kick] SHARE     allow guests (no sign-in); --kick: drop
-    \\                                 clients already refused
+    \\  share readwrite SHARE
+    \\  share guest SHARE              allow guests (no sign-in)
     \\  share noguest SHARE
     \\  share del SHARE
-    \\  web start [[ADDR:]PORT]        start the web console of a running serve
+    \\  web start [[ADDR:]PORT]        start the web console of a running serve;
+    \\                                 prints its sign-in link
     \\  web stop                       stop it
     \\  get [KEY]                      show settings
     \\  set KEY VALUE
-    \\  hash [--web] [LOGIN]           hash an SMB (or web) password; with LOGIN,
-    \\                                 print a users-file line
-    \\  hash --both LOGIN              a users-file line with one password for both
+    \\  hash [LOGIN]                   hash an SMB password; with LOGIN, print
+    \\                                 a users-file line
     \\  help
     \\
-    \\Each password opens one service; `user list` shows smb, web (console),
-    \\both, or none. Passwords are read from stdin, one per line, without echo
-    \\at a terminal. `hash` uses no store.
-    \\--db PATH names the SQLite database, created on first use; it is required
-    \\unless --config and --users cover everything, or serve is given ephemeral
-    \\entries only (then nothing is stored). --db none (serve only) stores nothing.
+    \\--config FILE keeps settings and shares in a plain-text file, and --users FILE
+    \\keeps users in another; both may be edited by hand. user commands need
+    \\--users, and share, get, and set need --config. serve keeps a part it has
+    \\no file for in memory, so it ends with the run.
+    \\--users - (serve only) reads users-file lines (name:nt_hash) from stdin:
+    \\the only users, in memory, unchangeable until serve exits.
+    \\Ephemeral shares (--share, repeatable; OPTIONS are ro, rw, guest, and
+    \\noguest) live in memory, can't change, and can't take a stored share's name.
+    \\Passwords are read from stdin, one per line, without echo at a terminal.
     \\A running serve is told of share, user, and setting changes through a control
-    \\socket beside the store (PATH.sock); --socket PATH moves it, none disables it.
-    \\--config FILE keeps settings and shares in a plain-text file instead, and
-    \\--users FILE keeps users in one; either or both may be given, and the
-    \\files may be edited by hand. With both, no database is used.
-    \\--users - (with serve only) reads users-file text from stdin instead:
-    \\the only users, in memory until exit (the web console may change them).
-    \\Ephemeral entries (repeatable flags; OPTIONS are ro, rw, guest, noguest)
-    \\hide stored ones of the same name; the web console edits and deletes them
-    \\like stored ones, until exit. Passwords and
-    \\hashes on the command line are visible to other users of the host until
-    \\startup; zsmbd then masks them with X in the process list, but not in your
-    \\shell history. Prefer --users FILE or --users -.
-    \\With --web, on first start an "admin" user with a random web password
-    \\is created and the password is printed once; with no stored users (no --db, or
-    \\--users -) and no web login given, "admin" lasts only while zsmbd runs.
+    \\socket beside its first file (FILE.sock); --socket PATH moves it, none
+    \\disables it. The web console signs in with a token, printed in a link
+    \\when it starts; zsmbd web start prints it again.
     \\
 ;
 
@@ -144,9 +129,9 @@ fn setCmd(c: *Cli) !void {
     tell(c, "settings", "");
 }
 
-/// Prompts for an SMB password, a web password, or one for both.
-fn readPassword(c: *Cli, for_smb: bool, for_web: bool) ![]u8 {
-    std.debug.print("{s} password: ", .{if (for_smb and for_web) "SMB and web" else if (for_web) "web" else "SMB"});
+/// Prompts for an SMB password.
+fn readPassword(c: *Cli) ![]u8 {
+    std.debug.print("SMB password: ", .{});
     const stdin = Io.File.stdin();
     // One reader for the whole command, so consecutive lines aren't lost.
     if (c.stdin == null) c.stdin = stdin.reader(c.io, &c.stdin_buf);
@@ -166,15 +151,7 @@ fn readPassword(c: *Cli, for_smb: bool, for_web: bool) ![]u8 {
     // The line is in the reader's buffer; wipe it once copied.
     defer std.crypto.secureZero(u8, line);
     const pw = std.mem.trimEnd(u8, line, "\r");
-    // Inform about strength; never refuse a password for it.
-    if (pw.len > 0) {
-        const e = strength.estimate(pw);
-        std.debug.print("\n  strength: {s} (about {d} bits){s}\n", .{
-            @tagName(e.level),
-            e.bits,
-            if (e.level == .weak) "; a longer passphrase is much harder to guess" else "",
-        });
-    } else std.debug.print("\n", .{});
+    std.debug.print("\n", .{});
     return c.gpa.dupe(u8, pw);
 }
 
@@ -215,24 +192,6 @@ fn freeSecret(c: *Cli, p: []const u8) void {
     c.gpa.free(p);
 }
 
-fn freePasswords(c: *Cli, pw: auth.Passwords) void {
-    if (pw.smb) |p| freeSecret(c, p);
-    if (pw.web) |p| freeSecret(c, p);
-}
-
-fn warn(w: auth.Warning) void {
-    std.debug.print("zsmbd: warning: {s}\n", .{w.text()});
-}
-
-/// Prints warnings; strength was reported as each password was read.
-fn report(ws: auth.Warnings) void {
-    var it = ws.iterator();
-    while (it.next()) |w| switch (w) {
-        .weak_smb, .weak_web => {},
-        else => warn(w),
-    };
-}
-
 fn userCmd(c: *Cli) !void {
     const sub = try c.need();
     if (std.mem.eql(u8, sub, "list")) {
@@ -242,72 +201,43 @@ fn userCmd(c: *Cli) !void {
         defer db_mod.freeUsers(c.gpa, users);
         return writeUsers(c.out, users);
     }
-    // One LOGIN; `passwd` and `nopasswd` also take --web or --both, before
-    // or after it.
-    const takes_flag = std.mem.eql(u8, sub, "passwd") or std.mem.eql(u8, sub, "nopasswd");
-    var name: ?[]const u8 = null;
-    var flag: ?[]const u8 = null;
-    while (c.next()) |a| {
-        if ((std.mem.eql(u8, a, "--web") or std.mem.eql(u8, a, "--both")) and takes_flag and flag == null) flag = a //
-        else if (name == null and !std.mem.startsWith(u8, a, "--")) name = a //
-        else return error.Usage;
-    }
-    const login = name orelse return error.Usage;
-    const for_web = flag != null;
-    const for_smb = flag == null or std.mem.eql(u8, flag.?, "--both");
+    const login = try c.need();
+    if (c.next() != null) return error.Usage;
     if (std.mem.eql(u8, sub, "add")) {
-        if (try c.db.userAuth(c.gpa, login)) |u| {
-            u.free(c.gpa);
+        if (try c.db.findUser(c.gpa, login)) |u| {
+            c.gpa.free(u.name);
             return error.UserExists;
         }
-        try auth.addUser(c.io, c.db, login);
+        try auth.addUser(c.db, login);
     } else if (std.mem.eql(u8, sub, "nopasswd")) {
-        try auth.revokePasswords(c.gpa, c.io, c.db, login, for_smb, for_web);
+        try auth.clearPassword(c.gpa, c.db, login);
     } else if (std.mem.eql(u8, sub, "passwd")) {
-        (try c.db.userAuth(c.gpa, login) orelse return error.NotFound).free(c.gpa);
-        const pw = try readPassword(c, for_smb, for_web);
+        c.gpa.free((try c.db.findUser(c.gpa, login) orelse return error.NotFound).name);
+        const pw = try readPassword(c);
         defer freeSecret(c, pw);
-        report(try auth.grantPasswords(c.gpa, c.io, c.db, login, .{ .smb = if (for_smb) pw else null, .web = if (for_web) pw else null }));
+        try auth.setPassword(c.gpa, c.db, login, pw);
     } else if (std.mem.eql(u8, sub, "del")) {
-        try auth.deleteUser(c.gpa, c.db, login);
+        try auth.deleteUser(c.db, login);
     } else return error.Usage;
     tell(c, "user", login);
 }
 
-/// Prints a users-file line, or one hash, for a store on another machine,
-/// from one password. Uses no store: `c.db` is unset.
+/// Prints a users-file line, or the NT hash alone, for a users file on
+/// another machine. Uses no store: `c.db` is unset.
 fn hashCmd(c: *Cli) !void {
-    // At most one flag and one name, in either order; SMB is the default.
-    var flag: ?[]const u8 = null;
-    var name: ?[]const u8 = null;
-    while (c.next()) |a| {
-        if (std.mem.startsWith(u8, a, "--")) {
-            if (flag != null or !(std.mem.eql(u8, a, "--web") or std.mem.eql(u8, a, "--both"))) return error.Usage;
-            flag = a;
-        } else {
-            if (name != null) return error.Usage;
-            name = a;
-        }
-    }
-    const both = flag != null and std.mem.eql(u8, flag.?, "--both");
-    const for_web = flag != null;
-    const for_smb = flag == null or both;
-    if (both and name == null) return error.Usage;
+    const name = c.next();
+    if (c.next() != null) return error.Usage;
     if (name) |n| try auth.validateUserName(n);
-    const pw = try readPassword(c, for_smb, for_web);
+    const pw = try readPassword(c);
     defer freeSecret(c, pw);
-    const h = try auth.hashPasswords(c.gpa, c.io, .{ .smb = if (for_smb) pw else null, .web = if (for_web) pw else null });
-    defer if (h.web) |w| freeSecret(c, w);
-    if (h.same) {
-        warn(.both_passwords);
-        warn(.same_password);
-    }
+    try auth.validatePassword(pw);
+    const nt = try crypto.ntHash(c.gpa, pw);
     if (name) |n| {
-        const line = try db_mod.userLine(c.gpa, n, h.nt, h.web orelse "");
+        const line = try db_mod.userLine(c.gpa, n, nt);
         defer freeSecret(c, line);
         return c.out.writeAll(line);
     }
-    if (h.nt) |nt| try c.out.print("{s}\n", .{std.fmt.bytesToHex(nt, .lower)}) else try c.out.print("{s}\n", .{h.web.?});
+    try c.out.print("{s}\n", .{std.fmt.bytesToHex(nt, .lower)});
 }
 
 fn shareCmd(c: *Cli) !void {
@@ -319,15 +249,7 @@ fn shareCmd(c: *Cli) !void {
         defer db_mod.freeShares(c.gpa, shares);
         return writeShares(c.out, shares);
     }
-    // `readwrite` and `guest` take --kick (before or after SHARE): once
-    // the change is made, drop the clients still acting on the old rules.
-    const relaxes = std.mem.eql(u8, sub, "readwrite") or std.mem.eql(u8, sub, "guest");
-    var kick = false;
-    var name = try c.need();
-    if (relaxes and std.mem.eql(u8, name, "--kick")) {
-        kick = true;
-        name = try c.need();
-    }
+    const name = try c.need();
     if (std.mem.eql(u8, sub, "add")) {
         const path = try c.need();
         if (c.next() != null) return error.Usage;
@@ -344,7 +266,6 @@ fn shareCmd(c: *Cli) !void {
     } else {
         // Changes to one option of an existing share.
         const comment = if (std.mem.eql(u8, sub, "comment")) try c.need() else null;
-        if (relaxes and !kick) kick = if (c.next()) |a| (if (std.mem.eql(u8, a, "--kick")) true else return error.Usage) else false;
         if (c.next() != null) return error.Usage;
         const shares = try c.db.listShares(c.gpa);
         defer db_mod.freeShares(c.gpa, shares);
@@ -361,13 +282,13 @@ fn shareCmd(c: *Cli) !void {
         else return error.Usage;
         try c.db.putShare(share);
     }
-    tell(c, if (!kick) "share" else if (std.mem.eql(u8, sub, "guest")) "share-kick guests" else "share-kick writable", name);
+    tell(c, "share", name);
 }
 
-/// One user per line: name, access, and `ephemeral` for one given to
-/// `serve` (only a running `serve` knows those).
+/// One user per line: name, `password` or `no password`, and `ephemeral`
+/// for one given to `serve` (only a running `serve` knows those).
 fn writeUsers(w: *Io.Writer, users: []const db_mod.User) !void {
-    for (users) |u| try w.print("{s}\t{s}{s}\n", .{ u.name, auth.accessName(u.has_smb, u.has_web), if (u.ephemeral) "\tephemeral" else "" });
+    for (users) |u| try w.print("{s}\t{s}{s}\n", .{ u.name, if (u.has_password) "password" else "no password", if (u.ephemeral) "\tephemeral" else "" });
 }
 
 /// One share per line: name, path, flags, and the comment.
@@ -380,8 +301,8 @@ fn writeShares(w: *Io.Writer, shares: []const db_mod.Share) !void {
 }
 
 /// Prints the list of a running `serve` on this store, which includes its
-/// ephemeral entries (hiding the stored ones they shadow), and returns
-/// true; false when none answers, and the store's own list will do.
+/// ephemeral entries, and returns true; false when none answers, and the
+/// store's own list will do.
 fn listFromServe(c: *Cli, what: control.List) !bool {
     const path = c.control orelse return false;
     var buf: [control.reply_max]u8 = undefined;
@@ -462,8 +383,6 @@ fn serve(c: *Cli) !void {
     var smb_addr: []const u8 = defaultSmbPort(std.c.geteuid());
     var spec: ephemeral.Spec = .init(c.gpa);
     defer spec.deinit();
-    var secrets = false;
-    var web_user_given = false;
     while (c.next()) |opt| {
         if (std.mem.eql(u8, opt, "--web"))
             web_addr = try c.need()
@@ -471,53 +390,20 @@ fn serve(c: *Cli) !void {
             smb_addr = try c.need()
         else if (std.mem.eql(u8, opt, "--share"))
             spec.addShare(try c.need()) catch |e| return badSpec(opt, e)
-        else if (std.mem.eql(u8, opt, "--user") or std.mem.eql(u8, opt, "--smb-user") or std.mem.eql(u8, opt, "--web-user")) {
-            // `main` already copied it out of argv and masked argv's.
-            const value = try c.need();
-            secrets = true;
-            web_user_given = web_user_given or std.mem.eql(u8, opt, "--web-user");
-            addLogin(c, &spec, opt, value) catch |e| return badSpec(opt, e);
-        } else return error.Usage;
+        else
+            return error.Usage;
     }
-    if (secrets) std.debug.print(
-        \\zsmbd: warning: logins on the command line are readable by other users of this host
-        \\  until startup finishes, and stay in your shell history and audit logs;
-        \\  prefer --users FILE or --users -.
-        \\
-    , .{});
-    if (c.db.users_in == .stdin) {
+    if (c.db.users == null) {
         const text = try readStdin(c);
         defer freeSecret(c, text);
-        spec.addText("stdin", text, false) catch |e| return badSpec("--users -", e);
+        spec.addText("stdin", text) catch |e| return badSpec("--users -", e);
     }
-    for (spec.logins.items) |l| if (l.nt_hash != null and l.web_hash.len > 0) std.debug.print("zsmbd: warning: user {s}: {s}\n", .{ l.name, auth.Warning.both_passwords.text() });
-    try spec.apply(c.db);
+    for (spec.shares.items) |x| c.db.addEphemeralShare(x) catch |e| return refused("--share", x.name, e);
+    for (spec.logins.items) |l| c.db.addEphemeralUser(l.name, l.nt_hash) catch |e| return refused("--users -", l.name, e);
 
     // The web console is opt-in: it runs only with `--web`.
-    const web_off = web_addr == null;
-    if (web_off and web_user_given) return badSpec("--web-user", error.WebOff);
     const addr = if (web_addr) |a| try parseAddr(a, "127.0.0.1") else null;
     const saddr = try parseAddr(smb_addr, "0.0.0.0");
-
-    var pw_buf: [16]u8 = undefined;
-    if (web_off) {} else if (try auth.bootstrap(c.gpa, c.io, c.db, &pw_buf)) |b| {
-        if (b.ephemeral) std.debug.print(
-            \\
-            \\  No web login: gave user "admin" the web password {s}
-            \\  Sign in at http://{f}/. It is not stored: it ends when zsmbd
-            \\  exits, and is shown only once. It is not an SMB password.
-            \\
-            \\
-        , .{ b.password, addr.? }) else std.debug.print(
-            \\
-            \\  First run: gave user "admin" the web password {s}
-            \\  Sign in at http://{f}/ and change it. This is shown only once.
-            \\  It is not an SMB password; set one with `zsmbd user passwd admin`.
-            \\
-            \\
-        , .{ b.password, addr.? });
-        report(b.warnings);
-    }
 
     const settings = try auth.serverSettings(c.gpa, c.db);
     defer settings.free(c.gpa);
@@ -552,7 +438,12 @@ fn serve(c: *Cli) !void {
         } else |e| std.log.warn("no control socket at {s}: {s}; CLI changes reach clients on their next connection", .{ path, @errorName(e) });
     }
     defer if (control_socket) |l| l.stop();
-    if (addr) |a| try admin.start(a) else std.log.info("zsmbd: no web console (give --web PORT to start it)", .{});
+    if (addr) |a| {
+        try admin.start(a);
+        // The terminal, not the log: the link signs in.
+        var link: [128]u8 = undefined;
+        std.debug.print("\n  Web console: sign in at {s}\n  (`zsmbd web start` prints this link again)\n\n", .{admin.signInLink(&link) orelse "?"});
+    } else std.log.info("zsmbd: no web console (give --web PORT to start it)", .{});
     try srv.start(&listener);
     defer srv.stop();
     const watcher = try Shutdown.watch(&srv);
@@ -621,14 +512,10 @@ const Serving = struct {
     }
 
     /// Share `name` changed in the store: warn, and drop the clients it
-    /// shuts out (or, with `kick`, those still on the old rules).
-    fn shareChanged(s: *Serving, name: []const u8, kick: db_mod.Kick) usize {
+    /// shuts out.
+    fn shareChanged(s: *Serving, name: []const u8) usize {
         s.warnGuestSigning(name);
-        return s.srv.reconcileShare(name, switch (kick) {
-            .none => .none,
-            .writable => .writable,
-            .guests => .guests,
-        }) catch |e| {
+        return s.srv.reconcileShare(name, .none) catch |e| {
             std.log.warn("share {s} changed, but its clients weren't checked: {s}", .{ name, @errorName(e) });
             return 0;
         };
@@ -652,22 +539,18 @@ fn serving(ctx: ?*anyopaque) *Serving {
     return @ptrCast(@alignCast(ctx.?));
 }
 
-fn ctlShare(ctx: ?*anyopaque, name: []const u8, kick: db_mod.Kick) usize {
-    return serving(ctx).shareChanged(name, kick);
+fn ctlShare(ctx: ?*anyopaque, name: []const u8) usize {
+    return serving(ctx).shareChanged(name);
 }
 
 fn ctlUser(ctx: ?*anyopaque, name: []const u8) usize {
-    const s = serving(ctx);
-    s.admin.userChanged(name);
-    return userChanged(s, name);
+    return userChanged(serving(ctx), name);
 }
 
 fn ctlSettings(ctx: ?*anyopaque) void {
     serving(ctx).reload();
 }
 
-/// `web start [[ADDR:]PORT]` and `web stop`. Starting with no web login
-/// makes the ephemeral or stored `admin`, whose password goes in the reply.
 fn ctlUsers(ctx: ?*anyopaque, gpa: Allocator) anyerror![]u8 {
     const users = try serving(ctx).c.db.listUsers(gpa);
     defer db_mod.freeUsers(gpa, users);
@@ -690,33 +573,19 @@ fn ctlWebStop(ctx: ?*anyopaque, _: []u8) control.Reply {
     return .{ .text = if (serving(ctx).admin.stop()) "web console stopped" else "web console was not running" };
 }
 
+/// `web start [[ADDR:]PORT]`: starts the console and replies with its
+/// sign-in link; a running console just replies with its link.
 fn ctlWebStart(ctx: ?*anyopaque, arg: ?[]const u8, buf: []u8) control.Reply {
     const s = serving(ctx);
-    if (s.admin.isRunning()) return .{ .err = "the web console is already running" };
+    var link: [128]u8 = undefined;
+    if (s.admin.signInLink(&link)) |l| return .{ .text = std.fmt.bufPrint(buf, "the web console is running; sign in at {s}", .{l}) catch "the web console is running" };
     const addr = if (arg) |a|
         parseAddr(a, "127.0.0.1") catch return .{ .err = "expected [ADDR:]PORT" }
     else
         s.admin.last_addr orelse return .{ .err = "give a PORT: the web console has no default port" };
-    // Bind before making `admin`: a password made for a console that then
-    // failed to start would be shown to no one, and the next `web start`,
-    // finding a web login, would make none.
     s.admin.start(addr) catch |e| return .{ .err = @errorName(e) };
-    var pw_buf: [16]u8 = undefined;
-    const boot = auth.bootstrap(s.c.gpa, s.c.io, s.c.db, &pw_buf) catch |e| {
-        _ = s.admin.stop();
-        return .{ .err = @errorName(e) };
-    };
-    const text = if (boot) |b|
-        std.fmt.bufPrint(buf, "web console on http://{f}/ ; no web login, so user admin got the web password {s} (shown once{s}){s}{s}", .{
-            addr,
-            b.password,
-            if (b.ephemeral) ", gone when zsmbd exits" else "",
-            if (b.warnings.contains(.both_passwords)) "; warning: " else "",
-            if (b.warnings.contains(.both_passwords)) auth.Warning.both_passwords.text() else "",
-        })
-    else
-        std.fmt.bufPrint(buf, "web console on http://{f}/", .{addr});
-    return .{ .text = text catch "web console started" };
+    const l = s.admin.signInLink(&link) orelse return .{ .text = "web console started" };
+    return .{ .text = std.fmt.bufPrint(buf, "web console started; sign in at {s}", .{l}) catch "web console started" };
 }
 
 // The admin web server reaches the SMB server only through these hooks
@@ -730,8 +599,8 @@ fn liveKick(ctx: ?*anyopaque, conn_id: u64) bool {
     return serving(ctx).srv.kick(conn_id);
 }
 
-fn liveShareChanged(ctx: ?*anyopaque, share: []const u8, kick: db_mod.Kick) usize {
-    return serving(ctx).shareChanged(share, kick);
+fn liveShareChanged(ctx: ?*anyopaque, share: []const u8) usize {
+    return serving(ctx).shareChanged(share);
 }
 
 fn liveUserChanged(ctx: ?*anyopaque, name: []const u8) usize {
@@ -791,57 +660,21 @@ fn hostLog(_: ?*anyopaque, level: smbd.Level, conn_id: u64, kind: []const u8, ms
     }
 }
 
-/// Adds the login of `--user`, `--smb-user`, or `--web-user` to `spec`,
-/// printing the warnings about its password.
-fn addLogin(c: *Cli, spec: *ephemeral.Spec, opt: []const u8, value: []const u8) !void {
-    if (std.mem.eql(u8, opt, "--user")) return spec.addLine(value);
-    var it = (try spec.addPassword(c.io, value, if (std.mem.eql(u8, opt, "--smb-user")) .smb else .web)).iterator();
-    while (it.next()) |w| warn(w);
-}
-
 /// Only root can listen on 445, so everyone else gets a high port.
 fn defaultSmbPort(euid: std.c.uid_t) []const u8 {
     return if (euid == 0) "445" else "4450";
 }
 
-/// Reports a bad `--share`, `--user`, or login option; a usage error.
+/// Reports an ephemeral entry the store refused; a failure, exit 1.
+fn refused(opt: []const u8, name: []const u8, e: anyerror) error{Reported} {
+    std.debug.print("zsmbd: {s} {s}: {s}\n", .{ opt, name, auth.describe(e) });
+    return error.Reported;
+}
+
+/// Reports a bad `--share` or `--users -`; a usage error.
 fn badSpec(opt: []const u8, e: anyerror) error{Usage} {
     std.debug.print("zsmbd: {s}: {s}\n", .{ opt, auth.describe(e) });
     return error.Usage;
-}
-
-/// `args` with each login of `serve` (`--user`, `--smb-user`, `--web-user`)
-/// replaced by a copy in `arena`, and the original masked (`maskSecret`).
-/// Other commands' arguments are returned as they are.
-pub fn copyAndMaskSecrets(arena: Allocator, args: []const [:0]const u8) ![]const [:0]const u8 {
-    // Past the program name and the global flags (some with a value).
-    var at: usize = 1;
-    while (at < args.len and std.mem.startsWith(u8, args[at], "--")) : (at += 1) {
-        for ([_][]const u8{ "--db", "--config", "--users", "--socket" }) |f| {
-            if (std.mem.eql(u8, args[at], f)) at += 1;
-        }
-    }
-    if (at >= args.len or !std.mem.eql(u8, args[at], "serve")) return args;
-    const serve_at = at;
-    const out = try arena.dupe([:0]const u8, args);
-    var i = serve_at + 1;
-    while (i + 1 < out.len) : (i += 1) {
-        const opt = out[i];
-        if (!std.mem.eql(u8, opt, "--user") and !std.mem.eql(u8, opt, "--smb-user") and !std.mem.eql(u8, opt, "--web-user")) continue;
-        out[i + 1] = try arena.dupeSentinel(u8, args[i + 1], 0);
-        maskSecret(args[i + 1]);
-        i += 1;
-    }
-    return out;
-}
-
-/// Masks the secret of a `LOGIN:SECRET` argument with `X`, in place (`args`
-/// point into the process's argv strings), so `ps` still shows the login;
-/// with no colon the whole value is masked. Volatile stores, so the compiler
-/// can't drop them. The mask keeps the secret's length.
-fn maskSecret(arg: []const u8) void {
-    const from = if (std.mem.indexOfScalar(u8, arg, ':')) |i| i + 1 else 0;
-    for (@constCast(arg[from..])) |*b| @as(*volatile u8, b).* = 'X';
 }
 
 const max_stdin = 1024 * 1024;
@@ -865,35 +698,6 @@ fn parseAddr(s: []const u8, default_host: []const u8) !Io.net.IpAddress {
     return Io.net.IpAddress.parse(host, port);
 }
 
-test "serve's logins are copied out of argv, which is masked" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    var argv = [_][:0]const u8{ "zsmbd", "--db", "x.db", "serve", "--smb-user", try a.dupeSentinel(u8, "hal:perihelion", 0), "--share", "d:/srv" };
-    const got = try copyAndMaskSecrets(a, &argv);
-    try std.testing.expectEqualStrings("hal:perihelion", got[5]);
-    try std.testing.expectEqualStrings("hal:XXXXXXXXXX", argv[5]);
-    try std.testing.expectEqualStrings("d:/srv", got[7]);
-    // Other commands are left alone.
-    var other = [_][:0]const u8{ "zsmbd", "--db", "serve", "user", "list" };
-    try std.testing.expectEqual(@as([]const [:0]const u8, &other), try copyAndMaskSecrets(a, &other));
-}
-
-test "masking keeps the login and hides the secret" {
-    var a = "brian:peekaboo".*;
-    maskSecret(&a);
-    try std.testing.expectEqualStrings("brian:XXXXXXXX", &a);
-    var h = "art:00112233:$argon2id$x".*;
-    maskSecret(&h);
-    try std.testing.expectEqualStrings("art:XXXXXXXXXXXXXXXXXXXX", &h);
-    var n = "nocolon".*;
-    maskSecret(&n);
-    try std.testing.expectEqualStrings("XXXXXXX", &n);
-    var e = "hal:".*;
-    maskSecret(&e);
-    try std.testing.expectEqualStrings("hal:", &e);
-}
-
 test "the SMB port defaults to 445 only for root" {
     try std.testing.expectEqualStrings("445", defaultSmbPort(0));
     try std.testing.expectEqualStrings("4450", defaultSmbPort(501));
@@ -914,15 +718,15 @@ test "usage for one command" {
     var w: Io.Writer = .fixed(&buf);
     try printUsage(&w, "hash");
     const s = w.buffered();
-    try std.testing.expect(std.mem.indexOf(u8, s, "print a users-file line") != null);
-    try std.testing.expect(std.mem.indexOf(u8, s, "hash --both LOGIN") != null);
+    try std.testing.expect(std.mem.indexOf(u8, s, "a users-file line") != null);
+    try std.testing.expect(std.mem.indexOf(u8, s, "hash [LOGIN]") != null);
     try std.testing.expect(std.mem.indexOf(u8, s, "share") == null);
     try std.testing.expect(isCommand("share") and !isCommand("shares"));
 }
 
 test "extra arguments are usage errors" {
     const testing = std.testing;
-    var db = try Db.open(testing.io, ":memory:");
+    var db = try Db.memory(testing.allocator, testing.io);
     defer db.close();
     var buf: [256]u8 = undefined;
     var w: Io.Writer = .fixed(&buf);
@@ -944,7 +748,7 @@ test "extra arguments are usage errors" {
 
 test "share add refuses an existing share" {
     const testing = std.testing;
-    var db = try Db.open(testing.io, ":memory:");
+    var db = try Db.memory(testing.allocator, testing.io);
     defer db.close();
     var buf: [256]u8 = undefined;
     var w: Io.Writer = .fixed(&buf);

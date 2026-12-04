@@ -32,8 +32,6 @@ The specifications that shaped zsmbd, copied here on 2026-10-31 (MS-FSA and the 
 | RFC 4493: AES-CMAC | <https://www.rfc-editor.org/rfc/rfc4493> | [rfc4493.txt](rfc4493.txt) | SMB 3 signing ([shared/crypto.zig](../../src/shared/crypto.zig)) |
 | FIPS 180-4: Secure Hash Standard | <https://doi.org/10.6028/NIST.FIPS.180-4> | [NIST.FIPS.180-4.pdf](NIST.FIPS.180-4.pdf) | SHA-512, the preauthentication integrity hash ([smb/handshake.zig](../../src/smb/handshake.zig), through `std.crypto`) |
 | FIPS 197: AES | <https://doi.org/10.6028/NIST.FIPS.197-upd1> | [NIST.FIPS.197-upd1.pdf](NIST.FIPS.197-upd1.pdf) | AES-128 under CMAC, CCM, and GCM (through `std.crypto`) |
-| RFC 9106: Argon2 | <https://www.rfc-editor.org/rfc/rfc9106> | [rfc9106.txt](rfc9106.txt) | Web password hashing, argon2id ([policy/auth.zig](../../src/policy/auth.zig)) |
-| PHC string format | <https://c2sp.org/phc-strings> | none (no license found) | How argon2id hashes are written in the store and users file (`$argon2id$v=19$m=...`), through `std.crypto.argon2` |
 
 ## RPC
 

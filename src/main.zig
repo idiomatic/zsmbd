@@ -9,15 +9,10 @@ const control = @import("control/control.zig");
 const usage = cli.usage;
 pub const version = @import("build_options").version;
 
-/// SQLite's name for a database that lives only in memory.
-const memory_db = ":memory:";
-
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     const io = init.io;
-    // Logins on `serve`'s command line are copied out and masked in argv
-    // (which `ps` shows) first, before the store opens or anything is hashed.
-    const args = try cli.copyAndMaskSecrets(init.arena.allocator(), try init.minimal.args.toSlice(init.arena.allocator()));
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
 
     var out_buf: [4096]u8 = undefined;
     var out_w = Io.File.stdout().writerStreaming(io, &out_buf);
@@ -25,21 +20,10 @@ pub fn main(init: std.process.Init) !void {
     defer out.flush() catch {};
 
     var loc: Db.Location = .{};
-    var db_given = false;
-    var db_none = false;
     var socket_arg: ?[]const u8 = null;
     var i: usize = 1;
     while (i < args.len and std.mem.startsWith(u8, args[i], "--")) : (i += 1) {
-        if (std.mem.eql(u8, args[i], "--db") and i + 1 < args.len) {
-            i += 1;
-            if (std.mem.eql(u8, args[i], ":memory:")) {
-                std.debug.print("zsmbd: for an in-memory store use --db none (serve only)\n", .{});
-                std.process.exit(2);
-            }
-            db_none = std.mem.eql(u8, args[i], "none");
-            loc.db = if (db_none) null else args[i];
-            db_given = true;
-        } else if (std.mem.eql(u8, args[i], "--config") and i + 1 < args.len) {
+        if (std.mem.eql(u8, args[i], "--config") and i + 1 < args.len) {
             i += 1;
             loc.config = args[i];
         } else if (std.mem.eql(u8, args[i], "--users") and i + 1 < args.len) {
@@ -63,52 +47,42 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
-    if (std.mem.eql(u8, args[i], "help")) return out.writeAll(usage);
-    if (!cli.isCommand(args[i])) usageExit(args[i]);
-    if (loc.users_stdin and !std.mem.eql(u8, args[i], "serve")) {
+    const cmd = args[i];
+    if (std.mem.eql(u8, cmd, "help")) return out.writeAll(usage);
+    if (!cli.isCommand(cmd)) usageExit(cmd);
+    const is = struct {
+        fn f(a: []const u8, b: []const u8) bool {
+            return std.mem.eql(u8, a, b);
+        }
+    }.f;
+    if (loc.users_stdin and !is(cmd, "serve")) {
         std.debug.print("zsmbd: --users - works only with serve\n", .{});
-        usageExit(args[i]);
+        usageExit(cmd);
     }
-    if (db_none and !std.mem.eql(u8, args[i], "serve")) {
-        std.debug.print("zsmbd: --db none works only with serve\n", .{});
-        usageExit(args[i]);
+    // Only `serve` keeps a part in memory; the CLI changes files.
+    if (is(cmd, "user") and loc.users == null) {
+        std.debug.print("zsmbd: give --users FILE\n", .{});
+        usageExit(cmd);
+    }
+    if ((is(cmd, "share") or is(cmd, "get") or is(cmd, "set")) and loc.config == null) {
+        std.debug.print("zsmbd: give --config FILE\n", .{});
+        usageExit(cmd);
+    }
+    if (is(cmd, "serve")) {
+        if (loc.config == null) std.log.info("no --config: settings and shares are in memory, so they end with this run", .{});
+        if (loc.users == null and !loc.users_stdin) std.log.info("no --users: users are in memory, so they end with this run", .{});
     }
     // `hash` makes users-file lines for another machine, so it opens no store.
-    const no_store = std.mem.eql(u8, args[i], "hash");
-    if (db_given and !loc.usesSqlite() and !no_store) {
-        std.log.err("--db is unused when both --config and --users are given", .{});
-        std.process.exit(1);
-    }
-    // `--db none`, or `serve` given ephemeral entries and no `--db`, keeps the
-    // store in memory: nothing is stored.
-    var memory_only = false;
-    if (!no_store and loc.usesSqlite() and (db_none or loc.db == null)) {
-        if (db_none) {
-            loc.db = memory_db;
-            memory_only = true;
-            if (loc.config != null or loc.users != null)
-                std.log.info("--db none: what isn't in --config or --users is in memory, so it ends with this run", .{})
-            else
-                std.log.info("--db none: the store is in memory, so only what this run creates exists", .{});
-        } else if (std.mem.eql(u8, args[i], "serve") and givesEphemeral(args[i + 1 ..], loc.users_stdin)) {
-            loc.db = memory_db;
-            memory_only = true;
-            std.log.info("no --db: the store is in memory, so only the ephemeral entries exist", .{});
-        } else {
-            std.debug.print("zsmbd: give --db PATH to name the SQLite database (or --config FILE and --users FILE)\n", .{});
-            usageExit(args[i]);
-        }
-    }
-    // The control socket sits beside the store (see control.zig); a path too
-    // long for a socket just turns it off.
+    const no_store = is(cmd, "hash");
+    // The control socket sits beside the store's first file (see
+    // control.zig); a path too long for a socket just turns it off.
     const control_path: ?[]const u8 = if (no_store) null else control.pathFor(init.arena.allocator(), .{
         .arg = socket_arg,
-        .db = if (loc.usesSqlite()) loc.db else null,
         .config = loc.config,
         .users = loc.users,
     }) catch |e| blk: {
         // Only `serve` says so; for the CLI no socket just means no notice.
-        if (e == error.NameTooLong and std.mem.eql(u8, args[i], "serve"))
+        if (e == error.NameTooLong and is(cmd, "serve"))
             std.log.warn("no control socket: its path is too long for a socket; give --socket PATH", .{});
         break :blk null;
     };
@@ -118,24 +92,15 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(1);
     };
     defer if (!no_store) db.close();
-    if (!no_store and memory_only and db.users_in == .sqlite) db.users_in = .memory;
 
     var c: cli.Cli = .{ .gpa = gpa, .io = io, .db = &db, .out = out, .args = args[i..], .control = control_path };
     cli.run(&c) catch |e| {
         out.flush() catch {};
-        if (e == error.Usage) usageExit(args[i]);
-        std.debug.print("zsmbd: {s}\n", .{auth.describe(e)});
+        if (e == error.Usage) usageExit(cmd);
+        // Already reported where it happened.
+        if (e != error.Reported) std.debug.print("zsmbd: {s}\n", .{auth.describe(e)});
         std.process.exit(1);
     };
-}
-
-/// Whether `serve`'s arguments give ephemeral shares or logins.
-fn givesEphemeral(args: []const [:0]const u8, users_stdin: bool) bool {
-    if (users_stdin) return true;
-    for (args) |a| {
-        for ([_][]const u8{ "--share", "--user", "--smb-user", "--web-user" }) |f| if (std.mem.eql(u8, a, f)) return true;
-    }
-    return false;
 }
 
 /// Prints the usage of `cmd` to stderr and exits with status 2.
@@ -156,7 +121,6 @@ test {
     _ = @import("store/textusers.zig");
     _ = @import("web/server.zig");
     _ = @import("control/control.zig");
+    _ = @import("store/store.zig");
     // libsmbd's own tests run in its test binary (smbd.zig).
-    _ = @import("nthash_wasm.zig");
-    _ = @import("policy/strength.zig");
 }

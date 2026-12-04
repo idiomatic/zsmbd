@@ -115,15 +115,12 @@
   <path class="line" d="M440,712 V732"/>
   <path class="line" d="M440,722 H585 V732"/>
   <rect class="box" x="390" y="732" width="100" height="30" rx="6"/>
-  <text class="c mono" x="440" y="751">sqlite.zig</text>
+  <text class="c mono" x="440" y="751">ephemeral</text>
   <rect class="box" x="510" y="732" width="150" height="30" rx="6"/>
   <text class="c mono" x="585" y="751">textconf, textusers</text>
 
   <!-- On disk -->
-  <path class="line" d="M440,762 V810"/>
   <path class="line" d="M585,762 V810"/>
-  <rect class="disk" x="385" y="810" width="110" height="30" rx="6"/>
-  <text class="c mono" x="440" y="829">zsmbd.db</text>
   <rect class="disk" x="530" y="810" width="110" height="30" rx="6"/>
   <text class="c" x="585" y="829">text files</text>
 

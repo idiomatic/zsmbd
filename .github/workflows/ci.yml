@@ -38,7 +38,7 @@ jobs:
       - name: Build, test, and run the interoperability tests on Fedora
         run: |
           docker run --rm --privileged -v "$PWD:/src" -w /src -e ZIG_VERSION fedora:latest sh -euc '
-            dnf install -y --setopt=install_weak_deps=False sqlite-devel curl tar xz git samba-client cifs-utils rsync diffutils python3 util-linux kmod
+            dnf install -y --setopt=install_weak_deps=False curl tar xz git samba-client cifs-utils rsync diffutils python3 util-linux kmod
             . .github/zig.sh
             zig build test --summary all
             zig build
@@ -61,7 +61,7 @@ jobs:
       - name: Build, test, and run the interoperability tests on Alpine
         run: |
           docker run --rm --privileged -v "$PWD:/src" -w /src -e ZIG_VERSION alpine:latest sh -euc '
-            apk add --no-cache sqlite-dev curl tar xz git samba-client cifs-utils rsync diffutils python3 util-linux coreutils kmod
+            apk add --no-cache curl tar xz git samba-client cifs-utils rsync diffutils python3 util-linux coreutils kmod
             . .github/zig.sh
             zig build test --summary all
             zig build
@@ -92,7 +92,7 @@ jobs:
     runs-on: ubuntu-latest
     container: fedora:latest
     steps:
-      - run: dnf install -y --setopt=install_weak_deps=False sqlite-devel tar xz git
+      - run: dnf install -y --setopt=install_weak_deps=False tar xz git
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
@@ -144,14 +144,11 @@ jobs:
         run: |
           docker run --rm -v "$PWD:/src" -w /src -e ZIG_VERSION -e LIBC=${{ matrix.libc }} -e CPU=${{ matrix.cpu }} ${{ matrix.image }} sh -euc '
             if [ "$LIBC" = gnu ]; then
-              dnf install -y -q --setopt=install_weak_deps=False sqlite-devel curl tar xz gzip gcc
+              dnf install -y -q --setopt=install_weak_deps=False curl tar xz gzip gcc
               # Runs on glibc 2.34 or later (RHEL 9, Ubuntu 22.04, Debian 12).
-              # Given a target, zig finds libsqlite3 only where it is told.
-              mkdir -p /tmp/sqlite/lib && ln -s /usr/lib64/libsqlite3.so /tmp/sqlite/lib/
-              set -- -Dtarget="$(uname -m)-linux-gnu.2.34" -Dsqlite-prefix=/tmp/sqlite
+              set -- -Dtarget="$(uname -m)-linux-gnu.2.34"
             else
-              # The native OS and ABI, so zig finds libsqlite3 itself.
-              apk add --no-cache sqlite-dev curl tar xz gcc musl-dev
+              apk add --no-cache curl tar xz gcc musl-dev
               set --
             fi
             . .github/zig.sh
@@ -178,10 +175,10 @@ jobs:
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: ${{ env.ZIG_VERSION }}
-      # Runs on macOS 13 or later, with the system libsqlite3.
+      # Runs on macOS 13 or later.
       - name: Build the archive
         run: |
-          sh .github/dist.sh ${{ matrix.arch }}-macos -Dtarget=${{ matrix.arch }}-macos.13.0 -Dcpu=${{ matrix.cpu }} -Dsqlite-prefix="$(xcrun --show-sdk-path)/usr"
+          sh .github/dist.sh ${{ matrix.arch }}-macos -Dtarget=${{ matrix.arch }}-macos.13.0 -Dcpu=${{ matrix.cpu }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist-${{ matrix.arch }}-macos

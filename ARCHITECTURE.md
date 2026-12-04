@@ -3,8 +3,8 @@
 zsmbd is a small SMB 3 file server for Linux and macOS hosts, written in Zig,
 serving Windows, macOS, and Linux clients. One binary holds the SMB server, an
 embedded admin web server, and a command-line tool that manages the same
-configuration. Persistent state lives in one SQLite database or in two
-plain-text files.
+configuration. Persistent state lives in two plain-text files, or in
+memory for the run.
 
 This document covers what exists: the process and thread model, each module's
 job, the data that flows between them, and the security decisions behind
@@ -18,11 +18,11 @@ specification.
 
 | Goal | Consequence for the design |
 |---|---|
-| Fewest configuration options | Every setting has a working default; no configuration file is needed. The command line names the store (a database, plain-text files, or memory), listen addresses, the control socket's path, and `serve`'s ephemeral shares and logins. Four settings exist, edited from the web UI, the CLI, or the text file. |
+| Fewest configuration options | Every setting has a working default; no configuration file is needed. The command line names the store (plain-text files, or memory), listen addresses, the control socket's path, and `serve`'s ephemeral shares and logins. Four settings exist, edited from the web UI, the CLI, or the text file. |
 | SMB 3.1.1 as the minimum | One signing algorithm, one key derivation, and preauthentication integrity on every connection. Windows 10 and later, macOS, and Linux speak it; Windows 8.1 and older, and clients limited to 2.x or 3.0, can't connect. SMB1 is never spoken. |
 | Modern clients | Signing is required by default because Windows 11 24H2 refuses unsigned sessions with non-domain servers. Only NTLMv2 is accepted. |
 | Linux and macOS hosts | File access goes through a thin POSIX layer ([vfs.zig](src/smb/vfs.zig)) with small per-OS branches (`statx` on Linux, `statfs` layout on Darwin). |
-| Pure Zig | No C sources and no `translate-c`. The system `libsqlite3` is bound with hand-written `extern` declarations. Cryptography missing from Zig's standard library (MD4, RC4, AES-CCM, the SP 800-108 KDF) is written in Zig. |
+| Pure Zig | No C sources, no `translate-c`, and no library but libc. Cryptography missing from Zig's standard library (MD4, RC4, AES-CCM, the SP 800-108 KDF) is written in Zig. |
 | Embedded admin web server | A single-page UI and a JSON API in the same process, sharing the store and live server state. |
 
 ### Non-goals
@@ -71,9 +71,9 @@ exits 0 rather than unwinding, because the console's detached threads
 would otherwise see the store closed under a request in flight.
 `SA_RESETHAND` lets a second signal kill at once, in case a stop hangs.
 
-Other CLI commands open the same store, change it, and exit; SQLite's WAL
-mode and atomically replaced text files let them run beside a server,
-which reads shares and users from the store on each lookup. The CLI also
+Other CLI commands open the same files, change them, and exit; atomically
+replaced files let them run beside a server, which rereads a changed file
+on the next lookup. The CLI also
 tells `serve` through the control socket (section 8), so it drops
 connections at once and, after `set`, reloads settings. Hand edits to
 settings apply on the next restart or reload.
@@ -96,9 +96,6 @@ src/
                      reach shared/)
   smbd_c.zig         libsmbd's C interface (root of
                      libsmbd.a and the shared library)
-  nthash_wasm.zig    NT hash and strength for WebAssembly
-                     (top level, so its module can reach
-                     shared/ and policy/)
   shared/
     wire.zig         LE codec, output buffer, UTF-16
     crypto.zig       MD4, NT hash, RC4, AES-CCM, AES-GCM,
@@ -109,18 +106,17 @@ src/
     wire_fuzz.zig    wire.zig's fuzz target, in libsmbd's
                      test binary only
   store/
-    store.zig        Db: a backend per part, one mutex
-    types.zig        User, UserAuth, Share, Change, errors
-    sqlite.zig       SQLite bindings, schema, queries
+    store.zig        Db: config, users, ephemeral;
+                     one mutex
+    types.zig        User, Share, Change, errors
     textfile.zig     text file: change check, atomic write
-    textconf.zig     settings and shares (--config FILE)
-    textusers.zig    users (--users FILE)
-    ephemeral.zig    serve's in-memory shares and users
+    textconf.zig     settings and shares (--config FILE
+                     or memory)
+    textusers.zig    users (--users FILE or memory)
+    ephemeral.zig    serve's read-only shares and users
   policy/
-    auth.zig         validation, hashing, settings,
-                     first-run bootstrap
-    ephemeral.zig    parses serve's ephemeral flags
-    strength.zig     password strength (informs only)
+    auth.zig         validation, hashing, settings
+    ephemeral.zig    parses --share and --users -
   smb/
     README.md        libsmbd guide: embedding the server
     host.zig         Host: what the embedder supplies
@@ -144,7 +140,8 @@ src/
   web/
     server.zig       admin HTTP server and JSON API
     index.html       single-page UI via @embedFile
-                     (sign-in, SMB password, and Shares)
+                     (token sign-in, SMB password, and
+                     Shares)
 test/
   c/smoke.c          the C interface, end to end
   interop/           Linux clients against a real zsmbd
@@ -163,25 +160,24 @@ Each folder is a component, and dependencies point one way:
 
 ```
 main ──► cli ──┬──► web ──► policy ──► store ──► shared
-               ├──► control ──► store (for `Kick`)
+               ├──► control
                ├──► policy
                └──► smbd (smb/) ──► shared
 ```
 
 - `shared/` depends on nothing else in the project, and `store/` only on
-  libsqlite3.
+  [shared/fuzz.zig](src/shared/fuzz.zig), for its fuzz targets.
 - `policy/` uses [shared/crypto.zig](src/shared/crypto.zig) for NT hashes
   and checks share paths with its own `open` call.
 - `web/` reaches the SMB side only through the `web.Live` hooks, and
-  `control/` only through its `Hooks` (section 8); `control/` also imports
-  [shared/fuzz.zig](src/shared/fuzz.zig) for its fuzz target.
+  `control/` only through its `Hooks` (section 8); `control/` imports only
+  [shared/fuzz.zig](src/shared/fuzz.zig), for its fuzz target.
 - `smb/` is libsmbd (root [src/smbd.zig](src/smbd.zig), the `smbd` module of
   [build.zig](build.zig)) and the only component that knows SMB
   connections; shares and NT hashes come from its `Host` (section 6), in
   zsmbd the store adapter in [cli.zig](src/cli.zig).
   [smb/server.zig](src/smb/server.zig) and [smb/conn.zig](src/smb/conn.zig)
-  refer to each other, a cycle inside the component. libsmbd's tests build
-  without SQLite, so a stray import fails to link.
+  refer to each other, a cycle inside the component.
 - Within `store/`, the backends import [types.zig](src/store/types.zig),
   never the [store.zig](src/store/store.zig) facade that imports them.
 
@@ -189,157 +185,78 @@ main ──► cli ──┬──► web ──► policy ──► store ─�
 
 ## 4. Persistent data: `store/`
 
-### Schema
-
-```sql
-settings(key TEXT PRIMARY KEY, value TEXT NOT NULL)
-users(name TEXT PRIMARY KEY COLLATE NOCASE,
-      -- SMB password: MD4(UTF-16LE(pw)); empty = none
-      nt_hash BLOB NOT NULL,
-      -- web password: argon2id PHC; empty = none
-      web_hash TEXT NOT NULL,
-      created INTEGER NOT NULL)  -- Unix seconds
-shares(name TEXT PRIMARY KEY COLLATE NOCASE,
-       path TEXT NOT NULL,       -- absolute directory
-       comment TEXT NOT NULL DEFAULT '',
-       read_only INTEGER NOT NULL DEFAULT 0,
-       guest_ok INTEGER NOT NULL DEFAULT 0)
-```
-
-Every open runs `CREATE TABLE IF NOT EXISTS`, so a new database needs no
-setup step. Names are case-insensitive, as Windows treats them.
+`store.Db` ([store.zig](src/store/store.zig)) has three parts: settings
+and shares (`textconf.Conf`), users (`textusers.Users`), and `serve`'s
+ephemeral entries. Each of the first two is a plain-text file, or lives in
+memory when no file is given (`Conf.memory`, `Users.memory`), so it ends
+with the run; only `serve` may run without files ([AGENTS.md](AGENTS.md)).
+Every call goes through one `Io.Mutex`, and returned strings are copied to
+caller-owned memory before unlocking. Names match case-insensitively
+(ASCII), as Windows treats them.
 
 ### Users and passwords
 
-The web console is for administration, so most SMB users never sign in to
-it. Each password opens one service, and no role is stored (see
-[AGENTS.md](AGENTS.md)). For display, `auth.accessName` names the four cases
-after the `user passwd` flags:
+A user has an SMB password or none; no role is stored. `user add` creates
+a user with none (`auth.addUser`); `user passwd` and `user nopasswd` set
+and clear it (`auth.setPassword`, `auth.clearPassword`), as does
+`PUT /api/users`. The store's `putUser` takes a `Change` (`keep`, `clear`,
+or `set`), and `User` carries `has_password` and `ephemeral`.
 
-| Name | Passwords | Signs in to |
-|---|---|---|
-| `smb` | SMB | SMB only |
-| `web` | web | web console only |
-| `both` | both, kept separate | both |
-| `none` | neither | nothing |
-
-`user add` creates a user with neither (`auth.addUser`); `user passwd` and
-`user nopasswd` set and clear passwords (`auth.grantPasswords`,
-`auth.revokePasswords`), as do the web API's `smb_password` (or `nt_hash`),
-`web_password`, `no_smb_password`, and `no_web_password`. The store's
-`putUser` takes a `Change` per hash (`keep`, `clear`, or `set`), and `User`
-and `UserAuth` carry `has_smb` and the web hash (or `has_web`).
-
-- The **SMB password** is stored as its NT hash, from which the server
-  recomputes the client's NTLM HMAC-MD5 proof, so the hash is
-  password-equivalent for SMB and the store must be protected like a
-  password file. NTLMv2 never sends the password or its hash.
-- The **web password** is stored as an argon2id hash (t = 2, m = 19 MiB,
-  p = 1).
-
-`db.ntHash` returns nothing for a user without an SMB password, so SMB fails
-as for an unknown user; web sign-in likewise needs a non-empty web hash.
-
-The web login crosses plain HTTP, so it must never carry an SMB password;
-one password per service guarantees that. The console hashes SMB passwords
-in the browser where it can, with the server's own `crypto.ntHash` compiled
-to WebAssembly (section 8), so the plaintext, which people reuse, never
-leaves the browser. If the module can't run or fails a known-answer
-self-test, the server hashes the password instead; the page says
-beforehand which will happen, and afterward which did. This doesn't make
-plain HTTP safe: NTLM accepts the NT hash itself ("pass the hash"), so the
-real protection is keeping the console on localhost or behind TLS. Given a
-pre-hashed password, the page rates strength instead of the server, and the
-identical-password check works only when the web password comes in the
-same request.
-
-Users with both passwords, for small installations where the administrator
-also uses the shares, get warnings (CLI: stderr; API: `warnings`) whenever
-a change leaves them with both: a general one (keep the passwords separate
-and the console on localhost or behind TLS), and a stronger one when they
-are identical. That check works on hashes: a new SMB password is checked
-against the stored argon2id hash, and a new web password is MD4-hashed and
-compared with the stored NT hash.
-
-### Password strength
-
-Strength is reported, never enforced; only an empty password, meaning "no
-password", is refused. [src/policy/strength.zig](src/policy/strength.zig)
-multiplies the length by the bits per character of the classes used
-(lowercase, uppercase, digits, ASCII symbols, anything else), counts
-repeated and sequential characters (`aa`, `ab`, `21`) half, and rates a
-short list of very common passwords weak, even with digits or symbols
-appended. Below 40 bits is *weak*, below 64 *fair*, else *strong*. It
-can't recognize dictionary words or personal details, so it informs rather
-than decides. The same code rates passwords in the CLI (level and bits),
-on the server (`weak_smb` or `weak_web` warnings for plaintext passwords),
-and on the web page (a live meter, from the WebAssembly module).
-
-### Access pattern
-
-SQLite is opened with `SQLITE_OPEN_FULLMUTEX`, and `Db` also serializes
-every statement through its own `Io.Mutex`, so prepare/bind/step/read
-sequences are atomic across threads. Statements are prepared per call:
-calls are rare (logins, tree connects, admin edits), so a statement cache
-isn't worth it. Returned strings are copied to caller-owned memory before
-unlocking.
+The password is stored as its NT hash, from which the server recomputes
+the client's NTLM HMAC-MD5 proof, so the hash is password-equivalent for
+SMB and the users file must be protected like a password file. NTLMv2
+never sends the password or its hash. `db.ntHash` returns nothing for a
+user without a password, so SMB fails as for an unknown user. Passwords
+are hashed on the server only (`crypto.ntHash`), from the CLI's stdin or
+the console's form; their strength is not rated, and only an empty one is
+refused.
 
 ### Ephemeral entries: `store/ephemeral.zig`, `policy/ephemeral.zig`
 
-[policy/ephemeral.zig](src/policy/ephemeral.zig) parses `serve`'s
-ephemeral flags (and users-file text from stdin for `--users -`) with the
-validators of `share add` and `user add` (a relative share path is made
-absolute against the current directory), merges them per login (a hash given
-twice for one service is `DuplicateLogin`), and hands them to
-`Db.addEphemeralShare` and `addEphemeralUser`. `Db` keeps them in an
-`Ephemeral` layer in front of the stored part:
+[policy/ephemeral.zig](src/policy/ephemeral.zig) parses `serve --share`
+and the users-file text of `--users -` (stdin) with the validators of
+`share add` and `user add` (a relative share path is made absolute against
+the current directory; a name given twice is `DuplicateShare` or
+`DuplicateLogin`). `serve` hands them to `Db.addEphemeralShare` and
+`addEphemeralUser`, which keep them in [store/ephemeral.zig](src/store/ephemeral.zig)
+beside the stored parts:
 
-- Lookups, `listShares`, and `listUsers` find them first (lists mark them
-  `ephemeral`); a stored entry of the same name is hidden, untouched, and
-  logged once at startup.
-- `putUser` (`Ephemeral.changeUser`), `deleteUser` (`removeUser`),
-  `putShare` (`changeShare`), and `deleteShare` (`removeShare`) act on the
-  layer for an ephemeral name; deleting one reveals what it hid. The web API
-  adds the `ephemeral` warning (`isEphemeralUser`, `isEphemeralShare`). The
-  CLI can't change them: it is another process with its own store.
-- `bootstrap` creates no `admin` when an ephemeral web login exists.
-- `--users -` (global flag, `serve` only; the last `--users` wins) sets
-  `Db.users_stdin`: no users are stored, so those from stdin, and any the
-  console creates, are ephemeral (the layer is made when the store opens).
-- First thing in `main`, `cli.copyAndMaskSecrets` copies the `--user`,
-  `--smb-user`, and `--web-user` values and masks them in argv
-  (`maskSecret`: everything after the login's colon, so `ps` shows
-  `hal:XXXXXXXX`). Passwords are hashed at startup and the copies wiped.
+- A name a stored entry has is `NameTaken`: `serve` prints
+  `zsmbd: --share NAME: a stored entry has that name` and exits 1, so an
+  ephemeral entry never hides a stored one.
+- Lookups, `listShares`, and `listUsers` include them, marked `ephemeral`.
+  A stored entry that later takes an ephemeral name (by a hand edit, or
+  the CLI, which can't see `serve`'s entries) is left out of the lists
+  while that `serve` runs.
+- Nothing can change or delete them: `putShare`, `deleteShare`,
+  `putUser`, and `deleteUser` refuse an ephemeral name with `Ephemeral`.
+- With `--users -` (global flag, `serve` only; the last `--users` wins),
+  `Db.users` is null: the users from stdin are the only ones, and adding
+  or changing any is `NoUserStore`.
+
+The web API answers both refusals with HTTP 409.
 
 ### Plain-text files: `store/textconf.zig`, `store/textusers.zig`
 
-Each part of the store can be a plain-text file that administrators can
-read, edit, diff, and version:
+Administrators can read, edit, diff, and version both files. A missing
+file starts empty, and its directory is created. Keeping users apart lets
+password hashes have stricter permissions, ownership, or backups than a
+configuration kept in version control.
 
-| Flags | Settings and shares | Users |
-|---|---|---|
-| `--db PATH` | SQLite | SQLite |
-| `--config FILE` | FILE | SQLite |
-| `--users FILE` | SQLite | FILE |
-| `--config FILE --users FILE` | FILE | FILE (no database is opened; `--db` is refused) |
-
-`serve`'s in-memory store ([AGENTS.md](AGENTS.md)) is SQLite's `:memory:`;
-`--db` names it only as `none`. A
-missing text file starts empty, and its directory is created. `Db` keeps
-one interface, routing each method to its part's backend under one mutex.
-Keeping users apart lets password hashes have stricter permissions,
-ownership, or backups than a configuration kept in version control.
-
-- **Configuration file** (`textconf.Conf`): the format is in
-  [AGENTS.md](AGENTS.md); settings may also sit in an optional `[global]`
-  section, and `guest_ok` defaults to no. Booleans are yes, true, on, or 1,
-  or no, false, off, or 0 (`textconf.parseBool`, the only reading). An
-  unknown setting, like every parse error, is reported with its line
-  number. zsmbd edits line by line, so comments, order, and layout survive.
-- **Users file** (`textusers.Users`): access follows from the hashes, and
-  no creation time is kept. `zsmbd hash` opens no store, so passwords can be
-  hashed on another machine and only hashes copied; it and the file writer
-  share `textusers.formatLine`. zsmbd rewrites the file whole.
+- **Configuration file** (`--config FILE`, `textconf.Conf`): the format is
+  in [AGENTS.md](AGENTS.md); settings may also sit in an optional
+  `[global]` section, and `guest_ok` defaults to no. Booleans are yes,
+  true, on, or 1, or no, false, off, or 0 (`textconf.parseBool`, the only
+  reading). An unknown setting, like every parse error, is reported with
+  its line number. zsmbd edits line by line, so comments, order, and
+  layout survive.
+- **Users file** (`--users FILE`, `textusers.Users`): one `name:nt_hash`
+  line per user, a blank hash for a user who can't sign in; a third field
+  (0.3's web hash) is read and dropped on the next write. zsmbd rewrites
+  the file whole, keeping comments and order, with mode 0600, and warns
+  when others can read it. `zsmbd hash` opens no store, so passwords can
+  be hashed on another machine and only hashes copied; it and the file
+  writer share `textusers.formatLine`.
 
 Examples: [examples/zsmbd.conf](examples/zsmbd.conf) and
 [examples/users](examples/users).
@@ -350,11 +267,10 @@ to a temporary file renamed over the old one. A file that doesn't parse is
 reported once with its line number; until it is fixed, lookups use its last
 good contents and changes are refused, so a save can't overwrite the hand
 edit. At startup a broken file is fatal. Two processes saving at once can
-lose one change; SQLite has no such window.
+lose one change.
 
-Names match case-insensitively (ASCII), like `COLLATE NOCASE`. Share paths
-and comments can't contain control characters, so every value fits on one
-line.
+Share paths and comments can't contain control characters, so every value
+fits on one line.
 
 ---
 
@@ -365,8 +281,8 @@ checked, so the CLI and the web API apply identical rules.
 
 - **Settings catalog.** `auth.settings` holds the four settings and their
   defaults ([AGENTS.md](AGENTS.md)). `normalizeSetting` rejects unknown
-  keys and canonicalizes booleans to `true`/`false`. Absent rows, and empty
-  text settings, mean the default, so the database holds only changes.
+  keys and canonicalizes booleans to `true`/`false`. Absent and empty text
+  settings mean the default, so the file holds only changes.
   `serverSettings` reads all four for `Server.setConfig`, each checked by
   `normalizeSetting` (a hand edit may hold anything): a bad one is logged
   and refused, so `serve` won't start, and a reload keeps the old settings.
@@ -381,24 +297,11 @@ checked, so the CLI and the web API apply identical rules.
   re-resolves them with `realpath`, so a renamed or removed directory fails
   cleanly (`STATUS_BAD_NETWORK_NAME`) instead of serving the wrong place.
 - **Passwords**: section 4.
-- **Last login.** When no web login is left (`Admin.stopIfNoLogins`), the
-  console stops after replying, ends every session, and closes its
-  listener; `web start` brings it back and runs `bootstrap`. CLI changes
-  reach the console through `Admin.userChanged`, which ends the user's
-  sessions if they lost the web password.
-- **Bootstrap** ([AGENTS.md](AGENTS.md)): the `admin` password is 16
-  random characters from an unambiguous alphabet, printed once to stderr;
-  an existing `admin` keeps its SMB password. Users can't be stored when
-  `Db.users_in` is `.memory` or `.stdin` (`--users -`); then `admin` is an
-  ephemeral web-only login, and none is made if an ephemeral `admin`
-  exists.
-- **Login timing.** An unknown user name still costs one argon2id hash
-  (web) or the NTLMv2 HMACs against a stand-in hash that is never accepted
-  (SMB), so timing doesn't reveal which names exist. A failed SMB logon is
-  answered after 500 ms (`Server.logon_delay`), on its own connection only.
-  Web sign-ins run one at a time, and a failure waits 750 ms before the
-  next, so guesses can't run in parallel and argon2id's 19 MiB is spent
-  once at a time.
+- **Login timing.** An unknown user name still costs the NTLMv2 HMACs
+  against a stand-in hash that is never accepted, so timing doesn't reveal
+  which names exist. A failed SMB logon is answered after 500 ms
+  (`Server.logon_delay`), on its own connection only. The console's
+  sign-in token has 256 bits, so web sign-ins need no such delay.
 - **Web connections.** At most 64 at once (each a thread); more are closed.
   Every read and write, including the wait for a kept-alive connection's
   next request, gives up after 30 s (`Admin.io_timeout`), through the timed
@@ -998,38 +901,30 @@ pipe never touches the store. The other pipes clients probe (`lsarpc`,
 
 ### Serving
 
-`Admin.serve` listens on the `--web` address (a bare port means
-`127.0.0.1`), spawns a detached thread per HTTP connection, and uses
+`Admin.start` listens on the `--web` address (a bare port means
+`127.0.0.1`) with an accept thread of its own, which `Admin.stop` wakes
+and joins; each HTTP connection gets a detached thread running
 `std.http.Server` with keep-alive. Each request gets an arena freed when it
 ends. Request bodies are capped at 64 KiB, and `Expect: 100-continue` is
 refused. The UI is one HTML file embedded with `@embedFile`, so the server
-needs no files on disk. It is served with a strict Content Security Policy:
-inline script and style only, same-origin `fetch`, no framing, and
-`'wasm-unsafe-eval'` so the page can instantiate the hashing module.
-
-`GET /nthash.wasm` serves [src/nthash_wasm.zig](src/nthash_wasm.zig):
-`crypto.ntHash` built by [build.zig](build.zig) for `wasm32-freestanding`
-(ReleaseSafe, stripped, about 11 KB) and embedded through a generated
-`nthash_wasm` module, so the browser computes NT hashes, and rates strength,
-with exactly the server's code. Its interface:
-- JavaScript writes the UTF-8 password at `input_ptr()` (at most 1 KiB).
-- It calls `nt_hash(len)`, which hashes the input and wipes it.
-- It reads the 16-byte result at `output_ptr()`.
-- For the strength meter, it calls `strength(len)` instead, which returns
-  the estimated bits in the low 16 bits and the level (0 weak, 1 fair, 2
-  strong) above them, and also wipes the input.
+needs no files on disk. It is served with a strict Content Security Policy
+(inline script and style only, same-origin `fetch`, no framing) and
+`Referrer-Policy: no-referrer`.
 
 ### Security model
 
-- **Login** (`POST /api/login`) accepts only users with a web password and
-  checks only that password (section 4). Success creates a 256-bit random
-  session token held in memory and set as `zsmbd_session` with `HttpOnly;
-  SameSite=Strict`. Sessions expire after 12 hours of inactivity (sliding)
-  and end when their user is deleted or the web password changes, however
-  the change was made: each request compares the current web password hash
-  with a SHA-256 fingerprint taken at sign-in, which catches CLI changes
-  that never reached the control socket and hand edits. A restart logs
-  everyone out.
+- **Sign-in token.** There are no web passwords. Each start of the console
+  makes a random 256-bit token, as Jupyter does; `serve --web` prints a
+  link `http://ADDR/#token=TOKEN` to stderr (not the log), and `web start`
+  replies with it through the control socket, which only the same user or
+  root may use. The token rides in the fragment, which browsers never
+  send, so it stays out of request logs and `Referer`; the page removes it
+  from the address bar and history.
+- **Sessions.** `POST /api/login` with `{"token"}` compares it in constant
+  time and creates a 256-bit random session token held in memory and set
+  as `zsmbd_session` with `HttpOnly; SameSite=Strict`. Sessions expire
+  after 12 hours of inactivity (sliding); `web stop` ends every session
+  and the token, and a restart logs everyone out.
 - **CSRF**: every POST, PUT, and DELETE must carry `X-Zsmbd: 1`. Browsers
   won't add a custom header to a cross-origin request without a CORS
   preflight, which the server never answers favorably, so a hostile page
@@ -1047,15 +942,16 @@ with exactly the server's code. Its interface:
 
 | Method and path | Purpose |
 |---|---|
-| `POST /api/login`, `POST /api/logout`, `GET /api/me` | Session management. |
+| `POST /api/login`, `POST /api/logout`, `GET /api/me` | Session management: sign in with `{"token"}`, sign out, and check (`{"ok":true}`). |
 | `GET /api/activity` | Live connections, recent events, and counters (from `Live.writeActivity`). |
 | `POST /api/kick` | Drop a client connection by ID. |
 | `GET`, `PUT`, `DELETE /api/shares` | List, create or replace, and delete shares. |
-| `GET`, `PUT`, `DELETE /api/users` | List users (`name`, `has_smb`, `has_web`, a derived `access` label, and `created`); create a user (with no passwords unless given), set its SMB password (`smb_password`, or `nt_hash` as 32 hex digits, not both) or `web_password`, or clear them (`no_smb_password`, `no_web_password`); delete a user. Empty or absent passwords stay unchanged, a password can't be both set and cleared, and unknown fields are refused. `warnings` carries both-passwords and weak-password warnings. |
+| `GET`, `PUT`, `DELETE /api/users` | List users (`name`, `has_password`, `ephemeral`); create a user if missing and set its SMB password (`password`, hashed on the server) or clear it (`no_password`); delete a user. An empty or absent password stays unchanged, a password can't be both set and cleared, and unknown fields are refused. |
 | `GET`, `PUT /api/settings` | Read all settings with defaults and help text; update any subset. |
 
-Validation errors come back as HTTP 400 with the CLI's messages, since both
-use `auth.describe`.
+Validation errors come back as HTTP 400, and changes to ephemeral entries
+(or to any user with `--users -`) as 409, with the CLI's messages, since
+both use `auth.describe`.
 
 ### Coupling to the SMB side: `web.Live`
 
@@ -1098,14 +994,14 @@ connections to shut down, so each client reconnects under the new rules:
 writable trees of a now read-only share, any tree of a moved or deleted
 share, and anonymous sessions on it once guests are off. `reconcileUser`
 drops a user's connections when they lost their SMB password or were
-deleted. A kick (`share readwrite --kick`, `share guest --kick`, or `"kick":
-"writable"` or `"guests"` in the `PUT` body; `"none"` or no `kick` asks for
-neither) makes `staleOnShare` also pick trees opened read-only on a share
-now writable, or anonymous sessions on a share now open to guests (a
-refused guest has no tree to find it by). `Server.setConfig` (a console
+deleted. Relaxing changes reach clients when they reconnect. libsmbd's
+`reconcileShare` still takes a kick (`writable` or `guests`) that also
+drops connections on the old, stricter rules, for embedders; zsmbd always
+passes `.none`. `Server.setConfig` (a console
 save, or `set`) uses `staleOnSettings` likewise for settings. The response
 of `PUT` and `DELETE /api/shares` reports `disconnected`, and the Shares
-panel asks first, counting connections from `/api/activity`.
+panel asks before a tightening change, counting connections from
+`/api/activity`.
 
 ### Control socket: `control/control.zig`
 
@@ -1113,8 +1009,10 @@ The CLI is another process and can't touch a running server's connections,
 so after writing the store it tells `serve` over a Unix domain socket, and
 `serve` re-checks as in the previous section.
 
-- **Where.** As in [AGENTS.md](AGENTS.md); `serve` and the CLI derive the
-  path from the same flags. Over 100 bytes (the OS limit is 104 on macOS),
+- **Where.** `--socket PATH|none` if given, else `FILE.sock` beside
+  `--config FILE`, else beside `--users FILE`; an in-memory store has
+  none. `serve` and the CLI derive the path from the same flags (as
+  `control.pathFor`). Over 100 bytes (the OS limit is 104 on macOS),
   `serve` warns and the CLI is silent.
 - **Who.** `serve` binds with umask 0177 and accepts only the same user or
   root, checked on every connection (`SO_PEERCRED` on Linux, `getpeereid`
@@ -1126,7 +1024,6 @@ so after writing the store it tells `serve` over a Unix domain socket, and
 
   ```
   share NAME      -> ok N | err TEXT
-  share-kick writable|guests NAME -> ok N | err TEXT
   user NAME       -> ok N | err TEXT
   settings        -> ok 0 | err TEXT
   web start [[ADDR:]PORT] -> msg TEXT | err TEXT
@@ -1136,10 +1033,12 @@ so after writing the store it tells `serve` over a Unix domain socket, and
   ```
 
   `N` is the number of connections dropped. A request names only what
-  changed, so it can make the server do no more than re-check (and, with
-  `share-kick`, kick). `web` starts or stops the console (`Admin.start`/`stop`;
-  a new listener thread per start, `generation` ending old keep-alive
-  connections); an omitted address reuses `Admin.last_addr`. `list`
+  changed, so it can make the server do no more than re-check. `web start`
+  starts the console (`Admin.start`, a new accept thread and sign-in
+  token) and replies with its sign-in link, or with the running console's
+  link; an omitted address reuses `Admin.last_addr`. `web stop`
+  (`Admin.stop`) ends its sessions and token, and `generation` ends old
+  keep-alive connections. `list`
   replies with the lines `user list` or `share list` would print from
   `serve`'s own store, which holds its ephemeral entries, so the CLI shows
   them (marked `ephemeral`) while a `serve` runs; the CLI first checks that
@@ -1158,22 +1057,21 @@ so after writing the store it tells `serve` over a Unix domain socket, and
 ### Browser UI (`index.html`, partly written)
 
 A single page with no build step and no external assets. So far:
-- **Sign-in** with the web password, and sign-out.
-- **Set SMB password**, defaulting to the signed-in user. It loads
-  `/nthash.wasm` and runs a self-test (the NT hash of `password` must be
-  `8846f7eaee8fb117ad06bdd830b7586c`). A live strength meter rates the
-  password as typed, and says so when the browser can't run the estimator.
-  On submit it checks only that the two entries match, then sends
-  `nt_hash`, or `password` when browser hashing is unavailable, and shows
-  any warnings returned.
+- **Sign-in** from a sign-in link (the page takes the fragment's token,
+  then removes it with `history.replaceState`) or a pasted token, and
+  sign-out.
+- **Set SMB password** for a user name, creating a missing user. It checks
+  only that the two entries match, then sends `password`, which the server
+  hashes.
 - **Shares** panel: each share with its path and comment, an `ephemeral`
   badge, and Read-only and Allow guests switches (real checkboxes, so
-  keyboards and screen readers work). A switch sends the whole share in a
-  `PUT /api/shares` with that flag flipped, disables the row's switches
-  while saving, then redraws from `GET /api/shares`; a failure puts the
-  switch back and shows the server's message, and warnings (such as the
-  ephemeral one) appear under the list. The panel says changes apply to new
-  connections ("Coupling to the SMB side" above).
+  keyboards and screen readers work). An ephemeral share's switches are
+  disabled, with a tooltip saying why. A switch sends the whole share in a
+  `PUT /api/shares` with that flag flipped, first confirming a tightening
+  change that would disconnect clients, disables the row's switches while
+  saving, then redraws from `GET /api/shares`; a failure puts the switch
+  back and shows the server's message. The panel says relaxing changes
+  apply to new connections ("Coupling to the SMB side" above).
 
 Every mutating `fetch` sends `X-Zsmbd: 1`.
 
@@ -1183,7 +1081,7 @@ Every mutating `fetch` sends `X-Zsmbd: 1`.
 
 | Shared thing | Protection | Notes |
 |---|---|---|
-| SQLite | `Db.mutex` (plus SQLite's own full mutex) | Short critical sections; results copied out before unlock. |
+| The store | `Db.mutex` | Short critical sections; results copied out before unlock. |
 | `server.Server` registries, nodes, config, and events | `Server.mutex` | Structural changes to a connection's sessions, trees, and opens also take it, so the monitor can read them safely. |
 | Counters | atomics | No lock. |
 | A connection's socket writes | per-connection write mutex | Writers are the connection's own thread and threads completing its CHANGE_NOTIFYs. |
@@ -1194,7 +1092,7 @@ Rules that keep this deadlock-free:
 
 1. Lock order is `Server.mutex` → per-connection mutexes. `Db.mutex` is a
    leaf: no other lock is acquired while it is held, and the server lock is
-   never held across a database call.
+   never held across a store call.
 2. No socket I/O happens while `Server.mutex` is held. `dirChanged` and the
    monitor copy what they need, take references, and unlock first.
 3. Only a connection's own thread mutates its sessions, trees, and opens, so
@@ -1241,7 +1139,6 @@ host callback).
 | Volume sizes | `statvfs` | `statfs` (Darwin struct layout declared in [vfs.zig](src/smb/vfs.zig)) |
 | Case sensitivity | usually case-sensitive; resolver falls back to a case-insensitive scan | APFS is usually case-insensitive already; the fallback rarely runs |
 | Port 445 | needs root or `CAP_NET_BIND_SERVICE` | needs root, and the built-in `smbd` must be off; macOS share listing (`smbutil view`) works only on 445 |
-| SQLite | distribution package (Fedora `sqlite-devel`, Alpine `sqlite-dev`) | system `libsqlite3` from the SDK; `-Dsqlite-prefix` for Homebrew |
 
 Supported build targets are macOS and Linux on x86_64 and aarch64.
 
@@ -1252,16 +1149,15 @@ Supported build targets are macOS and Linux on x86_64 and aarch64.
 The commands are in [AGENTS.md](AGENTS.md); this section adds what they
 cover.
 
-- `zig build` (`zig build run -- …` runs it) first compiles
-  [src/nthash_wasm.zig](src/nthash_wasm.zig) to WebAssembly and embeds it.
-  The version, from [build.zig.zon](build.zig.zon) alone, reaches the code
+- `zig build` (`zig build run -- …` runs it) links only libc. The
+  version, from [build.zig.zon](build.zig.zon) alone, reaches the code
   as `@import("build_options").version` (`zsmbd --version`, the startup
   log).
 - `zig build test` covers every component, notably: MD4 and AES-CCM
   vectors (CCM checked against `std`'s 13-byte-nonce implementation) and
-  the MS-NLMP 4.2.4 NTLMv2 vectors; the WebAssembly exports (natively,
-  against the server's results); the plain-text store (comment-keeping
-  edits, the users file's mode, outside edits, broken files); the file
+  the MS-NLMP 4.2.4 NTLMv2 vectors; the plain-text store (comment-keeping
+  edits, the users file's mode, outside edits, broken files) and its
+  read-only ephemeral entries; the file
   commands against a temporary directory (including share modes,
   delete-on-close, locks, path escapes, and server-side copy); the request
   loop (frame limits, compounds, credits, the fail-closed signature check);
@@ -1269,8 +1165,8 @@ cover.
   TREE_CONNECT for read-only shares, `IPC$`, and anonymous sessions); and
   the lifecycle (a TCP client accepted by `start`, dropped by `stop`, and
   refused afterward). libsmbd's tests (all of `smb/` and
-  `shared/`) build from [src/smbd.zig](src/smbd.zig) without SQLite,
-  against an in-memory `TestHost`. [test/c/smoke.c](test/c/smoke.c),
+  `shared/`) build from [src/smbd.zig](src/smbd.zig) in a binary of their
+  own, against an in-memory `TestHost`. [test/c/smoke.c](test/c/smoke.c),
   linked against `libsmbd.a`, drives the C interface: a C host, an SMB
   3.1.1 NEGOTIATE over TCP and over an adopted socket pair, stats and
   activity, stop, and a second server after the shared `Io` was freed.
@@ -1306,12 +1202,10 @@ cover.
   [build.zig.zon](build.zig.zon), attests provenance (`gh attestation
   verify FILE --repo idiomatic/zsmbd`), and publishes with `SHA256SUMS` and
   the version's [CHANGELOG.md](CHANGELOG.md) section.
-- Native runners keep the system libsqlite3: glibc builds target 2.34
-  (RHEL 9, Ubuntu 22.04, Debian 12, and later; checked on all three), and
-  macOS builds macOS 13. With an explicit target Zig searches no system
-  library paths, so `-Dsqlite-prefix` points at the SQLite to link. The
-  musl archives, for Alpine, need its `sqlite-libs`, and keep the native OS
-  and ABI so Zig still finds libsqlite3.
+- glibc builds target 2.34 (RHEL 9, Ubuntu 22.04, Debian 12, and later;
+  checked on all three), musl builds the native target, and macOS builds
+  macOS 13. Both Linux libcs stay in the matrix because the `zsmbd-dev`
+  archives serve embedders of either.
 - `-Dcpu` names a CPU with hardware AES because `std.crypto` picks
   hardware or software AES at compile time, and software AES makes signing
   about 15 times slower: `generic+aes+sha2` on aarch64 Linux,
@@ -1335,11 +1229,10 @@ cover.
 | Component | State |
 |---|---|
 | `proto`, `wire`, `crypto`, `spnego`, `ntlm`, `vfs`, `rpc` | Written and unit-tested. |
-| `db`, `auth`, CLI | Written and unit-tested. |
+| `store`, `auth`, CLI | Written and unit-tested (`zig build test` runs 57 tests across its binaries). |
 | Admin JSON API | Written; exercised with curl. |
-| `nthash_wasm` | Unit-tested natively; checked in a browser against server-side hashing. |
 | [smb/server.zig](src/smb/server.zig) | Exercised by the [files.zig](src/smb/files.zig) tests and a start-and-stop test over TCP; `serve` runs it through `start` and `wait`. |
-| libsmbd ([src/smbd.zig](src/smbd.zig), [smb/host.zig](src/smb/host.zig)) | Used by zsmbd and Humboldt (in its file system VMs); checked with macOS `mount_smbfs`, the activity view, and a control-socket kick. |
+| libsmbd ([src/smbd.zig](src/smbd.zig), [smb/host.zig](src/smb/host.zig)) | Used by zsmbd and Humboldt (in its file system VMs); checked with macOS `mount_smbfs` and the activity view. |
 | libsmbd C interface ([smbd_c.zig](src/smbd_c.zig), [include/smbd.h](include/smbd.h)) | [test/c/smoke.c](test/c/smoke.c) runs it against the static library; checked once by hand against the shared one. The header compiles as C99 and C++17. A pluggable file system is proposed in [DEVELOPMENT.md](DEVELOPMENT.md). |
 | [smb/conn.zig](src/smb/conn.zig) | Unit-tested and fuzzed; tried with Linux clients (test/interop). |
 | [smb/handshake.zig](src/smb/handshake.zig) | Unit-tested (SESSION_SETUP against an in-test NTLMv2 client), fuzzed, and used by the real clients below. |
@@ -1347,7 +1240,7 @@ cover.
 | macOS interop | macOS 15: keys and signatures verified independently from a capture; `smbutil view` lists shares only on port 445 (elsewhere "Broken pipe", RPC error `0x16c9a042`: macOS dials 445 for the pipe). macOS 27.2 (terrarium VM, port 4450, signing required), with captures: `mount_smbfs` and Finder's Connect to Server passed shell file operations (20 MB byte-identical round trips, case-only rename, case-insensitive lookup, a refused non-empty `rmdir`, a 200-character name, `rsync -a`, `cp -c`, `chmod 444`, `flock`, a read-only share, `df`) and Finder use (200-file views, a 300-file copy keeping a tag in a `._` file, eject) with no `STATUS_ACCESS_DENIED`, so the access checks `zsmbt` found are safe for Finder. Found: a related CLOSE after a failed request reported failure while closing the handle (fixed). Client oddities: [DEVELOPMENT.md](DEVELOPMENT.md). |
 | Windows 11 interop | Build 26300 (arm64, terrarium VM), port 4450 (`net use ... /TCPPORT:4450` or `New-SmbMapping -TcpPort`; a mapping belongs to one logon session), signing, and encryption after `set encrypt yes` and a restart (Windows reconnected by itself). Passed: PowerShell file operations (12 MB round trips with matching hashes, case-only rename, the read-only attribute, a Unicode name, a hidden dot-file, robocopy's second pass skipping all), Explorer with CHANGE_NOTIFY, revocation (`share readonly` and clearing the SMB password each dropped the client), and SIGTERM; no server errors. Not yet tried: guests (Windows refuses insecure guest logons by default), port 445, and Office-style locking. |
 | `web.Live` over `server.Server` | Unit-tested and run live: a raw TCP client listed and kicked, a settings save reloaded, a `mount_smbfs` session and tree shown until unmount. |
-| [web/index.html](src/web/index.html) | Sign-in, the SMB password form, and the Shares panel. |
-| Linux interop | [test/interop/run.sh](test/interop/run.sh) passes on Fedora and Alpine (aarch64, checked locally): `smbclient` and the kernel CIFS client, with signing, encryption, guests, and the control socket. It found, and guards, two kernel-client bugs. |
+| [web/index.html](src/web/index.html) | Token sign-in, the SMB password form, and the Shares panel; checked in a browser. |
+| Linux interop | [test/interop/run.sh](test/interop/run.sh) passes its 32 tests on Fedora (aarch64, checked locally), and CI runs it on Fedora and Alpine: `smbclient` and the kernel CIFS client, with signing, encryption, guests, the control socket, and console sign-in with the printed token. It found, and guards, two kernel-client bugs. |
 | `zsmbt` | `test/torture`: 169 tests, passing on macOS, Fedora, and Alpine (aarch64, checked locally). Found and fixed: four departures from MS-SMB2 (listing and attribute queries through handles without the right access, short buffers for variable-size QUERY_INFO classes, an ignored rename `RootDirectory`) and, on Linux, case-only renames doing nothing on a case-insensitive file system. `notify` guards CANCEL, which once ignored unsigned requests and those naming no session, leaving clients waiting forever (a suspect in macOS unmount hangs Humboldt found). To come: raw mode, compounds and credits, encryption, and hostile input. |
 | CI | Section 12. |

@@ -1,6 +1,6 @@
-//! Settings and shares in a plain-text file (`--config FILE`), in place of
-//! SQLite. The file may be edited by hand; a changed file is reloaded on the
-//! next lookup. zsmbd's own edits keep everything they don't change
+//! Settings and shares in a plain-text file (`--config FILE`), or in memory
+//! when `serve` is given none. The file may be edited by hand; a changed
+//! file is reloaded on the next lookup. zsmbd's own edits keep everything they don't change
 //! (comments, order, layout):
 //!
 //!     # Settings come before the first section; comments are whole lines.
@@ -28,7 +28,9 @@ const Setting = struct { key: []u8, value: []u8 };
 
 /// Settings and shares in one configuration file.
 pub const Conf = struct {
-    file: File,
+    gpa: Allocator,
+    /// Null: in memory only, so changes end with the process.
+    file: ?File = null,
     text: []u8 = &.{},
     settings: std.ArrayList(Setting) = .empty,
     shares: std.ArrayList(Share) = .empty,
@@ -36,25 +38,32 @@ pub const Conf = struct {
     pub fn open(gpa: Allocator, io: Io, path: []const u8) Error!*Conf {
         const c = try gpa.create(Conf);
         // Once `file` is open, `close` frees `c` too.
-        c.* = .{ .file = File.open(gpa, io, path) catch |e| {
+        c.* = .{ .gpa = gpa, .file = File.open(gpa, io, path) catch |e| {
             gpa.destroy(c);
             return e;
         } };
         errdefer c.close();
         try c.refresh();
-        if (c.file.broken) return error.Store;
+        if (c.file.?.broken) return error.Store;
+        return c;
+    }
+
+    /// Settings and shares that live only in memory, starting empty.
+    pub fn memory(gpa: Allocator) Allocator.Error!*Conf {
+        const c = try gpa.create(Conf);
+        c.* = .{ .gpa = gpa };
         return c;
     }
 
     pub fn close(c: *Conf) void {
-        const gpa = c.file.gpa;
+        const gpa = c.gpa;
         c.clear();
-        c.file.close();
+        if (c.file) |*f| f.close();
         gpa.destroy(c);
     }
 
     fn clear(c: *Conf) void {
-        const gpa = c.file.gpa;
+        const gpa = c.gpa;
         for (c.settings.items) |x| {
             gpa.free(x.key);
             gpa.free(x.value);
@@ -69,19 +78,20 @@ pub const Conf = struct {
     /// Reload the file if it changed. A file that no longer parses is
     /// reported once, and the previous contents stay in use.
     fn refresh(c: *Conf) Error!void {
-        const text = try c.file.changed() orelse return;
+        const f = if (c.file) |*f| f else return;
+        const text = try f.changed() orelse return;
         if (c.install(text)) {
-            c.file.broken = false;
+            f.broken = false;
         } else |e| {
-            c.file.gpa.free(text);
+            c.gpa.free(text);
             if (e == error.OutOfMemory) return e;
-            c.file.broken = true;
+            f.broken = true;
         }
     }
 
     /// Parse `text` (taking ownership on success) as the new configuration.
     fn install(c: *Conf, text: []u8) Error!void {
-        const gpa = c.file.gpa;
+        const gpa = c.gpa;
         var settings: std.ArrayList(Setting) = .empty;
         var shares: std.ArrayList(Share) = .empty;
         errdefer {
@@ -93,7 +103,7 @@ pub const Conf = struct {
             for (shares.items) |x| x.free(gpa);
             shares.deinit(gpa);
         }
-        try parseConf(gpa, c.file.path, text, &settings, &shares);
+        try parseConf(gpa, if (c.file) |f| f.path else "settings", text, &settings, &shares);
         c.clear();
         c.text = text;
         c.settings = settings;
@@ -102,18 +112,18 @@ pub const Conf = struct {
 
     fn edit(c: *Conf) Error!Editor {
         try c.refresh();
-        try c.file.writable();
-        return Editor.init(c.file.gpa, c.text);
+        if (c.file) |*f| try f.writable();
+        return Editor.init(c.gpa, c.text);
     }
 
     /// Install edited text: parse it, then write it.
     fn commit(c: *Conf, ed: *Editor) Error!void {
         const text = try ed.text();
         c.install(text) catch |e| {
-            c.file.gpa.free(text);
+            c.gpa.free(text);
             return e;
         };
-        try c.file.write(c.text, 0o644);
+        if (c.file) |*f| try f.write(c.text, 0o644);
     }
 
     pub fn getSetting(c: *Conf, gpa: Allocator, key: []const u8) Error!?[]u8 {
@@ -138,11 +148,7 @@ pub const Conf = struct {
         }
         try out.ensureUnusedCapacity(gpa, c.shares.items.len);
         for (c.shares.items) |x| out.appendAssumeCapacity(try x.dupe(gpa));
-        std.mem.sort(Share, out.items, {}, struct {
-            fn lt(_: void, a: Share, b: Share) bool {
-                return std.ascii.lessThanIgnoreCase(a.name, b.name);
-            }
-        }.lt);
+        db.sortByName(Share, out.items);
         return out.toOwnedSlice(gpa);
     }
 
@@ -537,6 +543,20 @@ test "a file that doesn't parse fails to open" {
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "zsmbd.conf", .data = "not a setting\n" });
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     try testing.expectError(error.Store, Conf.open(testing.allocator, testing.io, try tmpPath(&tmp, &buf, "zsmbd.conf")));
+}
+
+test "in memory, changes apply and nothing is written" {
+    const c = try Conf.memory(testing.allocator);
+    defer c.close();
+    try c.setSetting("workgroup", "HOME");
+    try c.putShare(.{ .name = "docs", .path = "/srv/docs", .read_only = true });
+    const wg = (try c.getSetting(testing.allocator, "workgroup")).?;
+    defer testing.allocator.free(wg);
+    try testing.expectEqualStrings("HOME", wg);
+    const shares = try c.listShares(testing.allocator);
+    defer db.freeShares(testing.allocator, shares);
+    try testing.expect(shares.len == 1 and shares[0].read_only);
+    try testing.expect(try c.deleteShare("DOCS"));
 }
 
 test "a share the file can't hold is an error, not a crash" {

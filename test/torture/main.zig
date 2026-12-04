@@ -7,6 +7,7 @@ const Io = std.Io;
 const net = Io.net;
 const Allocator = std.mem.Allocator;
 const h = @import("harness.zig");
+const crypto = @import("crypto");
 
 const suites = .{
     @import("suites/negotiate.zig"),
@@ -180,15 +181,20 @@ const Fixture = struct {
         defer gpa.free(share_arg);
         const share2_arg = try std.fmt.allocPrint(gpa, "data2:{s}", .{share2_dir});
         defer gpa.free(share2_arg);
-        const user_arg = try std.fmt.allocPrint(gpa, "hal:{s}", .{password});
-        defer gpa.free(user_arg);
+        // The user goes in on stdin, as a users-file line, never in argv.
+        const nt = std.fmt.bytesToHex(try crypto.ntHash(gpa, password), .lower);
+        var line_buf: [64]u8 = undefined;
+        const line = try std.fmt.bufPrint(&line_buf, "hal:{s}\n", .{&nt});
         var child = try std.process.spawn(io, .{
-            .argv = &.{ exe, "--db", "none", "serve", "--smb", listen, "--share", share_arg, "--share", share2_arg, "--smb-user", user_arg },
-            .stdin = .ignore,
+            .argv = &.{ exe, "--users", "-", "serve", "--smb", listen, "--share", share_arg, "--share", share2_arg },
+            .stdin = .pipe,
             .stdout = .ignore,
             .stderr = .{ .file = log_file },
         });
         errdefer child.kill(io);
+        child.stdin.?.writeStreamingAll(io, line) catch return error.ServerDidNotStart;
+        child.stdin.?.close(io);
+        child.stdin = null;
 
         // Wait for its log to say where it listens.
         const marker = "SMB on 127.0.0.1:";

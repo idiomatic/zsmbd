@@ -5,12 +5,10 @@
 //! one request line per connection and one reply line:
 //!
 //!     share NAME   a share changed or was deleted
-//!     share-kick writable|guests NAME   the same, and after a change that
-//!                  relaxed it, drop the clients still acting on the old
-//!                  rules (read-only trees, or anonymous sessions)
 //!     user NAME    a user changed or was deleted
 //!     settings     reload the settings
-//!     web start [[ADDR:]PORT]   start the web console
+//!     web start [[ADDR:]PORT]   start the web console, or if it runs,
+//!                  reply with its sign-in link
 //!     web stop     stop the web console
 //!     list users   the users `serve` sees, ephemeral ones included
 //!     list shares  the shares likewise
@@ -29,7 +27,6 @@ const builtin = @import("builtin");
 const Io = std.Io;
 const net = Io.net;
 const Allocator = std.mem.Allocator;
-const Kick = @import("../store/store.zig").Kick;
 
 pub const max_line = 256;
 pub const suffix = ".sock";
@@ -37,7 +34,7 @@ pub const suffix = ".sock";
 pub const max_path = 100;
 
 pub const Request = union(enum) {
-    share: struct { name: []const u8, kick: Kick = .none },
+    share: []const u8,
     user: []const u8,
     settings,
     /// The address argument, if any.
@@ -70,16 +67,7 @@ pub fn parse(line: []const u8) ?Request {
     const arg = l[space + 1 ..];
     if (arg.len == 0 or arg.len > 128) return null;
     for (arg) |ch| if (ch < 0x20 or ch == 0x7f) return null;
-    if (std.mem.eql(u8, l[0..space], "share")) return .{ .share = .{ .name = arg } };
-    if (std.mem.eql(u8, l[0..space], "share-kick")) {
-        const sp = std.mem.indexOfScalar(u8, arg, ' ') orelse return null;
-        const name = arg[sp + 1 ..];
-        if (name.len == 0) return null;
-        const kick: Kick = if (std.mem.eql(u8, arg[0..sp], "writable")) .writable //
-            else if (std.mem.eql(u8, arg[0..sp], "guests")) .guests //
-            else return null;
-        return .{ .share = .{ .name = name, .kick = kick } };
-    }
+    if (std.mem.eql(u8, l[0..space], "share")) return .{ .share = arg };
     if (std.mem.eql(u8, l[0..space], "user")) return .{ .user = arg };
     return null;
 }
@@ -128,7 +116,7 @@ fn parseListHead(line: []const u8) ?usize {
 /// returns how many connections it dropped.
 pub const Hooks = struct {
     ctx: ?*anyopaque = null,
-    share: *const fn (ctx: ?*anyopaque, name: []const u8, kick: Kick) usize,
+    share: *const fn (ctx: ?*anyopaque, name: []const u8) usize,
     user: *const fn (ctx: ?*anyopaque, name: []const u8) usize,
     settings: *const fn (ctx: ?*anyopaque) void,
     /// Starts the web console (at an optional address); the reply text, if
@@ -149,7 +137,7 @@ pub const reply_max = 320;
 pub fn handle(h: Hooks, gpa: Allocator, line: []const u8, buf: []u8) Reply {
     const req = parse(line) orelse return .{ .err = "unknown command" };
     return switch (req) {
-        .share => |s| .{ .ok = h.share(h.ctx, s.name, s.kick) },
+        .share => |name| .{ .ok = h.share(h.ctx, name) },
         .user => |name| .{ .ok = h.user(h.ctx, name) },
         .settings => blk: {
             h.settings(h.ctx);
@@ -170,16 +158,14 @@ pub fn handle(h: Hooks, gpa: Allocator, line: []const u8, buf: []u8) Reply {
 pub const Where = struct {
     /// `--socket`: a path, or "none".
     arg: ?[]const u8 = null,
-    /// The SQLite database, when a part uses one.
-    db: ?[]const u8 = null,
     config: ?[]const u8 = null,
     users: ?[]const u8 = null,
 };
 
 /// The socket path, or null for none: `--socket` wins ("none" disables);
-/// otherwise beside the first persistent store (database, then `--config`,
-/// then `--users`); an in-memory store has nothing to notify about. The
-/// caller frees the result.
+/// otherwise beside the first file of the store (`--config`, then
+/// `--users`); an in-memory store has nothing to notify about. The caller
+/// frees the result.
 pub fn pathFor(gpa: Allocator, w: Where) error{ NameTooLong, OutOfMemory }!?[]u8 {
     if (w.arg) |a| {
         if (std.mem.eql(u8, a, "none")) return null;
@@ -187,7 +173,6 @@ pub fn pathFor(gpa: Allocator, w: Where) error{ NameTooLong, OutOfMemory }!?[]u8
         return try gpa.dupe(u8, a);
     }
     const base = blk: {
-        if (w.db) |d| if (!std.mem.eql(u8, d, ":memory:")) break :blk d;
         if (w.config) |c| break :blk c;
         if (w.users) |u| break :blk u;
         return null;
@@ -418,14 +403,9 @@ const testing = std.testing;
 const long: [200]u8 = @splat('x');
 
 test "requests parse, and everything else is refused" {
-    try testing.expectEqualStrings("docs", parse("share docs").?.share.name);
-    try testing.expectEqual(Kick.none, parse("share docs").?.share.kick);
-    try testing.expectEqual(Kick.writable, parse("share-kick writable Team files").?.share.kick);
-    try testing.expectEqualStrings("Team files", parse("share-kick guests Team files").?.share.name);
-    try testing.expect(parse("share-kick") == null);
-    try testing.expect(parse("share-kick writable") == null);
-    try testing.expect(parse("share-kick writable ") == null);
-    try testing.expect(parse("share-kick everyone docs") == null);
+    try testing.expectEqualStrings("docs", parse("share docs").?.share);
+    try testing.expectEqualStrings("Team files", parse("share Team files").?.share);
+    try testing.expect(parse("share-kick writable docs") == null);
     try testing.expectEqualStrings("hal 9000", parse("user hal 9000\r").?.user);
     try testing.expect(parse("settings").? == .settings);
     try testing.expect(parse("settings now") == null);
@@ -457,7 +437,6 @@ const Count = struct {
     shares: usize = 0,
     users: usize = 0,
     reloads: usize = 0,
-    kick: Kick = .none,
     last: [32]u8 = undefined,
     last_len: usize = 0,
 
@@ -468,10 +447,9 @@ const Count = struct {
         c.last_len = @min(name.len, c.last.len);
         @memcpy(c.last[0..c.last_len], name[0..c.last_len]);
     }
-    fn share(ctx: ?*anyopaque, name: []const u8, kick: Kick) usize {
+    fn share(ctx: ?*anyopaque, name: []const u8) usize {
         const c = from(ctx);
         c.shares += 1;
-        c.kick = kick;
         c.note(name);
         return 2;
     }
@@ -491,7 +469,7 @@ const Count = struct {
         return .{ .text = "stopped" };
     }
     fn listUsers(_: ?*anyopaque, gpa: Allocator) anyerror![]u8 {
-        return gpa.dupe(u8, "hal\tsmb\nart\tweb\tephemeral\n");
+        return gpa.dupe(u8, "hal\tpassword\nart\tno password\tephemeral\n");
     }
     fn listShares(_: ?*anyopaque, gpa: Allocator) anyerror![]u8 {
         return gpa.dupe(u8, "");
@@ -507,9 +485,7 @@ test "requests run the hooks" {
     var hb: [reply_max]u8 = undefined;
     try testing.expectEqual(@as(usize, 2), handle(h, testing.allocator, "share docs", &hb).ok);
     try testing.expectEqualStrings("docs", c.last[0..c.last_len]);
-    try testing.expectEqual(Kick.none, c.kick);
-    try testing.expectEqual(@as(usize, 2), handle(h, testing.allocator, "share-kick guests docs", &hb).ok);
-    try testing.expectEqual(Kick.guests, c.kick);
+    try testing.expectEqual(@as(usize, 2), handle(h, testing.allocator, "share Team files", &hb).ok);
     try testing.expectEqual(@as(usize, 1), handle(h, testing.allocator, "user art", &hb).ok);
     try testing.expectEqual(@as(usize, 0), handle(h, testing.allocator, "settings", &hb).ok);
     try testing.expectEqualStrings("unknown command", handle(h, testing.allocator, "reboot", &hb).err);
@@ -523,19 +499,18 @@ test "requests run the hooks" {
 
 test "the socket sits beside the first persistent store" {
     const g = testing.allocator;
-    const a = (try pathFor(g, .{ .db = "var/z.db", .config = "c.conf" })).?;
+    const a = (try pathFor(g, .{ .config = "var/zsmbd.conf", .users = "var/users" })).?;
     defer g.free(a);
-    try testing.expectEqualStrings("var/z.db.sock", a);
-    const b = (try pathFor(g, .{ .db = ":memory:", .users = "etc/users" })).?;
+    try testing.expectEqualStrings("var/zsmbd.conf.sock", a);
+    const b = (try pathFor(g, .{ .users = "etc/users" })).?;
     defer g.free(b);
     try testing.expectEqualStrings("etc/users.sock", b);
-    const c = (try pathFor(g, .{ .arg = "/run/zsmbd.sock", .db = "z.db" })).?;
+    const c = (try pathFor(g, .{ .arg = "/run/zsmbd.sock", .config = "z.conf" })).?;
     defer g.free(c);
     try testing.expectEqualStrings("/run/zsmbd.sock", c);
-    try testing.expectEqual(null, try pathFor(g, .{ .arg = "none", .db = "z.db" }));
-    try testing.expectEqual(null, try pathFor(g, .{ .db = ":memory:" }));
+    try testing.expectEqual(null, try pathFor(g, .{ .arg = "none", .config = "z.conf" }));
     try testing.expectEqual(null, try pathFor(g, .{}));
-    try testing.expectError(error.NameTooLong, pathFor(g, .{ .db = long[0..99] }));
+    try testing.expectError(error.NameTooLong, pathFor(g, .{ .config = long[0..99] }));
 }
 
 fn tmpSocket(tmp: *testing.TmpDir, buf: []u8) ![]const u8 {
@@ -569,7 +544,7 @@ test "a client reaches a listening server; stale sockets are replaced" {
     try testing.expectEqualStrings("up on 8445", notify(testing.io, path, "web start 8445", &nb).text);
     const users = fetchList(testing.io, testing.allocator, path, .users, &nb).lines;
     defer testing.allocator.free(users);
-    try testing.expectEqualStrings("hal\tsmb\nart\tweb\tephemeral\n", users);
+    try testing.expectEqualStrings("hal\tpassword\nart\tno password\tephemeral\n", users);
     const shares = fetchList(testing.io, testing.allocator, path, .shares, &nb).lines;
     defer testing.allocator.free(shares);
     try testing.expectEqualStrings("", shares);
@@ -598,7 +573,7 @@ test "fuzz: control requests and replies" {
     try @import("../shared/fuzz.zig").run({}, struct {
         fn one(_: void, in: []const u8) !void {
             if (parse(in)) |req| switch (req) {
-                .share => |s| try testing.expect(s.name.len > 0 and s.name.len <= 128),
+                .share => |name| try testing.expect(name.len > 0 and name.len <= 128),
                 .user => |name| try testing.expect(name.len > 0 and name.len <= 128),
                 .settings, .web_stop, .list => {},
                 .web_start => |a| if (a) |x| try testing.expect(x.len > 0 and x.len <= 64),
@@ -606,5 +581,5 @@ test "fuzz: control requests and replies" {
             _ = parseReply(in);
             _ = parseListHead(in);
         }
-    }.one, &.{ "share docs", "share-kick writable Team files", "user hal\r", "settings", "list users", "ok 12\n", "err nope", "list 3\n" });
+    }.one, &.{ "share docs", "share Team files", "user hal\r", "settings", "list users", "ok 12\n", "err nope", "list 3\n" });
 }

@@ -15,9 +15,9 @@ vulnerabilities privately to the maintainer.
 | 5 | Authentication tokens | anyone on the network | `spnego.parseClientToken`, `ntlm.authenticate` (NTLMv2 only, constant-time proof check); SMB 3.1.1+ only, so preauthentication integrity binds session keys to the negotiation against downgrades | MS-NLMP 4.2.4 vectors, `fuzz: parseClientToken`, `fuzz: NEGOTIATE and AUTHENTICATE parsing` |
 | 6 | DCE/RPC on `IPC$` | anonymous sessions | `rpc.Pipe.write` (fragment length, auth trailer, 64 KiB stub cap, 256 KiB unread-response cap, requests only after a bind, one pass over the input) | `bind then NetrShareEnum level 1`, `a flood of PDUs is refused once responses back up`, `fuzz: DCE/RPC pipe` |
 | 7 | UTF-16 names | all of the above | `wire.utf16ToUtf8` (invalid sequences become U+FFFD) | `fuzz: UTF-16 decoding round-trips` |
-| 8 | Admin HTTP API | web pages in the admin's browser; local users | `X-Zsmbd: 1` on every POST, PUT, and DELETE; SameSite=Strict HttpOnly cookie; no CORS; 64 KiB body cap (a larger body closes the connection unread); at most 64 connections, each read and write within 30 s; one sign-in at a time, each failure holding the next for 750 ms; on loopback, a `Host` of `localhost`, `127.x.x.x`, or `[::1]`; bodies parsed by `std.json` (std's parser, not fuzzed here) into typed structs, refusing unknown fields where a typo would drop a password | `fuzz: cookie and query parsing`, `a loopback console answers only to loopback names`, `the API answers over a socket: sign-in, then a share change without a kick`, `a session ends when its user's web password changes elsewhere` |
+| 8 | Admin HTTP API | web pages in the admin's browser; local users | sign-in only with the running console's 256-bit token, compared in constant time (`Admin.signIn`), which reaches the browser in a link's fragment (kept out of request logs and, with `Referrer-Policy: no-referrer`, out of Referer); `X-Zsmbd: 1` on every POST, PUT, and DELETE; SameSite=Strict HttpOnly cookie; no CORS; 64 KiB body cap (a larger body closes the connection unread); at most 64 connections, each read and write within 30 s; on loopback, a `Host` of `localhost`, `127.x.x.x`, or `[::1]`; bodies parsed by `std.json` (std's parser, not fuzzed here) into typed structs, refusing unknown fields where a typo would drop a password | `fuzz: cookie and query parsing`, `a loopback console answers only to loopback names`, `the API answers over a socket: sign-in, then a share change`, `only the running console's token signs in, and stopping ends sessions`; interop `web-sign-in-with-printed-token` |
 | 9 | Text configuration and users files | local users who can write them | `textconf.parseConf`, `textusers.parseUsers`; a broken file keeps the last good contents and blocks writes | `fuzz: configuration parsing and editing`, `fuzz: users file parsing` |
-| 9a | `serve` flags and stdin users: `--share`, `--user`, `--smb-user`, `--web-user`, `--users -` | the invoking user; other local users reading `ps` | `ephemeral.Spec` (`addShare`, `addLine`, `addText`, `addPassword`: the validators of `share add` and `user add`); entries change only in memory, through the web console (`Db`); argv secrets masked after parsing (`cli.maskSecret`) | [policy/ephemeral.zig](src/policy/ephemeral.zig) unit tests, `fuzz: ephemeral login and share specs` |
+| 9a | `serve --share` and stdin users (`--users -`) | the invoking user | `ephemeral.Spec` (`addShare`, `addText`: the validators of `share add` and `user add`); no secrets in argv; entries never change, and none takes a stored entry's name (`Db.addEphemeralShare`, `Db.addEphemeralUser`) | [policy/ephemeral.zig](src/policy/ephemeral.zig) and [store/store.zig](src/store/store.zig) unit tests, `fuzz: ephemeral login and share specs`; interop `ephemeral-share-cannot-take-stored-name` |
 | 10 | Validation of admin input | admins, the CLI | [policy/auth.zig](src/policy/auth.zig): `validateUserName`, `validateShareName`, `validateSharePath`, `validateComment`, `normalizeSetting` | `validation` |
 | 11 | SMB frames and compound chains | anyone on the network | `conn.readFrame` (4 MiB + 64 KiB cap), `conn.nextInChain` (alignment and bounds), `Credits` (message-ID window), `conn.smb1OffersSmb2`; bad or missing AES-CMAC signatures (`conn.signatureValid`) and plain frames on encrypting sessions refused, except an unsigned CANCEL (verified only when flagged signed, MS-SMB2 3.3.5.16) may end a pending CHANGE_NOTIFY on its connection; a transform frame (`conn.transformSession`, `conn.unseal`) that doesn't name a keyed session, match its size, decrypt, and carry only that session's requests closes the connection | [conn.zig](src/smb/conn.zig) unit tests, `fuzz: frames, compound chains, and credits` |
 | 12 | NEGOTIATE, SESSION_SETUP, and TREE_CONNECT | anyone on the network (NEGOTIATE, SESSION_SETUP); SMB sessions (TREE_CONNECT) | `handshake.negotiate` (bounds-checked contexts, SHA-512 required, one of each context), `handshake.sessionSetup` (64 sessions per connection, never compounded, failed exchanges removed, mechListMIC checked in constant time, no binding or reauthentication), `handshake.treeConnect` and `shareName` (path syntax, share lookup, `realpath`, anonymous rules, 256 trees per session) | [handshake.zig](src/smb/handshake.zig) unit tests, `fuzz: NEGOTIATE, SESSION_SETUP, and TREE_CONNECT` |
@@ -28,22 +28,17 @@ vulnerabilities privately to the maintainer.
 
 | Secret | Stored as | Notes |
 |---|---|---|
-| SMB password | NT hash (MD4 of UTF-16LE) | Password-equivalent ("pass the hash"). In SQLite or the users file (mode 0600, the database's too when zsmbd creates it; a warning when others can read either). The web console hashes it in the browser ([nthash_wasm.zig](src/nthash_wasm.zig)). |
-| Web password | argon2id (t=2, m=19 MiB) | [policy/auth.zig](src/policy/auth.zig): `hashPassword`, `verifyPassword`. |
-| Session token | 256 bits from the OS's entropy (`randomSecure`), in memory | In a hash map; 12-hour sliding expiry; ended by changing or clearing the user's web password, or deleting the user. |
+| SMB password | NT hash (MD4 of UTF-16LE) | Password-equivalent ("pass the hash"). In the users file (mode 0600; a warning when others can read it), or in memory. The web console sends the password to the server, which hashes it. |
+| Console sign-in token | 256 bits from the OS's entropy (`randomSecure`), in memory | One per start of the console; printed by `serve` to the terminal (not the log) and given by `web start` over the control socket; ended by `web stop`. |
+| Session token | 256 bits from the OS's entropy (`randomSecure`), in memory | In a hash map; 12-hour sliding expiry; ended by `web stop` or sign-out. |
 | SMB session keys | in memory | Derived with `crypto.kdf`; copied into each pending `Notify` so another thread can sign or seal. |
 
-`serve` copies password and hash arguments, then masks them with `X`
-in argv before the store opens (`ps` shows the login and `XXXX`,
-revealing the length). Still exposed: the moment between `exec` and
-the wipe, shell history, audit logs, and whatever launched `serve`, so
-`serve` warns when one is given. Plaintext passwords are wiped (`secureZero`)
-after use in the CLI (its copy and the stdin buffer), the WebAssembly
-module, the users-file writer, and the web console's request buffer
-and body; JSON values parsed from a body live in a per-request arena,
-freed but not wiped. A signal at a password prompt restores echo
-first. The first-run `admin` password and session tokens come from
-`randomSecure`.
+No secret is ever an argument: logins reach `serve` through the users
+file or stdin (`--users -`). Plaintext passwords are wiped (`secureZero`)
+after use in the CLI (its copy and the stdin buffer), the users-file
+writer, and the web console's request buffer and body; JSON values
+parsed from a body live in a per-request arena, freed but not wiped. A
+signal at a password prompt restores echo first.
 
 ## Review checklist for changes
 
@@ -53,7 +48,7 @@ first. The first-run `admin` password and session tokens come from
 - New parsers of untrusted input get a fuzz target
   ([shared/fuzz.zig](src/shared/fuzz.zig)) and a row in the table
   above.
-- No lock is held across socket I/O or a database call
+- No lock is held across socket I/O
   ([ARCHITECTURE.md](ARCHITECTURE.md) section 9).
 - Secrets never reach logs, URLs, or error messages.
 
@@ -94,12 +89,16 @@ Bugs fuzzing found, since fixed:
   each at most 2 KiB, while it sends a frame a minute; the connection
   caps bound the total.
 - **No TLS on the admin server.** It listens on 127.0.0.1 by default;
-  elsewhere NT hashes and session cookies cross plain HTTP.
+  elsewhere the sign-in token, session cookies, and SMB passwords cross
+  plain HTTP.
 - **No `Host` header check off loopback.** A console on another address
   (`--web 0.0.0.0:PORT`) accepts any `Host`, so a DNS-rebinding page
-  reaches it as same-origin: without a session cookie, but able to try
-  passwords one at a time.
-- **Sign-ins queue.** A stream of failed sign-ins delays a real one.
+  reaches it as same-origin, but without a session cookie or the
+  256-bit token it can't sign in.
+- **The token is the only account.** Whoever holds it administers
+  everything, with no per-person accounts or roles; it is printed to the
+  terminal that started `serve`, which may be captured (a service
+  manager's journal, for one).
 - **Few spec vectors for SMB crypto.** Only AES-CMAC has a known-answer
   test; key derivation, signing, and encryption are checked against
   in-test clients, real clients (Linux, macOS, Windows; macOS 15's keys

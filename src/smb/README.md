@@ -7,7 +7,7 @@ the log, so libsmbd stores nothing. zsmbd is a host too; its store adapter
 is in [cli.zig](../cli.zig).
 
 The library is [src/smbd.zig](../smbd.zig) (the `smbd` module), this
-directory, and [src/shared/](../shared/). It links only libc, not SQLite.
+directory, and [src/shared/](../shared/). It links only libc.
 Its design is in [ARCHITECTURE.md](../../ARCHITECTURE.md) section 6,
 "Embedding".
 

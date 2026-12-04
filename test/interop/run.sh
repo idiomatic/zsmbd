@@ -18,7 +18,7 @@ npass=0
 nfail=0
 nskip=0
 
-Z() { "$BIN" --db "$W/z.db" "$@"; }
+Z() { "$BIN" --config "$W/zsmbd.conf" --users "$W/users" "$@"; }
 
 cleanup() {
     umount "$W/mnt" 2>/dev/null
@@ -54,8 +54,8 @@ anon() {
 
 start_server() {
     # Not through Z: $! must be zsmbd itself, to be killed and inspected.
-    "$BIN" --db "$W/z.db" serve --smb "127.0.0.1:$PORT" --web 127.0.0.1:8445 \
-        --web-user ops:SECRETPW >"$W/server.log" 2>&1 &
+    "$BIN" --config "$W/zsmbd.conf" --users "$W/users" serve \
+        --smb "127.0.0.1:$PORT" --web 127.0.0.1:8445 >"$W/server.log" 2>&1 &
     SP=$!
     n=0
     until grep -q "control socket" "$W/server.log" 2>/dev/null; do
@@ -73,7 +73,7 @@ stop_server() {
     kill "$SP" 2>/dev/null
     wait "$SP" 2>/dev/null
     SP=
-    rm -f "$W/z.db.sock"
+    rm -f "$W/zsmbd.conf.sock"
 }
 
 # ---------------------------------------------------------------- tests
@@ -160,10 +160,22 @@ parallel_sessions() { # COUNT [enc]
 parallel_100() { parallel_sessions 100; }
 parallel_20_encrypted() { parallel_sessions 20 enc; }
 
-argv_secrets_masked() {
-    cmdline=$(tr '\0' ' ' <"/proc/$SP/cmdline")
-    echo "$cmdline"
-    ! echo "$cmdline" | grep -q SECRETPW && echo "$cmdline" | grep -q 'ops:XXXXXXXX'
+# login TOKEN: the HTTP status of a console sign-in with TOKEN.
+login() {
+    curl -s -o /dev/null -w '%{http_code}' -H 'X-Zsmbd: 1' -H 'Content-Type: application/json' \
+        --data "{\"token\":\"$1\"}" http://127.0.0.1:8445/api/login
+}
+
+web_sign_in_with_printed_token() {
+    tok=$(sed -n 's/.*#token=\([0-9a-f]*\).*/\1/p' "$W/server.log" | tail -n 1)
+    echo "token: $tok"
+    [ "$(login "$tok")" = 200 ] && [ "$(login "${tok}0")" = 401 ]
+}
+
+ephemeral_share_cannot_take_stored_name() {
+    out=$(Z serve --smb 127.0.0.1:0 --share "data:$W/pub" 2>&1 </dev/null)
+    echo "$out"
+    echo "$out" | grep -q 'a stored entry has that name'
 }
 
 encryption_in_use() {
@@ -280,7 +292,7 @@ PY
 }
 
 # Control socket, with a client mounted: tightening drops it; relaxing
-# alone leaves it on the old rules; --kick makes it reconnect.
+# leaves it on the old rules until it reconnects.
 control_readonly_denies() {
     Z share readonly data >/dev/null && sleep 1 && ! touch "$M/ro1"
 }
@@ -289,8 +301,8 @@ control_relax_keeps_old_view() {
     Z share readwrite data >/dev/null && sleep 1 && ! touch "$M/ro2"
 }
 
-control_kick_picks_up_change() {
-    Z share readwrite --kick data >/dev/null && sleep 1 && touch "$M/rw1"
+control_remount_picks_up_change() {
+    umount "$M" && kernel_mount && touch "$M/rw1"
 }
 
 control_nopasswd_drops_client() {
@@ -332,7 +344,8 @@ t read-only-share-denies-writes read_only_share_denies_writes
 t guest-warning-logged guest_warning_logged
 t guests-refused-while-signing-required guests_refused_while_signing_required
 t parallel-100-sessions parallel_100
-t argv-secrets-masked argv_secrets_masked
+t web-sign-in-with-printed-token web_sign_in_with_printed_token
+t ephemeral-share-cannot-take-stored-name ephemeral_share_cannot_take_stored_name
 
 echo "== kernel CIFS client"
 # skip_kernel WHY: a skip, or a failure when the kernel tests are required.
@@ -371,7 +384,7 @@ else
     echo "== control socket, kernel client mounted"
     t control-readonly-denies control_readonly_denies
     t control-relax-keeps-old-view control_relax_keeps_old_view
-    t control-kick-picks-up-change control_kick_picks_up_change
+    t control-remount-picks-up-change control_remount_picks_up_change
     t control-web-stop-start control_web_stop_start
     t control-nopasswd-drops-client control_nopasswd_drops_client
     umount "$M" 2>/dev/null

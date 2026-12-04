@@ -73,22 +73,19 @@ marked "reproduced" were run; the rest were read from code.
   schema; return an `Activity` snapshot for `web/` to serialize
   (`smbd_activity_json` stays JSON for C hosts, an exception in
   [AGENTS.md](AGENTS.md)).
-* **Boolean blindness:** `Location.users` plus `users_stdin`, and
-  `db_given`, `db_none`, and `memory_only` in `main` (`Db.users_in` is
-  now an enum); `--web`/`--both` compared as strings; `shareCmd`'s
-  `kick: bool`; event kinds as strings through `Host.log` and the C
+* **Boolean blindness:** `Location.users` plus `users_stdin`; event kinds as strings through `Host.log` and the C
   callback; `Negotiated.dialect` and `cipher` as `u16`s; `Watch` rows
   told apart by `tree_id == 0`; `sign`/`encrypt` bools where a
   protection union fits; `openFile(create, excl, trunc)`;
   `client: bool` in NTLM key derivation; `is_write` in `lockConflict`.
-* **Control flags:** web `changeUser(create, no_smb, no_web)`;
-  `revokePasswords(smb, web)`; `warnGuestSigning(?name)`;
+* **Control flags:** `warnGuestSigning(?name)`;
   `printUsage(?cmd)`; `files.closeAll` and `dropWatch` with null
   meaning all; `vfs.unlink(is_dir)`; `setDelete(value)`;
   `copyChunk(need_read)`; `winPath(leading)`.
-* **Waiting outside `std.Io`:** the web console's detached threads (so
-  `serve` must `exit` rather than unwind, and `Admin.stop` leaks the
-  listener if its self-connect fails); `Shutdown`'s raw thread and pipe
+* **Waiting outside `std.Io`:** the web console's raw threads (its
+  connection threads are detached, so `serve` must `exit` rather than
+  unwind, and `Admin.stop` leaves the accept thread and its listener if
+  its self-connect fails); `Shutdown`'s raw thread and pipe
   (spins on a 0 read; no `CLOEXEC`); all file I/O in
   [vfs.zig](src/smb/vfs.zig) (no cancellation; uneven `EINTR`
   handling).
@@ -114,8 +111,7 @@ panel ([ARCHITECTURE.md](ARCHITECTURE.md) section 8). To build:
 * Activity, polled every few seconds: connections (user, client
   address, dialect, signing and encryption, trees, open files), a kick
   button, the event log, and the counters.
-* Users: add, delete, and set or clear each password, with the hygiene
-  warnings.
+* Users: add, delete, and set or clear the password.
 * Settings: the four, with defaults and help.
 * Shares: add, rename, and delete.
 
@@ -438,7 +434,7 @@ Tier 2 above, until tier 1 is done and someone asks for it:
 
 * `test/security/scan.sh`, in the style of
   [test/interop/run.sh](test/interop/run.sh): a throwaway
-  `zsmbd --db none serve` on a high port, Impacket and nmap's
+  `zsmbd serve` (all in memory) on a high port, Impacket and nmap's
   `smb-vuln-*` and `smb-protocols`, pass or fail per row; nothing sent
   off the machine. A weekly CI job, if CI may install them.
 * Windows server bugs with public write-ups added to the catalog.
@@ -466,8 +462,8 @@ For failures seen only on others' machines; the interop tests,
   build, platform, listeners, settings, shares, and the connections,
   sessions, trees, and opens.
 * CI uploads each built binary as an artifact, so a Linux tester
-  needn't build (cross-compiling from macOS fails: zsmbd links the
-  target's `libsqlite3`).
+  needn't build (or cross-compiles from macOS:
+  `zig build -Dtarget=x86_64-linux-musl` makes a static binary).
 
 Question: is a header-only trace enough, or should failing requests
 also get a hex dump?

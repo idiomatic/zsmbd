@@ -1,11 +1,14 @@
 //! Embedded admin web server: a single-page UI plus a small JSON API for
 //! shares, users, settings and live activity.
 //!
-//! Security model: admin users log in with their password (argon2id) and get
-//! an HttpOnly, SameSite=Strict session cookie. Every state-changing request
-//! must also carry the header `X-Zsmbd: 1`; browsers won't send a custom
-//! header cross-origin without a CORS preflight, which this server never
-//! approves. Bind to localhost unless you put TLS in front of it.
+//! Security model: each start of the console makes a random sign-in token,
+//! which `serve` prints and the control socket (same user or root only)
+//! hands out in a sign-in link, as Jupyter does. The page trades the token
+//! for an HttpOnly, SameSite=Strict session cookie; `web stop` ends every
+//! session and the token. Every state-changing request must also carry the
+//! header `X-Zsmbd: 1`; browsers won't send a custom header cross-origin
+//! without a CORS preflight, which this server never approves. Bind to
+//! localhost unless you put TLS in front of it.
 
 const std = @import("std");
 const Io = std.Io;
@@ -18,9 +21,6 @@ const auth = @import("../policy/auth.zig");
 const timed = @import("../shared/timed.zig");
 
 const index_html = @embedFile("index.html");
-/// crypto.ntHash compiled to WebAssembly (src/nthash_wasm.zig), so the page
-/// can hash SMB passwords before sending them.
-const nthash_wasm = @import("nthash_wasm").bytes;
 const cookie_name = "zsmbd_session";
 const session_ttl_ms: i64 = 12 * 60 * 60 * 1000;
 const max_body = 64 * 1024;
@@ -39,9 +39,8 @@ pub const Live = struct {
     /// Settings changed in the database; reload them.
     reload: *const fn (ctx: ?*anyopaque) void = noReload,
     /// A share changed in the store (or was deleted): drop the connections
-    /// whose access that tightens, and with `kick`, those that a relaxing
-    /// change leaves acting on the old rules. Returns how many were dropped.
-    shareChanged: *const fn (ctx: ?*anyopaque, share: []const u8, kick: db_mod.Kick) usize = noShareChange,
+    /// whose access that tightens. Returns how many were dropped.
+    shareChanged: *const fn (ctx: ?*anyopaque, share: []const u8) usize = noChange,
     /// A user changed in the store (or was deleted): drop their connections
     /// if they lost SMB access. Returns how many were dropped.
     userChanged: *const fn (ctx: ?*anyopaque, name: []const u8) usize = noChange,
@@ -58,35 +57,30 @@ pub const Live = struct {
     fn noChange(_: ?*anyopaque, _: []const u8) usize {
         return 0;
     }
-    fn noShareChange(_: ?*anyopaque, _: []const u8, _: db_mod.Kick) usize {
-        return 0;
-    }
 };
 
-/// `password` fingerprints the user's web password hash at sign-in, so a
-/// session ends once that password changes, however it changed.
-const WebSession = struct { user: []u8, expires_ms: i64, password: [32]u8 };
+/// A sign-in or session token: 32 random bytes as hex.
+pub const Token = [64]u8;
 
-fn passwordPrint(web_hash: []const u8) [32]u8 {
-    var out: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(web_hash, &out, .{});
-    return out;
-}
-
-/// A listening console: its socket and whether it is being stopped.
+/// A listening console: its socket, its sign-in token, and whether it is
+/// being stopped.
 const Running = struct {
     server: net.Server,
     addr: net.IpAddress,
+    token: Token,
     stopping: std.atomic.Value(bool) = .init(false),
+    thread: std.Thread = undefined,
 };
 
-/// The body of `PUT /api/shares`. `kick` ("writable" or "guests"; "none" or
-/// absent for neither) also drops the clients a relaxing change leaves on
-/// the old rules; it is not stored.
-const ShareIn = struct { name: []const u8, path: []const u8, comment: []const u8 = "", read_only: bool = false, guest_ok: bool = false, kick: db_mod.Kick = .none };
+/// The body of `PUT /api/shares`.
+const ShareIn = struct { name: []const u8, path: []const u8, comment: []const u8 = "", read_only: bool = false, guest_ok: bool = false };
 
-fn parseShareIn(arena: Allocator, body: []const u8) !ShareIn {
-    return std.json.parseFromSliceLeaky(ShareIn, arena, body, .{ .ignore_unknown_fields = true });
+/// 32 bytes from the OS's entropy (no process-held RNG state), as hex.
+fn randomToken(io: Io) !Token {
+    var raw: [32]u8 = undefined;
+    try io.randomSecure(&raw);
+    defer std.crypto.secureZero(u8, &raw);
+    return std.fmt.bytesToHex(raw, .lower);
 }
 
 pub const Admin = struct {
@@ -95,7 +89,8 @@ pub const Admin = struct {
     db: *Db,
     live: Live = .{},
     mutex: Io.Mutex = .init,
-    sessions: std.StringHashMapUnmanaged(WebSession) = .empty,
+    /// Session token to expiry time (ms), for every signed-in browser.
+    sessions: std.StringHashMapUnmanaged(i64) = .empty,
     /// The listening console, null while stopped (guarded by `mutex`).
     running: ?*Running = null,
     /// Where the console last listened, for a restart without an address.
@@ -110,10 +105,6 @@ pub const Admin = struct {
     io_timeout: Io.Clock.Duration = .{ .raw = .fromSeconds(30), .clock = .awake },
     /// Open HTTP connections, each a thread; at most `max_conns`.
     conns: std.atomic.Value(u32) = .init(0),
-    /// One sign-in at a time: each costs an argon2id hash (19 MiB), and a
-    /// failure's delay is served while holding it, so password guesses
-    /// can't run in parallel.
-    login_mutex: Io.Mutex = .init,
 
     fn nowMs(a: *Admin) i64 {
         return Io.Clock.real.now(a.io).toMilliseconds();
@@ -127,18 +118,28 @@ pub const Admin = struct {
         if (a.running != null) return error.AlreadyRunning;
         const r = try a.gpa.create(Running);
         errdefer a.gpa.destroy(r);
+        const token = try randomToken(a.io);
         const server = try addr.listen(a.io, .{ .reuse_address = true });
         // The bound address (port 0 becomes a real one), which `stop` dials
         // to wake the accept thread.
-        r.* = .{ .server = server, .addr = server.socket.address };
+        r.* = .{ .server = server, .addr = server.socket.address, .token = token };
         errdefer r.server.deinit(a.io);
-        const t = try std.Thread.spawn(.{}, acceptMain, .{ a, r });
-        t.detach();
+        r.thread = try std.Thread.spawn(.{}, acceptMain, .{ a, r });
         a.running = r;
         a.last_addr = addr;
         a.loopback.store(isLoopback(addr), .release);
         std.log.info("zsmbd {s}: admin web UI on http://{f}/", .{ @import("build_options").version, addr });
-        if (!isLoopback(addr)) std.log.warn("the web console on {f} is plain HTTP: passwords and session cookies cross the network readable; put TLS in front of it or reach it through an SSH tunnel", .{addr});
+        if (!isLoopback(addr)) std.log.warn("the web console on {f} is plain HTTP: its sign-in token, session cookies, and passwords cross the network readable; put TLS in front of it or reach it through an SSH tunnel", .{addr});
+    }
+
+    /// The running console's sign-in link (`http://ADDR/#token=TOKEN`), in
+    /// `buf`; null while stopped. The token is in the fragment, which
+    /// browsers don't send, so it stays out of request logs and Referer.
+    pub fn signInLink(a: *Admin, buf: []u8) ?[]const u8 {
+        a.mutex.lockUncancelable(a.io);
+        defer a.mutex.unlock(a.io);
+        const r = a.running orelse return null;
+        return std.fmt.bufPrint(buf, "http://{f}/#token={s}", .{ r.addr, &r.token }) catch null;
     }
 
     /// Stops the console: no new connections, no sessions. Returns false if
@@ -154,7 +155,7 @@ pub const Admin = struct {
         _ = a.generation.fetchAdd(1, .acq_rel);
         a.clearSessionsLocked();
         a.mutex.unlock(a.io);
-        // Wake the accept thread, which closes the listener and frees `r`.
+        // Wake the accept thread, then close the listener once it's done.
         var wake = r.addr;
         switch (wake) {
             .ip4 => |*x| if (std.mem.allEqual(u8, &x.bytes, 0)) {
@@ -164,7 +165,16 @@ pub const Admin = struct {
                 x.bytes[15] = 1;
             },
         }
-        if (wake.connect(a.io, .{ .mode = .stream })) |s| s.close(a.io) else |_| {}
+        if (wake.connect(a.io, .{ .mode = .stream })) |s| {
+            s.close(a.io);
+            r.thread.join();
+            r.server.deinit(a.io);
+            a.gpa.destroy(r);
+        } else |_| {
+            // The thread can't be woken; joining would wait for good, so
+            // it and its listener are left (it ends at the next accept).
+            r.thread.detach();
+        }
         std.log.info("zsmbd: admin web UI stopped", .{});
         return true;
     }
@@ -175,19 +185,7 @@ pub const Admin = struct {
         return a.running != null;
     }
 
-    /// Stops the console when no user can sign in to it any more, since
-    /// nothing could use it. Returns true if it stopped.
-    pub fn stopIfNoLogins(a: *Admin) bool {
-        const stored = a.db.countWebUsers() catch return false;
-        if (stored > 0 or a.db.hasEphemeralWebLogin()) return false;
-        return a.stop();
-    }
-
     fn acceptMain(a: *Admin, r: *Running) void {
-        defer {
-            r.server.deinit(a.io);
-            a.gpa.destroy(r);
-        }
         while (!r.stopping.load(.acquire)) {
             const stream = r.server.accept(a.io) catch |e| {
                 if (r.stopping.load(.acquire)) return;
@@ -216,7 +214,7 @@ pub const Admin = struct {
         defer _ = a.conns.fetchSub(1, .acq_rel);
         defer stream.close(a.io);
         var rbuf: [16 * 1024]u8 = undefined;
-        // Requests carry passwords (sign-in, password changes).
+        // Requests carry tokens and passwords.
         defer std.crypto.secureZero(u8, &rbuf);
         var wbuf: [16 * 1024]u8 = undefined;
         var r: timed.Reader = .init(stream, a.io, &rbuf);
@@ -238,29 +236,32 @@ pub const Admin = struct {
 
     // ------------------------------------------------------------ sessions
 
-    fn newSession(a: *Admin, user: []const u8, web_hash: []const u8) ![64]u8 {
-        // From the OS's entropy, not a process-held RNG.
-        var raw: [32]u8 = undefined;
-        try a.io.randomSecure(&raw);
-        const token = std.fmt.bytesToHex(raw, .lower);
-        const key = try a.gpa.dupe(u8, &token);
+    /// A new session if `token` is the running console's sign-in token.
+    fn signIn(a: *Admin, token: []const u8) !?Token {
+        const session = try randomToken(a.io);
+        const key = try a.gpa.dupe(u8, &session);
         errdefer a.gpa.free(key);
-        const u = try a.gpa.dupe(u8, user);
-        errdefer a.gpa.free(u);
         a.mutex.lockUncancelable(a.io);
         defer a.mutex.unlock(a.io);
+        const r = a.running orelse {
+            a.gpa.free(key);
+            return null;
+        };
+        if (token.len != r.token.len or !std.crypto.timing_safe.eql(Token, token[0..r.token.len].*, r.token)) {
+            a.gpa.free(key);
+            return null;
+        }
         a.pruneLocked();
-        try a.sessions.put(a.gpa, key, .{ .user = u, .expires_ms = a.nowMs() + session_ttl_ms, .password = passwordPrint(web_hash) });
-        return token;
+        try a.sessions.put(a.gpa, key, a.nowMs() + session_ttl_ms);
+        return session;
     }
 
     fn pruneLocked(a: *Admin) void {
         const now = a.nowMs();
         var it = a.sessions.iterator();
         while (it.next()) |e| {
-            if (e.value_ptr.expires_ms < now) {
+            if (e.value_ptr.* < now) {
                 const k = e.key_ptr.*;
-                a.gpa.free(e.value_ptr.user);
                 a.sessions.removeByPtr(e.key_ptr);
                 a.gpa.free(k);
                 it = a.sessions.iterator();
@@ -268,79 +269,27 @@ pub const Admin = struct {
         }
     }
 
-    /// Returns a copy of the logged-in user's name and extends the session,
-    /// or ends it if the user is gone or has another web password now (a
-    /// change from the CLI, a hand edit, or another process).
-    fn sessionUser(a: *Admin, gpa: Allocator, token: []const u8) !?[]u8 {
-        const user, const password = blk: {
-            a.mutex.lockUncancelable(a.io);
-            defer a.mutex.unlock(a.io);
-            const s = a.sessions.getPtr(token) orelse return null;
-            const now = a.nowMs();
-            if (s.expires_ms < now) return null;
-            s.expires_ms = now + session_ttl_ms;
-            break :blk .{ try gpa.dupe(u8, s.user), s.password };
-        };
-        const current = try a.db.userAuth(a.gpa, user);
-        defer if (current) |u| u.free(a.gpa);
-        const same = if (current) |u| u.web_hash.len > 0 and std.crypto.timing_safe.eql([32]u8, passwordPrint(u.web_hash), password) else false;
-        if (!same) {
-            a.endSession(token);
-            gpa.free(user);
-            return null;
-        }
-        return user;
+    /// Whether `token` names a live session, which it extends.
+    fn validSession(a: *Admin, token: []const u8) bool {
+        a.mutex.lockUncancelable(a.io);
+        defer a.mutex.unlock(a.io);
+        const exp = a.sessions.getPtr(token) orelse return false;
+        const now = a.nowMs();
+        if (exp.* < now) return false;
+        exp.* = now + session_ttl_ms;
+        return true;
     }
 
     fn endSession(a: *Admin, token: []const u8) void {
         a.mutex.lockUncancelable(a.io);
         defer a.mutex.unlock(a.io);
-        if (a.sessions.fetchRemove(token)) |kv| {
-            a.gpa.free(kv.value.user);
-            a.gpa.free(kv.key);
-        }
-    }
-
-    /// A user changed in the store by another process (the control socket):
-    /// end their sessions if they lost the web password, and stop the
-    /// console if nobody can sign in any more.
-    pub fn userChanged(a: *Admin, name: []const u8) void {
-        const u = a.db.userAuth(a.gpa, name) catch return;
-        if (u) |x| {
-            defer x.free(a.gpa);
-            if (x.web_hash.len == 0) a.endUserSessions(name);
-        } else a.endUserSessions(name);
-        _ = a.stopIfNoLogins();
+        if (a.sessions.fetchRemove(token)) |kv| a.gpa.free(kv.key);
     }
 
     fn clearSessionsLocked(a: *Admin) void {
-        var it = a.sessions.iterator();
-        while (it.next()) |e| {
-            a.gpa.free(e.value_ptr.user);
-            a.gpa.free(e.key_ptr.*);
-        }
+        var it = a.sessions.keyIterator();
+        while (it.next()) |k| a.gpa.free(k.*);
         a.sessions.clearRetainingCapacity();
-    }
-
-    /// Drop sessions of a user (after deletion or demotion).
-    fn endUserSessions(a: *Admin, user: []const u8) void {
-        a.mutex.lockUncancelable(a.io);
-        defer a.mutex.unlock(a.io);
-        var again = true;
-        while (again) {
-            again = false;
-            var it = a.sessions.iterator();
-            while (it.next()) |e| {
-                if (std.ascii.eqlIgnoreCase(e.value_ptr.user, user)) {
-                    const k = e.key_ptr.*;
-                    a.gpa.free(e.value_ptr.user);
-                    a.sessions.removeByPtr(e.key_ptr);
-                    a.gpa.free(k);
-                    again = true;
-                    break;
-                }
-            }
-        }
     }
 
     // ------------------------------------------------------------ request handling
@@ -388,13 +337,8 @@ pub const Admin = struct {
                 .{ .name = "cache-control", .value = "no-store" },
                 .{ .name = "x-frame-options", .value = "DENY" },
                 .{ .name = "x-content-type-options", .value = "nosniff" },
-                .{ .name = "content-security-policy", .value = "default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; connect-src 'self'; img-src data:; frame-ancestors 'none'" },
-            } });
-        }
-        if (method == .GET and std.mem.eql(u8, path, "/nthash.wasm")) {
-            return req.respond(nthash_wasm, .{ .extra_headers = &.{
-                .{ .name = "content-type", .value = "application/wasm" },
-                .{ .name = "x-content-type-options", .value = "nosniff" },
+                .{ .name = "content-security-policy", .value = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src data:; frame-ancestors 'none'" },
+                .{ .name = "referrer-policy", .value = "no-referrer" },
             } });
         }
         if (!std.mem.startsWith(u8, path, "/api/")) return respondError(req, .not_found, "not found");
@@ -413,14 +357,13 @@ pub const Admin = struct {
             const br = req.readerExpectNone(&bbuf);
             body = br.allocRemaining(arena, .limited(max_body)) catch return respondErrorClose(req, .bad_request, "cannot read body");
         }
-        // Bodies carry passwords; the JSON parsed from them lives in the
-        // arena too, which is freed but not wiped.
+        // Bodies carry tokens and passwords; the JSON parsed from them
+        // lives in the arena too, which is freed but not wiped.
         defer std.crypto.secureZero(u8, @constCast(body));
 
         if (method == .POST and std.mem.eql(u8, path, "/api/login")) return a.login(req, arena, body);
 
-        const user = if (token) |t| try a.sessionUser(arena, t) else null;
-        if (user == null) return respondError(req, .unauthorized, "not logged in");
+        if (!(if (token) |t| a.validSession(t) else false)) return respondError(req, .unauthorized, "not signed in");
 
         const R = struct {
             fn is(m: http.Method, p: []const u8, want_m: http.Method, want_p: []const u8) bool {
@@ -434,7 +377,7 @@ pub const Admin = struct {
                 .{ .name = "set-cookie", .value = cookie_name ++ "=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0" },
             } });
         }
-        if (R.is(method, path, .GET, "/api/me")) return respondJson(req, arena, .{ .user = user.? });
+        if (R.is(method, path, .GET, "/api/me")) return respondJson(req, arena, .{ .ok = true });
         if (R.is(method, path, .GET, "/api/activity")) return a.activity(req, arena);
         if (R.is(method, path, .POST, "/api/kick")) return a.kick(req, arena, body);
         if (R.is(method, path, .GET, "/api/shares")) return a.listShares(req, arena);
@@ -449,27 +392,13 @@ pub const Admin = struct {
     }
 
     fn login(a: *Admin, req: *http.Server.Request, arena: Allocator, body: []const u8) !void {
-        const In = struct { user: []const u8, password: []const u8 };
+        const In = struct { token: []const u8 };
         const in = std.json.parseFromSliceLeaky(In, arena, body, .{ .ignore_unknown_fields = true }) catch
-            return respondError(req, .bad_request, "expected {\"user\",\"password\"}");
-        const checked = blk: {
-            a.login_mutex.lockUncancelable(a.io);
-            defer a.login_mutex.unlock(a.io);
-            const n = try auth.checkWebLogin(a.gpa, a.io, a.db, in.user, in.password);
-            // Slow down password guessing, for every connection at once.
-            if (n == null) a.io.sleep(.fromMilliseconds(750), .awake) catch {};
-            break :blk n;
-        };
-        // Replies go out after the lock: a client that doesn't read them
-        // must not hold up everyone else's sign-in.
-        const name = checked orelse return respondError(req, .unauthorized, "wrong user name or password, or no web console access");
-        defer a.gpa.free(name);
-        const u = try a.db.userAuth(a.gpa, name) orelse return respondError(req, .unauthorized, "wrong user name or password, or no web console access");
-        defer u.free(a.gpa);
-        const token = try a.newSession(name, u.web_hash);
-        const cookie = try std.fmt.allocPrint(arena, "{s}={s}; HttpOnly; SameSite=Strict; Path=/; Max-Age={d}", .{ cookie_name, token, @divTrunc(session_ttl_ms, 1000) });
-        const json = try std.json.Stringify.valueAlloc(arena, .{ .user = name }, .{});
-        return req.respond(json, .{ .extra_headers = &.{
+            return respondError(req, .bad_request, "expected {\"token\"}");
+        const session = try a.signIn(in.token) orelse
+            return respondError(req, .unauthorized, "wrong or old sign-in token; get a new link with `zsmbd web start`");
+        const cookie = try std.fmt.allocPrint(arena, "{s}={s}; HttpOnly; SameSite=Strict; Path=/; Max-Age={d}", .{ cookie_name, &session, @divTrunc(session_ttl_ms, 1000) });
+        return req.respond("{\"ok\":true}", .{ .extra_headers = &.{
             .{ .name = "content-type", .value = "application/json" },
             .{ .name = "cache-control", .value = "no-store" },
             .{ .name = "set-cookie", .value = cookie },
@@ -496,97 +425,62 @@ pub const Admin = struct {
     }
 
     fn putShare(a: *Admin, req: *http.Server.Request, arena: Allocator, body: []const u8) !void {
-        const in = parseShareIn(arena, body) catch
-            return respondError(req, .bad_request, "expected {\"name\",\"path\",...}, kick \"none\", \"writable\", or \"guests\"");
+        const in = std.json.parseFromSliceLeaky(ShareIn, arena, body, .{ .ignore_unknown_fields = true }) catch
+            return respondError(req, .bad_request, "expected {\"name\",\"path\",...}");
         auth.validateShareName(in.name) catch |e| return respondError(req, .bad_request, auth.describe(e));
         auth.validateSharePath(arena, in.path) catch |e| return respondError(req, .bad_request, auth.describe(e));
         auth.validateComment(in.comment) catch |e| return respondError(req, .bad_request, auth.describe(e));
-        const ephemeral = a.db.isEphemeralShare(in.name);
-        try a.db.putShare(.{ .name = in.name, .path = in.path, .comment = in.comment, .read_only = in.read_only, .guest_ok = in.guest_ok });
+        a.db.putShare(.{ .name = in.name, .path = in.path, .comment = in.comment, .read_only = in.read_only, .guest_ok = in.guest_ok }) catch |e|
+            return respondStoreError(req, e);
         // Tightening revokes access clients already have, so they reconnect
-        // under the new rules; relaxing changes apply to new connections,
-        // unless `kick` asks for the old ones to be dropped too.
-        const disconnected = a.live.shareChanged(a.live.ctx, in.name, in.kick);
-        return respondJson(req, arena, .{ .ok = true, .warnings = ephemeralWarning(ephemeral), .disconnected = disconnected });
+        // under the new rules; relaxing changes apply to new connections.
+        const disconnected = a.live.shareChanged(a.live.ctx, in.name);
+        return respondJson(req, arena, .{ .ok = true, .disconnected = disconnected });
     }
 
     fn deleteShare(a: *Admin, req: *http.Server.Request, arena: Allocator, query: []const u8) !void {
         const name = try queryParam(arena, query, "name") orelse return respondError(req, .bad_request, "missing name");
-        const ephemeral = a.db.isEphemeralShare(name);
-        if (!try a.db.deleteShare(name)) return respondError(req, .not_found, "no such share");
-        const disconnected = a.live.shareChanged(a.live.ctx, name, .none);
-        return respondJson(req, arena, .{ .ok = true, .warnings = ephemeralWarning(ephemeral), .disconnected = disconnected });
+        if (!(a.db.deleteShare(name) catch |e| return respondStoreError(req, e))) return respondError(req, .not_found, "no such share");
+        const disconnected = a.live.shareChanged(a.live.ctx, name);
+        return respondJson(req, arena, .{ .ok = true, .disconnected = disconnected });
     }
 
     fn listUsers(a: *Admin, req: *http.Server.Request, arena: Allocator) !void {
-        const users = try a.db.listUsers(arena);
-        const Out = struct { name: []const u8, access: []const u8, has_smb: bool, has_web: bool, created: i64, ephemeral: bool };
-        const out = try arena.alloc(Out, users.len);
-        for (users, out) |u, *o| o.* = .{ .name = u.name, .access = auth.accessName(u.has_smb, u.has_web), .has_smb = u.has_smb, .has_web = u.has_web, .created = u.created, .ephemeral = u.ephemeral };
-        return respondJson(req, arena, out);
+        return respondJson(req, arena, try a.db.listUsers(arena));
     }
 
     fn putUser(a: *Admin, req: *http.Server.Request, arena: Allocator, body: []const u8) !void {
-        // `smb_password` is the SMB password, or `nt_hash` its NT hash computed in
-        // the browser (32 hex digits); `web_password` is the web console
-        // password. Empty or absent means unchanged. `no_smb_password` and
-        // `no_web_password` clear them. A missing user is created first.
-        // Unknown fields are refused, so a misspelled password isn't silently
+        // `password` sets the SMB password (empty or absent: unchanged);
+        // `no_password` clears it. A missing user is created first. Unknown
+        // fields are refused, so a misspelled password isn't silently
         // dropped.
-        const In = struct { name: []const u8, smb_password: ?[]const u8 = null, nt_hash: ?[]const u8 = null, web_password: ?[]const u8 = null, no_smb_password: bool = false, no_web_password: bool = false };
+        const In = struct { name: []const u8, password: ?[]const u8 = null, no_password: bool = false };
         const in = std.json.parseFromSliceLeaky(In, arena, body, .{}) catch
-            return respondError(req, .bad_request, "expected {\"name\",\"smb_password\" or \"nt_hash\",\"web_password\",\"no_smb_password\",\"no_web_password\"}");
-        var nt_hash: ?[16]u8 = null;
-        if (in.nt_hash) |h| if (h.len > 0) {
-            var nt: [16]u8 = undefined;
-            const ok = h.len == 32 and if (std.fmt.hexToBytes(&nt, h)) |_| true else |_| false;
-            if (!ok) return respondError(req, .bad_request, auth.describe(error.InvalidNtHash));
-            nt_hash = nt;
-        };
-        const pw: auth.Passwords = .{
-            .smb = if (in.smb_password) |p| (if (p.len > 0) p else null) else null,
-            .nt_hash = nt_hash,
-            .web = if (in.web_password) |p| (if (p.len > 0) p else null) else null,
-        };
-        if ((in.no_smb_password and pw.hasSmb()) or (in.no_web_password and pw.web != null))
-            return respondError(req, .bad_request, "a password can't be both set and cleared");
+            return respondError(req, .bad_request, "expected {\"name\",\"password\",\"no_password\"}");
+        const pw = if (in.password) |p| (if (p.len > 0) p else null) else null;
+        if (in.no_password and pw != null) return respondError(req, .bad_request, "a password can't be both set and cleared");
         // Everything that can be refused is, before the first change, so a
         // refused request changes nothing.
-        auth.validatePasswords(pw) catch |e| return respondError(req, .bad_request, auth.describe(e));
-        const existing = try a.db.userAuth(arena, in.name);
-        if (existing == null) auth.validateUserName(in.name) catch |e| return respondError(req, .bad_request, auth.describe(e));
-        const warning = a.changeUser(in.name, existing == null, in.no_smb_password, in.no_web_password, pw) catch |e|
-            return respondError(req, .bad_request, auth.describe(e));
-        if (existing) |u| if (in.no_web_password or pw.web != null) a.endUserSessions(u.name);
-        // Losing the SMB password ends the user's SMB connections.
-        if (in.no_smb_password) _ = a.live.userChanged(a.live.ctx, in.name);
-        var texts: std.ArrayList([]const u8) = .empty;
-        var it = warning.iterator();
-        while (it.next()) |w| try texts.append(arena, w.text());
-        try respondJson(req, arena, .{ .ok = true, .warnings = texts.items });
-        // Clearing the last web password shuts the console, after the reply.
-        if (in.no_web_password) _ = a.stopIfNoLogins();
-    }
-
-    /// Create (when `create`), then clear, then set passwords.
-    fn changeUser(a: *Admin, name: []const u8, create: bool, no_smb: bool, no_web: bool, pw: auth.Passwords) !auth.Warnings {
-        if (create) try auth.addUser(a.io, a.db, name);
-        if (no_smb or no_web) try auth.revokePasswords(a.gpa, a.io, a.db, name, no_smb, no_web);
-        return auth.grantPasswords(a.gpa, a.io, a.db, name, pw);
+        const existing = try a.db.findUser(arena, in.name);
+        if (existing) |u| {
+            if (u.ephemeral) return respondStoreError(req, error.Ephemeral);
+        } else auth.validateUserName(in.name) catch |e| return respondError(req, .bad_request, auth.describe(e));
+        if (existing == null) auth.addUser(a.db, in.name) catch |e| return respondStoreError(req, e);
+        if (in.no_password) auth.clearPassword(a.gpa, a.db, in.name) catch |e| return respondStoreError(req, e);
+        if (pw) |p| auth.setPassword(a.gpa, a.db, in.name, p) catch |e| return respondStoreError(req, e);
+        // Losing the password ends the user's SMB connections.
+        if (in.no_password) _ = a.live.userChanged(a.live.ctx, in.name);
+        return respondJson(req, arena, .{ .ok = true });
     }
 
     fn deleteUser(a: *Admin, req: *http.Server.Request, arena: Allocator, query: []const u8) !void {
         const name = try queryParam(arena, query, "name") orelse return respondError(req, .bad_request, "missing name");
-        const ephemeral = a.db.isEphemeralUser(name);
-        auth.deleteUser(a.gpa, a.db, name) catch |e| switch (e) {
+        auth.deleteUser(a.db, name) catch |e| switch (e) {
             error.NotFound => return respondError(req, .not_found, "no such user"),
-            else => return respondError(req, .bad_request, auth.describe(e)),
+            else => return respondStoreError(req, e),
         };
-        a.endUserSessions(name);
         _ = a.live.userChanged(a.live.ctx, name);
-        try respondJson(req, arena, .{ .ok = true, .warnings = ephemeralWarning(ephemeral) });
-        // Deleting the last web login shuts the console, after the reply.
-        _ = a.stopIfNoLogins();
+        return respondJson(req, arena, .{ .ok = true });
     }
 
     fn getSettings(a: *Admin, req: *http.Server.Request, arena: Allocator) !void {
@@ -622,9 +516,14 @@ pub const Admin = struct {
     }
 };
 
-/// The warning list of a response about an ephemeral share or user.
-fn ephemeralWarning(ephemeral: bool) []const []const u8 {
-    return if (ephemeral) &.{auth.Warning.ephemeral.text()} else &.{};
+/// A refused change: 409 for an entry that can't change, else 400.
+fn respondStoreError(req: *http.Server.Request, e: anyerror) !void {
+    if (e == error.OutOfMemory) return e;
+    const status: http.Status = switch (e) {
+        error.Ephemeral, error.NoUserStore => .conflict,
+        else => .bad_request,
+    };
+    return respondError(req, status, auth.describe(e));
 }
 
 const json_headers = [_]http.Header{
@@ -744,20 +643,6 @@ test "fuzz: cookie and query parsing" {
     }.one, &.{ "zsmbd_session=abc; other=1", "name=hal%20art&x=%zz", "name=%4", "name=+%41" });
 }
 
-test "a share change parses kick as none, writable, or guests" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const base = "{\"name\":\"docs\",\"path\":\"/srv\",\"read_only\":true";
-    try std.testing.expectEqual(db_mod.Kick.none, (try parseShareIn(a, base ++ "}")).kick);
-    try std.testing.expectEqual(db_mod.Kick.none, (try parseShareIn(a, base ++ ",\"kick\":\"none\"}")).kick);
-    try std.testing.expectEqual(db_mod.Kick.writable, (try parseShareIn(a, base ++ ",\"kick\":\"writable\"}")).kick);
-    try std.testing.expectEqual(db_mod.Kick.guests, (try parseShareIn(a, base ++ ",\"kick\":\"guests\"}")).kick);
-    try std.testing.expectError(error.InvalidEnumTag, parseShareIn(a, base ++ ",\"kick\":\"\"}"));
-    // The page sends one of the accepted values.
-    try std.testing.expect(std.mem.indexOf(u8, index_html, "let kick = \"none\";") != null);
-}
-
 test "a loopback console answers only to loopback names" {
     for ([_][]const u8{ "localhost", "LOCALHOST:8445", "127.0.0.1:8445", "127.0.0.1", "127.0.0.2:8445", "[::1]", "[::1]:8445" }) |h|
         try std.testing.expect(loopbackHost(h));
@@ -769,32 +654,33 @@ test "a loopback console answers only to loopback names" {
     try std.testing.expect(!isLoopback(try net.IpAddress.parse("192.168.64.1", 8445)));
 }
 
-test "a session ends when its user's web password changes elsewhere" {
+test "only the running console's token signs in, and stopping ends sessions" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    var db = try Db.open(io, ":memory:");
+    var db = try Db.memory(gpa, io);
     defer db.close();
-    try auth.addUser(io, &db, "hal");
-    _ = try auth.grantPasswords(gpa, io, &db, "hal", .{ .web = "perihelion-one" });
     var a: Admin = .{ .gpa = gpa, .io = io, .db = &db };
     defer a.sessions.deinit(gpa);
-    defer a.clearSessionsLocked();
-    const hash = (try db.userAuth(gpa, "hal")).?;
-    const token = try a.newSession("hal", hash.web_hash);
-    hash.free(gpa);
-
-    const u = (try a.sessionUser(gpa, &token)).?;
-    gpa.free(u);
-    // As `zsmbd user passwd --web hal` does, with no word to the console.
-    _ = try auth.grantPasswords(gpa, io, &db, "hal", .{ .web = "perihelion-two" });
-    try std.testing.expectEqual(null, try a.sessionUser(gpa, &token));
-    try std.testing.expectEqual(@as(u32, 0), a.sessions.count());
+    var buf: [128]u8 = undefined;
+    try std.testing.expectEqual(null, a.signInLink(&buf));
+    try std.testing.expectEqual(null, try a.signIn(&@as(Token, @splat('0'))));
+    try a.start(try net.IpAddress.parse("127.0.0.1", 0));
+    const link = a.signInLink(&buf).?;
+    const token = link[std.mem.indexOf(u8, link, "#token=").? + 7 ..];
+    try std.testing.expectEqual(null, try a.signIn("wrong"));
+    try std.testing.expectEqual(null, try a.signIn(&@as(Token, @splat('0'))));
+    const session = (try a.signIn(token)).?;
+    try std.testing.expect(a.validSession(&session));
+    try std.testing.expect(!a.validSession(token));
+    try std.testing.expect(a.stop());
+    try std.testing.expect(!a.validSession(&session));
+    try std.testing.expectEqual(null, try a.signIn(token));
 }
 
 test "a console connection that stalls is closed" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    var db = try Db.open(io, ":memory:");
+    var db = try Db.memory(gpa, io);
     defer db.close();
     var a: Admin = .{ .gpa = gpa, .io = io, .db = &db, .io_timeout = .{ .raw = .fromMilliseconds(100), .clock = .awake } };
     defer a.sessions.deinit(gpa);
@@ -815,13 +701,11 @@ test "a console connection that stalls is closed" {
     try std.testing.expectError(error.EndOfStream, r.interface.takeByte());
 }
 
-test "the API answers over a socket: sign-in, then a share change without a kick" {
+test "the API answers over a socket: sign-in, then a share change" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    var db = try Db.open(io, ":memory:");
+    var db = try Db.memory(gpa, io);
     defer db.close();
-    try auth.addUser(io, &db, "hal");
-    _ = try auth.grantPasswords(gpa, io, &db, "hal", .{ .web = "perihelion-pw" });
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var pbuf: [std.fs.max_path_bytes]u8 = undefined;
@@ -829,6 +713,13 @@ test "the API answers over a socket: sign-in, then a share change without a kick
     var a: Admin = .{ .gpa = gpa, .io = io, .db = &db };
     defer a.sessions.deinit(gpa);
     defer a.clearSessionsLocked();
+    // A running console, for its token, served here on a socket of the
+    // test's own.
+    try a.start(try net.IpAddress.parse("127.0.0.1", 0));
+    defer _ = a.stop();
+    var link_buf: [128]u8 = undefined;
+    const link = a.signInLink(&link_buf).?;
+    const sign_in = link[std.mem.indexOf(u8, link, "#token=").? + 7 ..];
     var listener = try (try net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{});
     defer listener.deinit(io);
     const s = try listener.socket.address.connect(io, .{ .mode = .stream });
@@ -841,7 +732,8 @@ test "the API answers over a socket: sign-in, then a share change without a kick
     var rbuf: [4096]u8 = undefined;
     var r = s.reader(io, &rbuf);
 
-    const login = "{\"user\":\"hal\",\"password\":\"perihelion-pw\"}";
+    var login_buf: [128]u8 = undefined;
+    const login = try std.fmt.bufPrint(&login_buf, "{{\"token\":\"{s}\"}}", .{sign_in});
     try w.interface.print("POST /api/login HTTP/1.1\r\nHost: localhost\r\nX-Zsmbd: 1\r\nContent-Length: {d}\r\n\r\n{s}", .{ login.len, login });
     try w.interface.flush();
     const head = try readHead(&r.interface);

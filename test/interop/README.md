@@ -9,14 +9,15 @@ zig build
 sh test/interop/run.sh            # or: ... PATH/TO/zsmbd
 ```
 
-Needs `smbclient`, `cifs-utils`, `rsync`, `git`, `diff`, `flock`, and
-optionally `python3` (the `fcntl` lock test).
+Needs `smbclient`, `cifs-utils`, `rsync`, `git`, `diff`, `flock`, `curl`,
+and optionally `python3` (the `fcntl` lock test). The server keeps its
+state in a config file and a users file in a temporary directory.
 
 | Group | Client | Covers |
 |---|---|---|
-| signing required | `smbclient` | 100 MiB round trip, rename and case-insensitive lookup, 100 small files, Unicode and 200-character names, wrong password, read-only share, guest warning and refusal, 100 parallel sessions, secrets masked in argv |
+| signing required | `smbclient`, `curl` | 100 MiB round trip, rename and case-insensitive lookup, 100 small files, Unicode and 200-character names, wrong password, read-only share, guest warning and refusal, 100 parallel sessions, web console sign-in with the printed token (and refusal of a wrong one), an ephemeral share refused a stored share's name |
 | kernel CIFS | `mount -t cifs` | dialect 3.1.1, `cp -a`, `rsync`, `git clone`, `dd`, `truncate`, `touch`, `ls -l`, `df`, directory rename, `rm -rf` of a clone, `flock`, `fcntl` locks |
-| control socket | CLI against the mount | `readonly` denies writes, a bare `readwrite` keeps the old view, `readwrite --kick` picks up the change, `web stop` and `start`, `nopasswd` drops the client |
+| control socket | CLI against the mount | `readonly` denies writes, `readwrite` keeps the old view, a remount picks up the change, `web stop` and `start`, `nopasswd` drops the client |
 | encryption required | `smbclient` | traffic is encrypted, 20 parallel sessions |
 | signing off | `smbclient` | guests read a guest share, are refused elsewhere, and get no warning |
 
@@ -25,15 +26,23 @@ container (`--privileged`, or `--cap-add ALL` for Apple's `container`).
 Without them the group is skipped, or fails if `INTEROP_REQUIRE_KERNEL=1`,
 as in CI.
 
-On a Mac, Apple's `container` needs `-m 8G` (the default 1 GB thrashes
-while compiling), and a share on a bind-mounted APFS volume is
-case-insensitive, unlike CI's.
+On a Mac, build the Linux binary on the host, static since zsmbd needs no
+library beyond libc:
+
+```bash
+zig build -Dtarget=aarch64-linux-musl \
+  --prefix var/linux
+```
+
+Then run `run.sh` with `var/linux/bin/zsmbd` in a container; nothing
+compiles inside it, so 1 GB of memory is enough. A share on a
+bind-mounted APFS volume is case-insensitive, unlike CI's.
 
 Output is a `PASS` or `FAIL` line per test with the tail of its output,
 then a summary; the server log is printed after a failure. The exit status
 is 1 on any failure.
 
 Each test fails on the code before the fix it covers (`ls -l` and `rm -rf`
-on a kernel mount, the guest warning, and `--kick`).
+on a kernel mount, and the guest warning).
 
 Windows and macOS clients are tested by hand, not here.
