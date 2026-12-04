@@ -17,7 +17,6 @@ pub const usage =
     \\       zsmbd --version
     \\
     \\  serve [--smb [ADDR:]PORT]    default: 0.0.0.0:445 (0.0.0.0:4450 as user)
-    \\        [--web [ADDR:]PORT]    admin web console, off unless given
     \\        [--share NAME:PATH[:OPTIONS[:TEXT]]]    ephemeral
     \\  user list
     \\  user add LOGIN                 no password: can't sign in until one is set
@@ -32,9 +31,8 @@ pub const usage =
     \\  share guest SHARE              allow guests (no sign-in)
     \\  share noguest SHARE
     \\  share del SHARE
-    \\  web start [[ADDR:]PORT]        start the web console of a running serve;
-    \\                                 prints its sign-in link
-    \\  web stop                       stop it
+    \\  web [ADDR:]PORT                run the admin web console (ADDR: 127.0.0.1)
+    \\                                 until stopped; prints its sign-in link
     \\  get [KEY]                      show settings
     \\  set KEY VALUE
     \\  hash [LOGIN]                   hash an SMB password; with LOGIN, print
@@ -43,17 +41,17 @@ pub const usage =
     \\
     \\--config FILE keeps settings and shares in a plain-text file, and --users FILE
     \\keeps users in another; both may be edited by hand. user commands need
-    \\--users, and share, get, and set need --config. serve keeps a part it has
-    \\no file for in memory, so it ends with the run.
+    \\--users, share, get, and set need --config, and web needs both. serve keeps
+    \\a part it has no file for in memory, so it ends with the run.
     \\--users - (serve only) reads users-file lines (name:nt_hash) from stdin:
     \\the only users, in memory, unchangeable until serve exits.
     \\Ephemeral shares (--share, repeatable; OPTIONS are ro, rw, guest, and
     \\noguest) live in memory, can't change, and can't take a stored share's name.
     \\Passwords are read from stdin, one per line, without echo at a terminal.
-    \\A running serve is told of share, user, and setting changes through a control
-    \\socket beside its first file (FILE.sock); --socket PATH moves it, none
-    \\disables it. The web console signs in with a token, printed in a link
-    \\when it starts; zsmbd web start prints it again.
+    \\A running serve is told of share, user, and setting changes, by the CLI and
+    \\the web console, through a control socket beside its first file (FILE.sock);
+    \\--socket PATH moves it, none disables it. The web console signs in with a
+    \\token, new each run, printed in a link when it starts.
     \\
 ;
 
@@ -288,16 +286,12 @@ fn shareCmd(c: *Cli) !void {
 /// One user per line: name, `password` or `no password`, and `ephemeral`
 /// for one given to `serve` (only a running `serve` knows those).
 fn writeUsers(w: *Io.Writer, users: []const db_mod.User) !void {
-    for (users) |u| try w.print("{s}\t{s}{s}\n", .{ u.name, if (u.has_password) "password" else "no password", if (u.ephemeral) "\tephemeral" else "" });
+    for (users) |u| try control.userLine(w, u);
 }
 
 /// One share per line: name, path, flags, and the comment.
 fn writeShares(w: *Io.Writer, shares: []const db_mod.Share) !void {
-    for (shares) |s| {
-        try w.print("{s}\t{s}{s}{s}{s}", .{ s.name, s.path, if (s.read_only) "\tread-only" else "", if (s.guest_ok) "\tguest" else "", if (s.ephemeral) "\tephemeral" else "" });
-        if (s.comment.len > 0) try w.print("\t# {s}", .{s.comment});
-        try w.writeAll("\n");
-    }
+    for (shares) |s| try control.shareLine(w, s);
 }
 
 /// Prints the list of a running `serve` on this store, which includes its
@@ -330,40 +324,32 @@ fn tell(c: *Cli, verb: []const u8, name: []const u8) void {
     switch (control.notify(c.io, path, text, &reply)) {
         .done => |n| if (n > 0) std.debug.print("zsmbd: {s}: {d} connection{s} dropped; each reconnects under the new rules\n", .{ name, n, if (n == 1) "" else "s" }),
         .no_server => {},
-        .text => {},
         .refused => |why| std.debug.print("zsmbd: warning: a running server refused to be told: {s}\n", .{why}),
         .denied => std.debug.print("zsmbd: warning: a running server was not told (permission denied on {s}); the change reaches clients on their next connection\n", .{path}),
         .failed => |why| std.debug.print("zsmbd: warning: a running server was not told: {s}\n", .{why}),
     }
 }
 
-/// `web start [[ADDR:]PORT]` and `web stop`, sent to a running `serve`.
+/// `web [ADDR:]PORT`: runs the admin web console in this process until
+/// SIGTERM or SIGINT. It edits the files and tells `serve`, as the CLI does.
 fn webCmd(c: *Cli) !void {
-    const sub = try c.need();
-    var line: [control.max_line]u8 = undefined;
-    const text: []const u8 = if (std.mem.eql(u8, sub, "stop")) blk: {
-        if (c.next() != null) return error.Usage;
-        break :blk "web stop";
-    } else if (std.mem.eql(u8, sub, "start")) blk: {
-        const arg = c.next();
-        if (c.next() != null) return error.Usage;
-        break :blk if (arg) |a| (std.fmt.bufPrint(&line, "web start {s}", .{a}) catch return error.Usage) else "web start";
-    } else return error.Usage;
-    const path = c.control orelse return webFail("no control socket for this store (give --socket PATH)");
-    var reply: [control.reply_max]u8 = undefined;
-    switch (control.notify(c.io, path, text, &reply)) {
-        .text => |t| try c.out.print("{s}\n", .{t}),
-        .done => try c.out.print("done\n", .{}),
-        .no_server => return webFail("no server is running on this store"),
-        .denied => return webFail("permission denied on the control socket"),
-        .refused => |t| return webFail(t),
-        .failed => |why| return webFail(why),
-    }
-}
-
-fn webFail(why: []const u8) noreturn {
-    std.debug.print("zsmbd: {s}\n", .{why});
-    std.process.exit(1);
+    const addr = try parseAddr(try c.need(), "127.0.0.1");
+    if (c.next() != null) return error.Usage;
+    if (c.control == null) std.log.warn("no control socket: the console's changes reach clients at their next connection, and it shows no activity", .{});
+    var admin: web.Admin = .{ .gpa = c.gpa, .io = c.io, .db = c.db, .control = c.control };
+    admin.start(addr) catch |e| {
+        std.log.err("cannot listen for the web console on {f}: {s}", .{ addr, @errorName(e) });
+        return error.Reported;
+    };
+    // The terminal, not the log: the link signs in.
+    var link: [128]u8 = undefined;
+    std.debug.print("\n  Web console: sign in at {s}\n\n", .{admin.signInLink(&link) orelse "?"});
+    try Shutdown.install();
+    Shutdown.wait();
+    // Connection threads are detached, so the process ends them rather
+    // than unwinding (which would close the store under them).
+    _ = admin.stop();
+    std.process.exit(0);
 }
 
 fn getCmd(c: *Cli) !void {
@@ -379,14 +365,11 @@ fn getCmd(c: *Cli) !void {
 }
 
 fn serve(c: *Cli) !void {
-    var web_addr: ?[]const u8 = null;
     var smb_addr: []const u8 = defaultSmbPort(std.c.geteuid());
     var spec: ephemeral.Spec = .init(c.gpa);
     defer spec.deinit();
     while (c.next()) |opt| {
-        if (std.mem.eql(u8, opt, "--web"))
-            web_addr = try c.need()
-        else if (std.mem.eql(u8, opt, "--smb"))
+        if (std.mem.eql(u8, opt, "--smb"))
             smb_addr = try c.need()
         else if (std.mem.eql(u8, opt, "--share"))
             spec.addShare(try c.need()) catch |e| return badSpec(opt, e)
@@ -401,8 +384,6 @@ fn serve(c: *Cli) !void {
     for (spec.shares.items) |x| c.db.addEphemeralShare(x) catch |e| return refused("--share", x.name, e);
     for (spec.logins.items) |l| c.db.addEphemeralUser(l.name, l.nt_hash) catch |e| return refused("--users -", l.name, e);
 
-    // The web console is opt-in: it runs only with `--web`.
-    const addr = if (web_addr) |a| try parseAddr(a, "127.0.0.1") else null;
     const saddr = try parseAddr(smb_addr, "0.0.0.0");
 
     const settings = try auth.serverSettings(c.gpa, c.db);
@@ -418,57 +399,39 @@ fn serve(c: *Cli) !void {
     std.log.info("zsmbd: SMB on {f} as {s}", .{ listener.socket.address, srv.cfg.server_name });
     if (!smbd.hardware_aes) std.log.warn("this build has no AES instructions (CPU {s}), so signing and encryption are slow; if this CPU has them, rebuild with -Dcpu=native", .{@import("builtin").cpu.model.name});
 
-    var admin: web.Admin = undefined;
-    var sv: Serving = .{ .c = c, .srv = &srv, .admin = &admin };
+    var sv: Serving = .{ .c = c, .srv = &srv };
     sv.warnGuestSigning(null);
-    admin = .{ .gpa = c.gpa, .io = c.io, .db = c.db, .live = .{
-        .ctx = &sv,
-        .writeActivity = liveActivity,
-        .kick = liveKick,
-        .reload = liveReload,
-        .shareChanged = liveShareChanged,
-        .userChanged = liveUserChanged,
-    } };
 
     var control_socket: ?*control.Listener = null;
     if (c.control) |path| {
-        if (control.Listener.start(c.gpa, c.io, path, .{ .ctx = &sv, .share = ctlShare, .user = ctlUser, .settings = ctlSettings, .web_start = ctlWebStart, .web_stop = ctlWebStop, .users = ctlUsers, .shares = ctlShares })) |l| {
+        if (control.Listener.start(c.gpa, c.io, path, .{ .ctx = &sv, .share = ctlShare, .user = ctlUser, .settings = ctlSettings, .kick = ctlKick, .users = ctlUsers, .shares = ctlShares, .activity = ctlActivity })) |l| {
             control_socket = l;
             std.log.info("zsmbd: control socket {s}", .{path});
         } else |e| std.log.warn("no control socket at {s}: {s}; CLI changes reach clients on their next connection", .{ path, @errorName(e) });
     }
     defer if (control_socket) |l| l.stop();
-    if (addr) |a| {
-        try admin.start(a);
-        // The terminal, not the log: the link signs in.
-        var link: [128]u8 = undefined;
-        std.debug.print("\n  Web console: sign in at {s}\n  (`zsmbd web start` prints this link again)\n\n", .{admin.signInLink(&link) orelse "?"});
-    } else std.log.info("zsmbd: no web console (give --web PORT to start it)", .{});
     try srv.start(&listener);
     defer srv.stop();
-    const watcher = try Shutdown.watch(&srv);
+    try Shutdown.install();
+    const watcher = try std.Thread.spawn(.{}, stopOnSignal, .{&srv});
     try srv.wait();
     // A signal stopped the SMB server: its clients are gone and their
-    // opens closed. The web console's connection threads are detached, so
-    // the process ends them rather than unwinding (which would close the
-    // store under them).
+    // opens closed.
     watcher.join();
-    _ = admin.stop();
     if (control_socket) |l| l.stop();
     std.log.info("zsmbd: stopped", .{});
     std.process.exit(0);
 }
 
-/// SIGTERM and SIGINT stop `serve` cleanly. The handler only writes the
-/// signal's number to a pipe (all a handler may safely do); a thread
-/// reading it stops the server. The handler is reset after one signal, so a
-/// second one ends the process at once.
+/// SIGTERM and SIGINT stop `serve` and `web` cleanly. The handler only
+/// writes the signal's number to a pipe (all a handler may safely do);
+/// `wait` reads it. The handler is reset after one signal, so a second one
+/// ends the process at once.
 const Shutdown = struct {
     var pipe: [2]std.c.fd_t = .{ -1, -1 };
 
-    fn watch(srv: *smbd.Server) !std.Thread {
+    fn install() !void {
         if (std.c.pipe(&pipe) != 0) return error.SystemResources;
-        const t = try std.Thread.spawn(.{}, wait, .{srv});
         const act: std.posix.Sigaction = .{
             .handler = .{ .handler = handler },
             .mask = std.posix.sigemptyset(),
@@ -476,7 +439,6 @@ const Shutdown = struct {
         };
         std.posix.sigaction(.TERM, &act, null);
         std.posix.sigaction(.INT, &act, null);
-        return t;
     }
 
     fn handler(sig: std.posix.SIG) callconv(.c) void {
@@ -484,24 +446,28 @@ const Shutdown = struct {
         _ = std.c.write(pipe[1], &b, 1);
     }
 
-    fn wait(srv: *smbd.Server) void {
+    /// Blocks until the first signal.
+    fn wait() void {
         var b: [1]u8 = undefined;
         while (std.c.read(pipe[0], &b, 1) != 1) {}
         std.log.info("zsmbd: {s}: stopping (again to quit at once)", .{if (b[0] == @backingInt(std.posix.SIG.INT)) "SIGINT" else "SIGTERM"});
-        srv.stop();
     }
 };
+
+fn stopOnSignal(srv: *smbd.Server) void {
+    Shutdown.wait();
+    srv.stop();
+}
 
 fn smbConfig(s: auth.ServerSettings) smbd.Config {
     return .{ .server_name = s.server_name, .workgroup = s.workgroup, .signing_required = s.signing_required, .encrypt = s.encrypt };
 }
 
-/// What the control socket's and web console's hooks need: the SMB server,
-/// the web console, and the command line's store.
+/// What the control socket's hooks need: the SMB server and the command
+/// line's store.
 const Serving = struct {
     c: *Cli,
     srv: *smbd.Server,
-    admin: *web.Admin,
 
     /// Re-reads the settings; a bad value keeps the old ones.
     fn reload(s: *Serving) void {
@@ -569,42 +535,17 @@ fn ctlShares(ctx: ?*anyopaque, gpa: Allocator) anyerror![]u8 {
     return out.toOwnedSlice();
 }
 
-fn ctlWebStop(ctx: ?*anyopaque, _: []u8) control.Reply {
-    return .{ .text = if (serving(ctx).admin.stop()) "web console stopped" else "web console was not running" };
+fn ctlKick(ctx: ?*anyopaque, id: u64) bool {
+    return serving(ctx).srv.kick(id);
 }
 
-/// `web start [[ADDR:]PORT]`: starts the console and replies with its
-/// sign-in link; a running console just replies with its link.
-fn ctlWebStart(ctx: ?*anyopaque, arg: ?[]const u8, buf: []u8) control.Reply {
-    const s = serving(ctx);
-    var link: [128]u8 = undefined;
-    if (s.admin.signInLink(&link)) |l| return .{ .text = std.fmt.bufPrint(buf, "the web console is running; sign in at {s}", .{l}) catch "the web console is running" };
-    const addr = if (arg) |a|
-        parseAddr(a, "127.0.0.1") catch return .{ .err = "expected [ADDR:]PORT" }
-    else
-        s.admin.last_addr orelse return .{ .err = "give a PORT: the web console has no default port" };
-    s.admin.start(addr) catch |e| return .{ .err = @errorName(e) };
-    const l = s.admin.signInLink(&link) orelse return .{ .text = "web console started" };
-    return .{ .text = std.fmt.bufPrint(buf, "web console started; sign in at {s}", .{l}) catch "web console started" };
-}
-
-// The admin web server reaches the SMB server only through these hooks
-// (web.Live), because `web/` may not import `smb/`.
-
-fn liveActivity(ctx: ?*anyopaque, gpa: Allocator, w: *Io.Writer) anyerror!void {
-    return serving(ctx).srv.writeActivity(gpa, w);
-}
-
-fn liveKick(ctx: ?*anyopaque, conn_id: u64) bool {
-    return serving(ctx).srv.kick(conn_id);
-}
-
-fn liveShareChanged(ctx: ?*anyopaque, share: []const u8) usize {
-    return serving(ctx).shareChanged(share);
-}
-
-fn liveUserChanged(ctx: ?*anyopaque, name: []const u8) usize {
-    return userChanged(serving(ctx), name);
+/// One line of JSON, which the web console passes to its page unread.
+fn ctlActivity(ctx: ?*anyopaque, gpa: Allocator) anyerror![]u8 {
+    var out: Io.Writer.Allocating = .init(gpa);
+    errdefer out.deinit();
+    try serving(ctx).srv.writeActivity(gpa, &out.writer);
+    try out.writer.writeByte('\n');
+    return out.toOwnedSlice();
 }
 
 fn userChanged(s: *Serving, name: []const u8) usize {
@@ -612,11 +553,6 @@ fn userChanged(s: *Serving, name: []const u8) usize {
         std.log.warn("user {s} changed, but their clients weren't checked: {s}", .{ name, @errorName(e) });
         return 0;
     };
-}
-
-/// Settings changed in the store.
-fn liveReload(ctx: ?*anyopaque) void {
-    serving(ctx).reload();
 }
 
 // libsmbd's host: shares and SMB users come from the store, and its log goes

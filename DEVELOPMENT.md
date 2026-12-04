@@ -70,9 +70,10 @@ marked "reproduced" were run; the rest were read from code.
 #### Design
 
 * **Stringly typed:** `Server.writeActivity` carries the web API's
-  schema; return an `Activity` snapshot for `web/` to serialize
-  (`smbd_activity_json` stays JSON for C hosts, an exception in
-  [AGENTS.md](AGENTS.md)).
+  schema into libsmbd; return an `Activity` snapshot for `serve` to
+  serialize onto the control socket (`list activity`, which
+  `zsmbd web` passes on unread), and `smbd_activity_json` stays JSON
+  for C hosts, an exception in [AGENTS.md](AGENTS.md).
 * **Boolean blindness:** `Location.users` plus `users_stdin`; event kinds as strings through `Host.log` and the C
   callback; `Negotiated.dialect` and `cipher` as `u16`s; `Watch` rows
   told apart by `tree_id == 0`; `sign`/`encrypt` bools where a
@@ -83,8 +84,8 @@ marked "reproduced" were run; the rest were read from code.
   meaning all; `vfs.unlink(is_dir)`; `setDelete(value)`;
   `copyChunk(need_read)`; `winPath(leading)`.
 * **Waiting outside `std.Io`:** the web console's raw threads (its
-  connection threads are detached, so `serve` must `exit` rather than
-  unwind, and `Admin.stop` leaves the accept thread and its listener if
+  connection threads are detached, so `zsmbd web` must `exit` rather
+  than unwind, and `Admin.stop` leaves the accept thread and its listener if
   its self-connect fails); `Shutdown`'s raw thread and pipe
   (spins on a 0 read; no `CLOEXEC`); all file I/O in
   [vfs.zig](src/smb/vfs.zig) (no cancellation; uneven `EINTR`
@@ -114,6 +115,17 @@ panel ([ARCHITECTURE.md](ARCHITECTURE.md) section 8). To build:
 * Users: add, delete, and set or clear the password.
 * Settings: the four, with defaults and help.
 * Shares: add, rename, and delete.
+
+### Console privilege separation
+
+`zsmbd web` edits the files itself, so it runs as the user who owns them
+(root, when `serve` is root for port 445), and it can't manage a part
+`serve` keeps in memory. To take the console off root: control-socket
+verbs that change shares, users (taking the password), and settings,
+with `serve` doing the writes; a way to admit the console's user to the
+socket (a group, say); the console then needs no file access, and the
+CLI could use the same verbs. Each new verb is untrusted input: a fuzz
+target and a [SECURITY.md](SECURITY.md) row.
 
 ### Interoperability
 

@@ -2,7 +2,7 @@
 
 zsmbd is a small SMB 3 file server for Linux and macOS hosts, written in Zig,
 serving Windows, macOS, and Linux clients. One binary holds the SMB server, an
-embedded admin web server, and a command-line tool that manages the same
+admin web server, and a command-line tool that manages the same
 configuration. Persistent state lives in two plain-text files, or in
 memory for the run.
 
@@ -23,7 +23,7 @@ specification.
 | Modern clients | Signing is required by default because Windows 11 24H2 refuses unsigned sessions with non-domain servers. Only NTLMv2 is accepted. |
 | Linux and macOS hosts | File access goes through a thin POSIX layer ([vfs.zig](src/smb/vfs.zig)) with small per-OS branches (`statx` on Linux, `statfs` layout on Darwin). |
 | Pure Zig | No C sources, no `translate-c`, and no library but libc. Cryptography missing from Zig's standard library (MD4, RC4, AES-CCM, the SP 800-108 KDF) is written in Zig. |
-| Embedded admin web server | A single-page UI and a JSON API in the same process, sharing the store and live server state. |
+| Admin web server | A single-page UI and a JSON API in a process of its own (`zsmbd web`), which edits the text files as the CLI does and reaches `serve` through its control socket. |
 
 ### Non-goals
 
@@ -45,38 +45,46 @@ Left out to keep the server small; each has a known client fallback.
 
 ## 2. Process overview
 
-![Process overview: zsmbd serve and the CLI sharing a
-store](docs/images/process-overview.svg)
+![Process overview: zsmbd serve, and zsmbd web and the CLI
+sharing its files and control socket](docs/images/process-overview.svg)
 
-One process hosts the SMB listener (`--smb`) and, only with `--web`, the
-admin web server; defaults are in [AGENTS.md](AGENTS.md). Each flag takes
-`ADDR:PORT`, `PORT`, or `:PORT`; a missing address keeps the listener's
-default, so `--smb 4450` listens on every interface and `--web 8099` only
-on localhost.
+`serve` hosts the SMB listener (`--smb`, defaults in
+[AGENTS.md](AGENTS.md)) and the control socket. The admin web console is
+another process, `zsmbd web [ADDR:]PORT`, run in the foreground. Each
+address takes `ADDR:PORT`, `PORT`, or `:PORT`; a missing address keeps the
+default, so `--smb 4450` listens on every interface and `web 8099` only on
+localhost.
 
 `serve` binds the SMB port first and fails if it can't, then hands the
 listener to `Server.start`, which accepts clients in an `std.Io` task and
-serves each in a task of its own; the main thread waits in `Server.wait`.
-Each HTTP connection gets a detached OS thread. The threads share the store
+serves each in a task of its own; the control listener is another task.
+The main thread waits in `Server.wait`. The tasks share the store
 (`store.Db`), which the SMB side reaches only through the host adapter in
 [cli.zig](src/cli.zig) (section 6, "Embedding"); the server state
 (`server.Server`); and the thread-safe `std.Io` from `std.process.Init`.
 
-On SIGTERM or SIGINT (`cli.Shutdown`), the handler only writes the
-signal's number to a pipe, since a handler can do little safely; a thread
-reading the pipe logs it and calls `Server.stop`, which drops every client
-and closes their opens (removing delete-on-close files). `wait` returns,
-and `serve` stops the console and control socket (removing its file) and
-exits 0 rather than unwinding, because the console's detached threads
-would otherwise see the store closed under a request in flight.
-`SA_RESETHAND` lets a second signal kill at once, in case a stop hangs.
+`zsmbd web` needs `--config FILE` and `--users FILE` (else a usage error,
+exit 2), since it edits both. It opens its own `store.Db` on them, starts
+the console (an accept thread, and a detached OS thread per HTTP
+connection), prints its sign-in link, and waits for a signal (section 8).
+
+Both stop on SIGTERM or SIGINT through `cli.Shutdown`: the handler only
+writes the signal's number to a pipe, since a handler can do little
+safely, and `Shutdown.wait` reads it and logs it. In `serve` a thread
+waiting there calls `Server.stop`, which drops every client and closes
+their opens (removing delete-on-close files); `wait` returns, and `serve`
+stops the control socket (removing its file) and exits 0. `zsmbd web`
+stops the console (ending its token and sessions) and exits 0 rather than
+unwinding, because its detached threads would otherwise see the store
+closed under a request in flight. `SA_RESETHAND` lets a second signal kill
+at once, in case a stop hangs.
 
 Other CLI commands open the same files, change them, and exit; atomically
-replaced files let them run beside a server, which rereads a changed file
-on the next lookup. The CLI also
-tells `serve` through the control socket (section 8), so it drops
-connections at once and, after `set`, reloads settings. Hand edits to
-settings apply on the next restart or reload.
+replaced files let them, and `zsmbd web`, run beside a server, which
+rereads a changed file on the next lookup. Both also tell `serve` through
+the control socket (section 8), so it drops connections at once and, after
+a settings change, reloads settings. Hand edits to settings apply on the
+next restart or reload.
 
 ---
 
@@ -136,9 +144,11 @@ src/
       spnego.zig     minimal DER SPNEGO
       ntlm.zig       NTLMSSP server, NTLMv2 verification
   control/
-    control.zig      control socket: the CLI tells serve
+    control.zig      control socket: the CLI and the
+                     console tell and ask serve
   web/
     server.zig       admin HTTP server and JSON API
+                     (zsmbd web)
     index.html       single-page UI via @embedFile
                      (token sign-in, SMB password, and
                      Shares)
@@ -159,19 +169,23 @@ docs/
 Each folder is a component, and dependencies point one way:
 
 ```
-main ──► cli ──┬──► web ──► policy ──► store ──► shared
+main ──► cli ──┬──► web ──┬──► control ──► store
+               │          └──► policy ──► store
                ├──► control
                ├──► policy
                └──► smbd (smb/) ──► shared
+store ──► shared
 ```
 
 - `shared/` depends on nothing else in the project, and `store/` only on
   [shared/fuzz.zig](src/shared/fuzz.zig), for its fuzz targets.
 - `policy/` uses [shared/crypto.zig](src/shared/crypto.zig) for NT hashes
   and checks share paths with its own `open` call.
-- `web/` reaches the SMB side only through the `web.Live` hooks, and
-  `control/` only through its `Hooks` (section 8); `control/` imports only
-  [shared/fuzz.zig](src/shared/fuzz.zig), for its fuzz target.
+- `control/` imports `store/` only for the `Share` and `User` types of its
+  list lines, and [shared/fuzz.zig](src/shared/fuzz.zig) for its fuzz
+  target; it reaches the SMB side only through its `Hooks` (section 8).
+- `web/` uses `control/` as the CLI does, to tell and ask `serve`, and the
+  store directly; it never sees the SMB side.
 - `smb/` is libsmbd (root [src/smbd.zig](src/smbd.zig), the `smbd` module of
   [build.zig](build.zig)) and the only component that knows SMB
   connections; shares and NT hashes come from its `Host` (section 6), in
@@ -234,7 +248,9 @@ beside the stored parts:
   `Db.users` is null: the users from stdin are the only ones, and adding
   or changing any is `NoUserStore`.
 
-The web API answers both refusals with HTTP 409.
+Only `serve` holds them, so `zsmbd web`'s own store never refuses; the
+console asks `serve` for its lists and answers changes to the names it
+marks ephemeral with HTTP 409 (section 8).
 
 ### Plain-text files: `store/textconf.zig`, `store/textusers.zig`
 
@@ -314,8 +330,7 @@ checked, so the CLI and the web API apply identical rules.
 ## 6. Shared server state: `smb/server.zig`
 
 `server.Server` is the one object every SMB task and the host (in zsmbd,
-the web console and control socket, through [cli.zig](src/cli.zig)) can
-reach. The [files.zig](src/smb/files.zig) tests exercise it.
+the control socket, through [cli.zig](src/cli.zig)) can reach. The [files.zig](src/smb/files.zig) tests exercise it.
 
 | Field | Purpose |
 |---|---|
@@ -515,7 +530,7 @@ The handler owns one TCP connection from accept to close. Its data:
 | Member | Used for |
 |---|---|
 | `id: u64` | Shown in the monitor; the key for kicking a connection. |
-| `stream: std.Io.net.Stream` | `Server.kick` calls `stream.shutdown(io, .both)` from the web thread to drop a client. |
+| `stream: std.Io.net.Stream` | `Server.kick` calls `stream.shutdown(io, .both)` from the control listener's task to drop a client. |
 | `ref()` / `unref()` | Reference count. `Server.dirChanged` takes a reference on every connection before touching it from another thread; the connection is freed only when the count reaches zero (section 9). |
 | `completeNotifies(dir_path, origin)` | Called from any thread when a directory changed (section 6). |
 
@@ -901,9 +916,11 @@ pipe never touches the store. The other pipes clients probe (`lsarpc`,
 
 ### Serving
 
-`Admin.start` listens on the `--web` address (a bare port means
-`127.0.0.1`) with an accept thread of its own, which `Admin.stop` wakes
-and joins; each HTTP connection gets a detached thread running
+`zsmbd web [ADDR:]PORT` ([cli.zig](src/cli.zig), `webCmd`) runs the
+console in its own process until SIGTERM or SIGINT (section 2). A bare
+port means `127.0.0.1`, and there is no default port; a failure to listen
+is logged and exits 1. `Admin.start` listens with an accept thread of its
+own, and each HTTP connection gets a detached thread running
 `std.http.Server` with keep-alive. Each request gets an arena freed when it
 ends. Request bodies are capped at 64 KiB, and `Expect: 100-continue` is
 refused. The UI is one HTML file embedded with `@embedFile`, so the server
@@ -913,18 +930,17 @@ needs no files on disk. It is served with a strict Content Security Policy
 
 ### Security model
 
-- **Sign-in token.** There are no web passwords. Each start of the console
-  makes a random 256-bit token, as Jupyter does; `serve --web` prints a
-  link `http://ADDR/#token=TOKEN` to stderr (not the log), and `web start`
-  replies with it through the control socket, which only the same user or
-  root may use. The token rides in the fragment, which browsers never
-  send, so it stays out of request logs and `Referer`; the page removes it
-  from the address bar and history.
+- **Sign-in token.** There are no web passwords. Each run of `zsmbd web`
+  makes a random 256-bit token, as Jupyter does, and prints a link
+  `http://ADDR/#token=TOKEN` to stderr (the terminal, not the log). The
+  token ends with the process, and nothing reprints it: a lost link means
+  restarting `zsmbd web`. The token rides in the fragment, which browsers
+  never send, so it stays out of request logs and `Referer`; the page
+  removes it from the address bar and history.
 - **Sessions.** `POST /api/login` with `{"token"}` compares it in constant
   time and creates a 256-bit random session token held in memory and set
   as `zsmbd_session` with `HttpOnly; SameSite=Strict`. Sessions expire
-  after 12 hours of inactivity (sliding); `web stop` ends every session
-  and the token, and a restart logs everyone out.
+  after 12 hours of inactivity (sliding) and end with the process.
 - **CSRF**: every POST, PUT, and DELETE must carry `X-Zsmbd: 1`. Browsers
   won't add a custom header to a cross-origin request without a CORS
   preflight, which the server never answers favorably, so a hostile page
@@ -935,41 +951,53 @@ needs no files on disk. It is served with a strict Content Security Policy
   resolve to 127.0.0.1 names that site instead. On any other address there
   is no check, since the names clients use aren't known.
 - **Transport**: plain HTTP, on localhost by default. Exposing it
-  elsewhere (`--web 0.0.0.0:8445`) is deliberate and should sit behind a TLS
-  proxy or SSH tunnel.
+  elsewhere (`zsmbd web 0.0.0.0:8445`) is deliberate, logs a warning, and
+  should sit behind a TLS proxy or SSH tunnel.
 
 ### JSON API
 
 | Method and path | Purpose |
 |---|---|
 | `POST /api/login`, `POST /api/logout`, `GET /api/me` | Session management: sign in with `{"token"}`, sign out, and check (`{"ok":true}`). |
-| `GET /api/activity` | Live connections, recent events, and counters (from `Live.writeActivity`). |
-| `POST /api/kick` | Drop a client connection by ID. |
+| `GET /api/activity` | Live connections, recent events, and counters, from `serve` (below). |
+| `POST /api/kick` | Drop a client connection by ID (`{"id"}`): 404 if `serve` has no such connection, 503 if no `serve` answers. |
 | `GET`, `PUT`, `DELETE /api/shares` | List, create or replace, and delete shares. |
 | `GET`, `PUT`, `DELETE /api/users` | List users (`name`, `has_password`, `ephemeral`); create a user if missing and set its SMB password (`password`, hashed on the server) or clear it (`no_password`); delete a user. An empty or absent password stays unchanged, a password can't be both set and cleared, and unknown fields are refused. |
 | `GET`, `PUT /api/settings` | Read all settings with defaults and help text; update any subset. |
 
 Validation errors come back as HTTP 400, and changes to ephemeral entries
-(or to any user with `--users -`) as 409, with the CLI's messages, since
-both use `auth.describe`.
+as 409, with the CLI's messages, since both use `auth.describe`.
 
-### Coupling to the SMB side: `web.Live`
+### Reaching `serve`
 
-The web server doesn't import [smb/server.zig](src/smb/server.zig); it
-holds a `Live` value, a context pointer and five function pointers:
+The console works as the CLI does: it changes the configuration and users
+files through its own `store.Db`, then tells `serve` through the control
+socket (below), which re-reads them. It never imports `smb/`.
 
-- `writeActivity` writes the activity view (below).
-- `kick` drops a connection by ID.
-- `reload` re-reads settings after a save.
-- `shareChanged` and `userChanged` drop the connections whose access a
-  share or user change tightened.
+- **Changes.** After a share change or deletion it sends `share NAME`;
+  after a user is deleted or loses their SMB password, `user NAME`; after a
+  settings save, `settings`. The reply's `ok N` becomes the `disconnected`
+  count of `PUT` and `DELETE /api/shares`. With no `serve` answering, the
+  count is 0, and `serve` sees the change at its next lookup.
+- **Lists.** `GET /api/shares` and `GET /api/users` ask `serve` for
+  `list shares` and `list users`, so its ephemeral entries show, marked,
+  and read the lines back with `control.parseShareLine` and
+  `parseUserLine`. With no `serve` answering, they list the files.
+- **Ephemeral entries.** Before a change, the console looks the name up in
+  those lists and answers 409 if `serve` marks it ephemeral.
+- **Activity.** `GET /api/activity` passes `list activity`'s one line of
+  JSON to the page unread; with no `serve`, it answers
+  `{"connections":[],"events":[],"stats":{},"smb_running":false}`.
+- **Kick.** `POST /api/kick` sends `kick ID`.
+- **No socket.** With none (`--socket none`, or a path too long), `zsmbd
+  web` warns at start: its changes reach clients at their next connection,
+  and it shows no activity.
 
-The defaults report `"smb_running": false`, so the admin server runs, and is
-tested, without the SMB side. `serve` ([cli.zig](src/cli.zig), the one place
-that sees both sides) points `Live` at `Server.writeActivity`, `Server.kick`
-(which shuts the socket down so the connection's own task tears it down),
-and a reload that reads `auth.serverSettings` into `Server.setConfig` (a
-bad value is logged and the old settings stay).
+`serve` ([cli.zig](src/cli.zig), the one place that sees both sides)
+points the control socket's `Hooks` at `Server.writeActivity`,
+`Server.kick` (which shuts the socket down so the connection's own task
+tears it down), and a reload that reads `auth.serverSettings` into
+`Server.setConfig` (a bad value is logged and the old settings stay).
 
 The activity view is
 `{"smb_running","server":{name,port,start_ms,now_ms},"connections":[`
@@ -986,73 +1014,76 @@ address, set at accept.
 **Share changes and connected clients.** Each `Tree` copies the share's
 flags at TREE_CONNECT, so changes reach later connections, while
 tightening (the cases in [AGENTS.md](AGENTS.md)) also revokes access
-already held. After a change the web handlers, and the control socket for
-CLI changes, call `shareChanged` and `userChanged`. `Server.reconcileShare`
-compares the host's share with the `Server.watch` rows (each tree's share,
-configured path, and read-only flag), and `staleOnShare` picks the
-connections to shut down, so each client reconnects under the new rules:
-writable trees of a now read-only share, any tree of a moved or deleted
-share, and anonymous sessions on it once guests are off. `reconcileUser`
-drops a user's connections when they lost their SMB password or were
-deleted. Relaxing changes reach clients when they reconnect. libsmbd's
-`reconcileShare` still takes a kick (`writable` or `guests`) that also
-drops connections on the old, stricter rules, for embedders; zsmbd always
-passes `.none`. `Server.setConfig` (a console
-save, or `set`) uses `staleOnSettings` likewise for settings. The response
-of `PUT` and `DELETE /api/shares` reports `disconnected`, and the Shares
-panel asks before a tightening change, counting connections from
+already held. The control socket's `share` and `user` requests, from the
+CLI or the console, call `Server.reconcileShare` and `reconcileUser`.
+`reconcileShare` compares the host's share with the `Server.watch` rows
+(each tree's share, configured path, and read-only flag), and
+`staleOnShare` picks the connections to shut down, so each client
+reconnects under the new rules: writable trees of a now read-only share,
+any tree of a moved or deleted share, and anonymous sessions on it once
+guests are off. `reconcileUser` drops a user's connections when they lost
+their SMB password or were deleted. Relaxing changes reach clients when
+they reconnect. libsmbd's `reconcileShare` still takes a kick (`writable`
+or `guests`) that also drops connections on the old, stricter rules, for
+embedders; zsmbd always passes `.none`. `Server.setConfig` (on a
+`settings` request) uses `staleOnSettings` likewise for settings. The
+Shares panel asks before a tightening change, counting connections from
 `/api/activity`.
+
+**Limit:** a `serve` with a part in memory (no `--config` or `--users`, or
+`--users -`) can't be managed by the console for that part: the console
+edits only its files, which that `serve` doesn't read.
 
 ### Control socket: `control/control.zig`
 
-The CLI is another process and can't touch a running server's connections,
-so after writing the store it tells `serve` over a Unix domain socket, and
-`serve` re-checks as in the previous section.
+The CLI and `zsmbd web` are other processes and can't touch a running
+server's connections, so after writing the files they tell `serve` over a
+Unix domain socket, and `serve` re-checks as in the previous section; they
+also ask it for what only it knows.
 
 - **Where.** `--socket PATH|none` if given, else `FILE.sock` beside
   `--config FILE`, else beside `--users FILE`; an in-memory store has
-  none. `serve` and the CLI derive the path from the same flags (as
-  `control.pathFor`). Over 100 bytes (the OS limit is 104 on macOS),
-  `serve` warns and the CLI is silent.
+  none. `serve`, the CLI, and `zsmbd web` derive the path from the same
+  flags (as `control.pathFor`). Over 100 bytes (the OS limit is 104 on
+  macOS), `serve` warns and the others are silent.
 - **Who.** `serve` binds with umask 0177 and accepts only the same user or
   root, checked on every connection (`SO_PEERCRED` on Linux, `getpeereid`
-  elsewhere). A leftover socket is replaced only when nothing answers; a
+  elsewhere); clients check the socket's owner the same way before sending
+  or asking. A leftover socket is replaced only when nothing answers; a
   live one stops a second server (a warning, not a failure), and a regular
   file at the path is never touched. A normal exit removes the file.
 - **What.** One request line per connection (at most 256 bytes, 2 s
   timeouts), one reply line (and, for `list`, the lines it counts):
 
   ```
-  share NAME      -> ok N | err TEXT
-  user NAME       -> ok N | err TEXT
-  settings        -> ok 0 | err TEXT
-  web start [[ADDR:]PORT] -> msg TEXT | err TEXT
-  web stop        -> msg TEXT
-  list users      -> list N, then N lines
-  list shares     -> list N, then N lines
+  share NAME     -> ok N | err TEXT
+  user NAME      -> ok N | err TEXT
+  settings       -> ok 0 | err TEXT
+  kick ID        -> ok 1 | err no such connection
+  list users     -> list N, then N lines
+  list shares    -> list N, then N lines
+  list activity  -> list 1, then one line of JSON
   ```
 
-  `N` is the number of connections dropped. A request names only what
-  changed, so it can make the server do no more than re-check. `web start`
-  starts the console (`Admin.start`, a new accept thread and sign-in
-  token) and replies with its sign-in link, or with the running console's
-  link; an omitted address reuses `Admin.last_addr`. `web stop`
-  (`Admin.stop`) ends its sessions and token, and `generation` ends old
-  keep-alive connections. `list`
-  replies with the lines `user list` or `share list` would print from
-  `serve`'s own store, which holds its ephemeral entries, so the CLI shows
-  them (marked `ephemeral`) while a `serve` runs; the CLI first checks that
-  the socket is its user's or root's. New verbs (a log level, shutdown)
-  would go in `parse` and `Hooks`.
+  `N` after `ok` is the number of connections dropped. A request names
+  only what changed, so it can make the server do no more than re-check.
+  `list users` and `list shares` reply with the lines `user list` and
+  `share list` print (`control.userLine` and `shareLine`: tab-separated
+  fields, with `ephemeral` on `serve`'s own entries), from `serve`'s store;
+  `control.parseUserLine` and `parseShareLine` read them back. `list
+  activity` is `Server.writeActivity`'s JSON. Clients read the counted
+  lines whatever their length, up to 1 MiB (`max_list`). New verbs (a log
+  level, shutdown) would go in `parse` and `Hooks`.
 - **Lifetime.** The listener serves requests one at a time in an `std.Io`
   task. `Listener.stop` cancels it (after the request in progress), removes
   the socket file, closes the socket, and frees the listener, so nothing
   can touch a freed listener.
 - **CLI.** After `share`, `user`, and `set`, it sends the matching line and
   prints only when something was dropped, or a warning if the socket
-  refuses it.
+  refuses it. `user list` and `share list` print a running `serve`'s list,
+  else the files'.
 - **Wiring.** [cli.zig](src/cli.zig) passes `control.Hooks` to
-  `Listener.start`, with the same server functions as `web.Live`.
+  `Listener.start`, over the server functions above and the store.
 
 ### Browser UI (`index.html`, partly written)
 
@@ -1071,7 +1102,7 @@ A single page with no build step and no external assets. So far:
   change that would disconnect clients, disables the row's switches while
   saving, then redraws from `GET /api/shares`; a failure puts the switch
   back and shows the server's message. The panel says relaxing changes
-  apply to new connections ("Coupling to the SMB side" above).
+  apply to new connections ("Share changes and connected clients" above).
 
 Every mutating `fetch` sends `X-Zsmbd: 1`.
 
@@ -1086,7 +1117,7 @@ Every mutating `fetch` sends `X-Zsmbd: 1`.
 | Counters | atomics | No lock. |
 | A connection's socket writes | per-connection write mutex | Writers are the connection's own thread and threads completing its CHANGE_NOTIFYs. |
 | A connection's pending notifies | per-connection mutex | Read and removed by other threads. |
-| Web sessions | `Admin.mutex` | |
+| Web sessions (`zsmbd web`) | `Admin.mutex` | |
 
 Rules that keep this deadlock-free:
 
@@ -1229,8 +1260,8 @@ cover.
 | Component | State |
 |---|---|
 | `proto`, `wire`, `crypto`, `spnego`, `ntlm`, `vfs`, `rpc` | Written and unit-tested. |
-| `store`, `auth`, CLI | Written and unit-tested (`zig build test` runs 57 tests across its binaries). |
-| Admin JSON API | Written; exercised with curl. |
+| `store`, `auth`, CLI | Written and unit-tested (`zig build test` runs 141 tests across its binaries). |
+| Admin JSON API (`zsmbd web`) | Written; exercised with curl and by the Linux interop tests (below). |
 | [smb/server.zig](src/smb/server.zig) | Exercised by the [files.zig](src/smb/files.zig) tests and a start-and-stop test over TCP; `serve` runs it through `start` and `wait`. |
 | libsmbd ([src/smbd.zig](src/smbd.zig), [smb/host.zig](src/smb/host.zig)) | Used by zsmbd and Humboldt (in its file system VMs); checked with macOS `mount_smbfs` and the activity view. |
 | libsmbd C interface ([smbd_c.zig](src/smbd_c.zig), [include/smbd.h](include/smbd.h)) | [test/c/smoke.c](test/c/smoke.c) runs it against the static library; checked once by hand against the shared one. The header compiles as C99 and C++17. A pluggable file system is proposed in [DEVELOPMENT.md](DEVELOPMENT.md). |
@@ -1239,8 +1270,8 @@ cover.
 | [smb/files.zig](src/smb/files.zig) | Unit-tested; tried with Linux, macOS, and Windows clients (below). |
 | macOS interop | macOS 15: keys and signatures verified independently from a capture; `smbutil view` lists shares only on port 445 (elsewhere "Broken pipe", RPC error `0x16c9a042`: macOS dials 445 for the pipe). macOS 27.2 (terrarium VM, port 4450, signing required), with captures: `mount_smbfs` and Finder's Connect to Server passed shell file operations (20 MB byte-identical round trips, case-only rename, case-insensitive lookup, a refused non-empty `rmdir`, a 200-character name, `rsync -a`, `cp -c`, `chmod 444`, `flock`, a read-only share, `df`) and Finder use (200-file views, a 300-file copy keeping a tag in a `._` file, eject) with no `STATUS_ACCESS_DENIED`, so the access checks `zsmbt` found are safe for Finder. Found: a related CLOSE after a failed request reported failure while closing the handle (fixed). Client oddities: [DEVELOPMENT.md](DEVELOPMENT.md). |
 | Windows 11 interop | Build 26300 (arm64, terrarium VM), port 4450 (`net use ... /TCPPORT:4450` or `New-SmbMapping -TcpPort`; a mapping belongs to one logon session), signing, and encryption after `set encrypt yes` and a restart (Windows reconnected by itself). Passed: PowerShell file operations (12 MB round trips with matching hashes, case-only rename, the read-only attribute, a Unicode name, a hidden dot-file, robocopy's second pass skipping all), Explorer with CHANGE_NOTIFY, revocation (`share readonly` and clearing the SMB password each dropped the client), and SIGTERM; no server errors. Not yet tried: guests (Windows refuses insecure guest logons by default), port 445, and Office-style locking. |
-| `web.Live` over `server.Server` | Unit-tested and run live: a raw TCP client listed and kicked, a settings save reloaded, a `mount_smbfs` session and tree shown until unmount. |
+| Control socket over `server.Server` | Unit-tested ([control.zig](src/control/control.zig): requests, replies, list lines, and a live listener) and fuzzed; the interop tests show a kernel mount in the console's activity and drop it with a read-only change made in the console. |
 | [web/index.html](src/web/index.html) | Token sign-in, the SMB password form, and the Shares panel; checked in a browser. |
-| Linux interop | [test/interop/run.sh](test/interop/run.sh) passes its 32 tests on Fedora (aarch64, checked locally), and CI runs it on Fedora and Alpine: `smbclient` and the kernel CIFS client, with signing, encryption, guests, the control socket, and console sign-in with the printed token. It found, and guards, two kernel-client bugs. |
+| Linux interop | [test/interop/run.sh](test/interop/run.sh) passes its 34 tests on Fedora (aarch64, checked locally), and CI runs it on Fedora and Alpine: `smbclient` and the kernel CIFS client, with signing, encryption, guests, the control socket, and `zsmbd web` beside `serve` (sign-in with the printed token, `serve`'s shares listed, a mount's activity, and a read-only change dropping it). It found, and guards, two kernel-client bugs. |
 | `zsmbt` | `test/torture`: 169 tests, passing on macOS, Fedora, and Alpine (aarch64, checked locally). Found and fixed: four departures from MS-SMB2 (listing and attribute queries through handles without the right access, short buffers for variable-size QUERY_INFO classes, an ignored rename `RootDirectory`) and, on Linux, case-only renames doing nothing on a case-insensitive file system. `notify` guards CANCEL, which once ignored unsigned requests and those naming no session, leaving clients waiting forever (a suspect in macOS unmount hangs Humboldt found). To come: raw mode, compounds and credits, encryption, and hostile input. |
 | CI | Section 12. |

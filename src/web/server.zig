@@ -1,11 +1,13 @@
-//! Embedded admin web server: a single-page UI plus a small JSON API for
-//! shares, users, settings and live activity.
+//! The admin web console, `zsmbd web`: a single-page UI plus a small JSON
+//! API for shares, users, settings, and live activity. It runs in a process
+//! of its own and works as the CLI does: it edits the configuration and
+//! users files, then tells a running `serve` through its control socket,
+//! which also gives it `serve`'s shares, users, and activity.
 //!
 //! Security model: each start of the console makes a random sign-in token,
-//! which `serve` prints and the control socket (same user or root only)
-//! hands out in a sign-in link, as Jupyter does. The page trades the token
-//! for an HttpOnly, SameSite=Strict session cookie; `web stop` ends every
-//! session and the token. Every state-changing request must also carry the
+//! which `zsmbd web` prints in a sign-in link, as Jupyter does. The page
+//! trades the token for an HttpOnly, SameSite=Strict session cookie; the
+//! token and the sessions end with the process. Every state-changing request must also carry the
 //! header `X-Zsmbd: 1`; browsers won't send a custom header cross-origin
 //! without a CORS preflight, which this server never approves. Bind to
 //! localhost unless you put TLS in front of it.
@@ -19,6 +21,7 @@ const db_mod = @import("../store/store.zig");
 const Db = db_mod.Db;
 const auth = @import("../policy/auth.zig");
 const timed = @import("../shared/timed.zig");
+const control = @import("../control/control.zig");
 
 const index_html = @embedFile("index.html");
 const cookie_name = "zsmbd_session";
@@ -26,38 +29,10 @@ const session_ttl_ms: i64 = 12 * 60 * 60 * 1000;
 const max_body = 64 * 1024;
 const max_conns = 64;
 
-/// Hooks into the running SMB server. The defaults report no activity, so the
-/// admin server works on its own (e.g. before the SMB side is wired up).
-pub const Live = struct {
-    ctx: ?*anyopaque = null,
-    /// Write a JSON object of the form
-    /// {"connections":[...],"events":[...],"stats":{...}} — see index.html
-    /// (`renderActivity`) for the fields the UI reads.
-    writeActivity: *const fn (ctx: ?*anyopaque, gpa: Allocator, w: *Io.Writer) anyerror!void = emptyActivity,
-    /// Drop a client connection; returns false if it no longer exists.
-    kick: *const fn (ctx: ?*anyopaque, conn_id: u64) bool = noKick,
-    /// Settings changed in the database; reload them.
-    reload: *const fn (ctx: ?*anyopaque) void = noReload,
-    /// A share changed in the store (or was deleted): drop the connections
-    /// whose access that tightens. Returns how many were dropped.
-    shareChanged: *const fn (ctx: ?*anyopaque, share: []const u8) usize = noChange,
-    /// A user changed in the store (or was deleted): drop their connections
-    /// if they lost SMB access. Returns how many were dropped.
-    userChanged: *const fn (ctx: ?*anyopaque, name: []const u8) usize = noChange,
-
-    fn emptyActivity(_: ?*anyopaque, _: Allocator, w: *Io.Writer) anyerror!void {
-        try w.writeAll(
-            \\{"connections":[],"events":[],"stats":{},"smb_running":false}
-        );
-    }
-    fn noKick(_: ?*anyopaque, _: u64) bool {
-        return false;
-    }
-    fn noReload(_: ?*anyopaque) void {}
-    fn noChange(_: ?*anyopaque, _: []const u8) usize {
-        return 0;
-    }
-};
+/// What the activity view shows when no `serve` answers.
+const no_activity =
+    \\{"connections":[],"events":[],"stats":{},"smb_running":false}
+;
 
 /// A sign-in or session token: 32 random bytes as hex.
 pub const Token = [64]u8;
@@ -87,14 +62,13 @@ pub const Admin = struct {
     gpa: Allocator,
     io: Io,
     db: *Db,
-    live: Live = .{},
+    /// The control socket of the `serve` this console manages; null for none.
+    control: ?[]const u8 = null,
     mutex: Io.Mutex = .init,
     /// Session token to expiry time (ms), for every signed-in browser.
     sessions: std.StringHashMapUnmanaged(i64) = .empty,
     /// The listening console, null while stopped (guarded by `mutex`).
     running: ?*Running = null,
-    /// Where the console last listened, for a restart without an address.
-    last_addr: ?net.IpAddress = null,
     /// Counts stops, so connections of an earlier run end.
     generation: std.atomic.Value(u32) = .init(0),
     /// The console listens on a loopback address, so requests must name it.
@@ -126,7 +100,6 @@ pub const Admin = struct {
         errdefer r.server.deinit(a.io);
         r.thread = try std.Thread.spawn(.{}, acceptMain, .{ a, r });
         a.running = r;
-        a.last_addr = addr;
         a.loopback.store(isLoopback(addr), .release);
         std.log.info("zsmbd {s}: admin web UI on http://{f}/", .{ @import("build_options").version, addr });
         if (!isLoopback(addr)) std.log.warn("the web console on {f} is plain HTTP: its sign-in token, session cookies, and passwords cross the network readable; put TLS in front of it or reach it through an SSH tunnel", .{addr});
@@ -177,12 +150,6 @@ pub const Admin = struct {
         }
         std.log.info("zsmbd: admin web UI stopped", .{});
         return true;
-    }
-
-    pub fn isRunning(a: *Admin) bool {
-        a.mutex.lockUncancelable(a.io);
-        defer a.mutex.unlock(a.io);
-        return a.running != null;
     }
 
     fn acceptMain(a: *Admin, r: *Running) void {
@@ -396,7 +363,7 @@ pub const Admin = struct {
         const in = std.json.parseFromSliceLeaky(In, arena, body, .{ .ignore_unknown_fields = true }) catch
             return respondError(req, .bad_request, "expected {\"token\"}");
         const session = try a.signIn(in.token) orelse
-            return respondError(req, .unauthorized, "wrong or old sign-in token; get a new link with `zsmbd web start`");
+            return respondError(req, .unauthorized, "wrong or old sign-in token; use the link `zsmbd web` printed");
         const cookie = try std.fmt.allocPrint(arena, "{s}={s}; HttpOnly; SameSite=Strict; Path=/; Max-Age={d}", .{ cookie_name, &session, @divTrunc(session_ttl_ms, 1000) });
         return req.respond("{\"ok\":true}", .{ .extra_headers = &.{
             .{ .name = "content-type", .value = "application/json" },
@@ -405,23 +372,101 @@ pub const Admin = struct {
         } });
     }
 
+    // ------------------------------------------------------------ serve
+
+    /// Tells `serve` about a change (`share NAME`, `user NAME`, or
+    /// `settings`) and returns how many connections it dropped; 0 when no
+    /// `serve` answers, which then sees the change at its next connection.
+    fn tell(a: *Admin, comptime fmt: []const u8, args: anytype) usize {
+        const path = a.control orelse return 0;
+        var line: [control.max_line]u8 = undefined;
+        const text = std.fmt.bufPrint(&line, fmt, args) catch return 0;
+        var buf: [control.reply_max]u8 = undefined;
+        switch (control.notify(a.io, path, text, &buf)) {
+            .done => |n| return n,
+            .no_server => {},
+            .refused => |why| std.log.warn("serve refused `{s}`: {s}", .{ text, why }),
+            .denied => std.log.warn("serve was not told `{s}`: permission denied on {s}", .{ text, path }),
+            .failed => |why| std.log.warn("serve was not told `{s}`: {s}", .{ text, why }),
+        }
+        return 0;
+    }
+
+    /// The lines `serve` gives for `what`, in `arena`; null when none answers.
+    fn fromServe(a: *Admin, arena: Allocator, what: control.List) ?[]u8 {
+        const path = a.control orelse return null;
+        var buf: [control.reply_max]u8 = undefined;
+        return switch (control.fetchList(a.io, arena, path, what, &buf)) {
+            .lines => |l| l,
+            .no_server => null,
+            .denied => blk: {
+                std.log.warn("serve was not asked for its {t}: permission denied on {s}", .{ what, path });
+                break :blk null;
+            },
+            .failed => |why| blk: {
+                std.log.warn("serve was not asked for its {t}: {s}", .{ what, why });
+                break :blk null;
+            },
+        };
+    }
+
+    /// The running `serve`'s shares, ephemeral ones included; else the
+    /// configuration file's.
+    fn shares(a: *Admin, arena: Allocator) ![]db_mod.Share {
+        const lines = a.fromServe(arena, .shares) orelse return a.db.listShares(arena);
+        var out: std.ArrayList(db_mod.Share) = .empty;
+        var it = std.mem.splitScalar(u8, lines, '\n');
+        while (it.next()) |l| if (l.len > 0) try out.append(arena, control.parseShareLine(l) orelse return error.BadReply);
+        return out.items;
+    }
+
+    /// The running `serve`'s users, ephemeral ones included; else the
+    /// users file's.
+    fn users(a: *Admin, arena: Allocator) ![]db_mod.User {
+        const lines = a.fromServe(arena, .users) orelse return a.db.listUsers(arena);
+        var out: std.ArrayList(db_mod.User) = .empty;
+        var it = std.mem.splitScalar(u8, lines, '\n');
+        while (it.next()) |l| if (l.len > 0) try out.append(arena, control.parseUserLine(l) orelse return error.BadReply);
+        return out.items;
+    }
+
+    /// Whether `name` is one of the running `serve`'s ephemeral shares,
+    /// which can't change.
+    fn ephemeralShare(a: *Admin, arena: Allocator, name: []const u8) !bool {
+        for (try a.shares(arena)) |x| if (x.ephemeral and std.ascii.eqlIgnoreCase(x.name, name)) return true;
+        return false;
+    }
+
+    fn ephemeralUser(a: *Admin, arena: Allocator, name: []const u8) !bool {
+        for (try a.users(arena)) |x| if (x.ephemeral and std.ascii.eqlIgnoreCase(x.name, name)) return true;
+        return false;
+    }
+
+    // ------------------------------------------------------------ API
+
     fn activity(a: *Admin, req: *http.Server.Request, arena: Allocator) !void {
-        var aw: Io.Writer.Allocating = .init(arena);
-        try a.live.writeActivity(a.live.ctx, arena, &aw.writer);
-        return req.respond(aw.written(), .{ .extra_headers = &json_headers });
+        const json = if (a.fromServe(arena, .activity)) |l| std.mem.trimEnd(u8, l, "\n") else no_activity;
+        return req.respond(json, .{ .extra_headers = &json_headers });
     }
 
     fn kick(a: *Admin, req: *http.Server.Request, arena: Allocator, body: []const u8) !void {
         const In = struct { id: u64 };
         const in = std.json.parseFromSliceLeaky(In, arena, body, .{ .ignore_unknown_fields = true }) catch
             return respondError(req, .bad_request, "expected {\"id\"}");
-        if (!a.live.kick(a.live.ctx, in.id)) return respondError(req, .not_found, "no such connection");
-        return respondJson(req, arena, .{ .ok = true });
+        const path = a.control orelse return respondError(req, .service_unavailable, "serve isn't running");
+        var line: [control.max_line]u8 = undefined;
+        var buf: [control.reply_max]u8 = undefined;
+        return switch (control.notify(a.io, path, try std.fmt.bufPrint(&line, "kick {d}", .{in.id}), &buf)) {
+            .done => respondJson(req, arena, .{ .ok = true }),
+            .refused => respondError(req, .not_found, "no such connection"),
+            .no_server => respondError(req, .service_unavailable, "serve isn't running"),
+            .denied => respondError(req, .service_unavailable, "permission denied on serve's control socket"),
+            .failed => |why| respondError(req, .service_unavailable, why),
+        };
     }
 
     fn listShares(a: *Admin, req: *http.Server.Request, arena: Allocator) !void {
-        const shares = try a.db.listShares(arena);
-        return respondJson(req, arena, shares);
+        return respondJson(req, arena, try a.shares(arena));
     }
 
     fn putShare(a: *Admin, req: *http.Server.Request, arena: Allocator, body: []const u8) !void {
@@ -430,23 +475,25 @@ pub const Admin = struct {
         auth.validateShareName(in.name) catch |e| return respondError(req, .bad_request, auth.describe(e));
         auth.validateSharePath(arena, in.path) catch |e| return respondError(req, .bad_request, auth.describe(e));
         auth.validateComment(in.comment) catch |e| return respondError(req, .bad_request, auth.describe(e));
+        if (try a.ephemeralShare(arena, in.name)) return respondStoreError(req, error.Ephemeral);
         a.db.putShare(.{ .name = in.name, .path = in.path, .comment = in.comment, .read_only = in.read_only, .guest_ok = in.guest_ok }) catch |e|
             return respondStoreError(req, e);
         // Tightening revokes access clients already have, so they reconnect
         // under the new rules; relaxing changes apply to new connections.
-        const disconnected = a.live.shareChanged(a.live.ctx, in.name);
+        const disconnected = a.tell("share {s}", .{in.name});
         return respondJson(req, arena, .{ .ok = true, .disconnected = disconnected });
     }
 
     fn deleteShare(a: *Admin, req: *http.Server.Request, arena: Allocator, query: []const u8) !void {
         const name = try queryParam(arena, query, "name") orelse return respondError(req, .bad_request, "missing name");
+        if (try a.ephemeralShare(arena, name)) return respondStoreError(req, error.Ephemeral);
         if (!(a.db.deleteShare(name) catch |e| return respondStoreError(req, e))) return respondError(req, .not_found, "no such share");
-        const disconnected = a.live.shareChanged(a.live.ctx, name);
+        const disconnected = a.tell("share {s}", .{name});
         return respondJson(req, arena, .{ .ok = true, .disconnected = disconnected });
     }
 
     fn listUsers(a: *Admin, req: *http.Server.Request, arena: Allocator) !void {
-        return respondJson(req, arena, try a.db.listUsers(arena));
+        return respondJson(req, arena, try a.users(arena));
     }
 
     fn putUser(a: *Admin, req: *http.Server.Request, arena: Allocator, body: []const u8) !void {
@@ -461,25 +508,25 @@ pub const Admin = struct {
         if (in.no_password and pw != null) return respondError(req, .bad_request, "a password can't be both set and cleared");
         // Everything that can be refused is, before the first change, so a
         // refused request changes nothing.
+        if (try a.ephemeralUser(arena, in.name)) return respondStoreError(req, error.Ephemeral);
         const existing = try a.db.findUser(arena, in.name);
-        if (existing) |u| {
-            if (u.ephemeral) return respondStoreError(req, error.Ephemeral);
-        } else auth.validateUserName(in.name) catch |e| return respondError(req, .bad_request, auth.describe(e));
+        if (existing == null) auth.validateUserName(in.name) catch |e| return respondError(req, .bad_request, auth.describe(e));
         if (existing == null) auth.addUser(a.db, in.name) catch |e| return respondStoreError(req, e);
         if (in.no_password) auth.clearPassword(a.gpa, a.db, in.name) catch |e| return respondStoreError(req, e);
         if (pw) |p| auth.setPassword(a.gpa, a.db, in.name, p) catch |e| return respondStoreError(req, e);
         // Losing the password ends the user's SMB connections.
-        if (in.no_password) _ = a.live.userChanged(a.live.ctx, in.name);
+        if (in.no_password) _ = a.tell("user {s}", .{in.name});
         return respondJson(req, arena, .{ .ok = true });
     }
 
     fn deleteUser(a: *Admin, req: *http.Server.Request, arena: Allocator, query: []const u8) !void {
         const name = try queryParam(arena, query, "name") orelse return respondError(req, .bad_request, "missing name");
+        if (try a.ephemeralUser(arena, name)) return respondStoreError(req, error.Ephemeral);
         auth.deleteUser(a.db, name) catch |e| switch (e) {
             error.NotFound => return respondError(req, .not_found, "no such user"),
             else => return respondStoreError(req, e),
         };
-        _ = a.live.userChanged(a.live.ctx, name);
+        _ = a.tell("user {s}", .{name});
         return respondJson(req, arena, .{ .ok = true });
     }
 
@@ -511,7 +558,7 @@ pub const Admin = struct {
             try values.append(arena, .{ .key = e.key_ptr.*, .value = v });
         }
         for (values.items) |kv| try a.db.setSetting(kv.key, kv.value);
-        a.live.reload(a.live.ctx);
+        _ = a.tell("settings", .{});
         return respondJson(req, arena, .{ .ok = true });
     }
 };

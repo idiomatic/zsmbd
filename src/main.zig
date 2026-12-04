@@ -68,6 +68,11 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("zsmbd: give --config FILE\n", .{});
         usageExit(cmd);
     }
+    // The console changes both files, and only through them reaches `serve`.
+    if (is(cmd, "web") and (loc.config == null or loc.users == null)) {
+        std.debug.print("zsmbd: give --config FILE and --users FILE\n", .{});
+        usageExit(cmd);
+    }
     if (is(cmd, "serve")) {
         if (loc.config == null) std.log.info("no --config: settings and shares are in memory, so they end with this run", .{});
         if (loc.users == null and !loc.users_stdin) std.log.info("no --users: users are in memory, so they end with this run", .{});

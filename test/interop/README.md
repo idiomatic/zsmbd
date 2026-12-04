@@ -1,7 +1,8 @@
 # Interoperability tests
 
-[run.sh](run.sh), in POSIX `sh`, starts a real `zsmbd` and drives it with
-Linux's own SMB clients. It runs as root on Fedora or Alpine; CI runs it on
+[run.sh](run.sh), in POSIX `sh`, starts a real `zsmbd serve`, with the web
+console (`zsmbd web 127.0.0.1:8445`, logging to `web.log`) beside it, and
+drives them with Linux's own SMB clients and `curl`. It runs as root on Fedora or Alpine; CI runs it on
 both, x86_64 and aarch64, after the unit tests:
 
 ```bash
@@ -15,9 +16,9 @@ state in a config file and a users file in a temporary directory.
 
 | Group | Client | Covers |
 |---|---|---|
-| signing required | `smbclient`, `curl` | 100 MiB round trip, rename and case-insensitive lookup, 100 small files, Unicode and 200-character names, wrong password, read-only share, guest warning and refusal, 100 parallel sessions, web console sign-in with the printed token (and refusal of a wrong one), an ephemeral share refused a stored share's name |
+| signing required | `smbclient`, `curl` | 100 MiB round trip, rename and case-insensitive lookup, 100 small files, Unicode and 200-character names, wrong password, read-only share, guest warning and refusal, 100 parallel sessions, web console sign-in with the token `zsmbd web` printed (and refusal of a wrong one), the console listing `serve`'s shares, an ephemeral share refused a stored share's name |
 | kernel CIFS | `mount -t cifs` | dialect 3.1.1, `cp -a`, `rsync`, `git clone`, `dd`, `truncate`, `touch`, `ls -l`, `df`, directory rename, `rm -rf` of a clone, `flock`, `fcntl` locks |
-| control socket | CLI against the mount | `readonly` denies writes, `readwrite` keeps the old view, a remount picks up the change, `web stop` and `start`, `nopasswd` drops the client |
+| control socket | CLI and web console against the mount | `readonly` denies writes, `readwrite` keeps the old view, a remount picks up the change, the console's activity shows the mount, the console's Read-only drops it, `nopasswd` drops the client |
 | encryption required | `smbclient` | traffic is encrypted, 20 parallel sessions |
 | signing off | `smbclient` | guests read a guest share, are refused elsewhere, and get no warning |
 

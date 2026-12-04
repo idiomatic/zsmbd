@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 980" width="900" height="980" role="img" aria-labelledby="title desc">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 910" width="900" height="910" role="img" aria-labelledby="title desc">
   <title id="title">zsmbd process overview</title>
-  <desc id="desc">The zsmbd serve process with its SMB listener, connection threads, SMB modules, shared server state, admin web server, control listener, and store; the CLI runs as a separate process on the same store and notifies serve through the control socket.</desc>
+  <desc id="desc">The zsmbd serve process with its SMB listener, connection threads, SMB modules, shared server state, control listener, and store. The web console (zsmbd web) and the CLI run as separate processes: each edits the text files and tells serve through the control socket.</desc>
   <style>
     text { font: 12px system-ui, -apple-system, "Segoe UI", sans-serif; fill: #1f2328; }
     .mono { font: 11px ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
@@ -12,6 +12,7 @@
     .ext { fill: #ddf4ff; stroke: #0969da; }
     .disk { fill: #fff8c5; stroke: #9a6700; }
     .line { fill: none; stroke: #57606a; stroke-width: 1.3; marker-end: url(#arrow); }
+    .join { marker-end: none; }
     .ctl { stroke-dasharray: 5 3; }
     .head { fill: #57606a; }
     .bg { fill: #ffffff; }
@@ -33,10 +34,10 @@
     </marker>
   </defs>
 
-  <rect class="bg" width="900" height="980"/>
+  <rect class="bg" width="900" height="910"/>
 
   <!-- zsmbd serve -->
-  <rect class="frame" x="180" y="20" width="500" height="760" rx="10"/>
+  <rect class="frame" x="180" y="20" width="500" height="660" rx="10"/>
   <text class="bold" x="194" y="42">zsmbd serve</text>
 
   <!-- SMB side -->
@@ -84,62 +85,60 @@
   <text class="c label" x="430" y="496">config snapshot · connection registry · open-file nodes</text>
   <text class="c label" x="430" y="514">activity ring · counters</text>
 
-  <!-- Web console and control socket -->
-  <rect class="ext" x="20" y="593" width="130" height="44" rx="6"/>
-  <text class="c" x="85" y="611">Browser</text>
-  <text class="c label" x="85" y="627">HTTP</text>
-  <path class="line" d="M150,615 H200"/>
-
+  <!-- Control listener and store -->
   <rect class="box" x="200" y="590" width="220" height="50" rx="6"/>
-  <text class="c mono" x="310" y="610">admin web server</text>
-  <text class="c label" x="310" y="628">web/server.zig · 127.0.0.1:PORT</text>
+  <text class="c mono" x="310" y="610">control listener</text>
+  <text class="c label" x="310" y="628">control/control.zig</text>
   <path class="line" d="M310,590 V534"/>
-  <text class="label" x="318" y="558">web.Live hooks</text>
-  <text class="label" x="318" y="572">activity, kick, reload</text>
+  <text class="label" x="318" y="558">control.Hooks</text>
+  <text class="label" x="318" y="572">reconcile · kick · lists</text>
 
   <rect class="box" x="440" y="590" width="220" height="50" rx="6"/>
-  <text class="c mono" x="550" y="610">control listener</text>
-  <text class="c label" x="550" y="628">control/control.zig</text>
-  <path class="line" d="M490,590 V534"/>
-  <text class="label" x="498" y="558">control.Hooks</text>
-  <text class="label" x="498" y="572">reconcile, web start/stop</text>
-
-  <!-- Store -->
-  <path class="line" d="M310,640 V680"/>
-  <text class="label" x="318" y="664">thread per connection</text>
-  <rect class="box" x="250" y="680" width="120" height="32" rx="6"/>
-  <text class="c mono" x="310" y="700">policy/auth</text>
-  <path class="line" d="M370,696 H390"/>
-  <rect class="box" x="390" y="680" width="100" height="32" rx="6"/>
-  <text class="c mono" x="440" y="700">store</text>
-  <path class="line" d="M440,712 V732"/>
-  <path class="line" d="M440,722 H585 V732"/>
-  <rect class="box" x="390" y="732" width="100" height="30" rx="6"/>
-  <text class="c mono" x="440" y="751">ephemeral</text>
-  <rect class="box" x="510" y="732" width="150" height="30" rx="6"/>
-  <text class="c mono" x="585" y="751">textconf, textusers</text>
+  <text class="c mono" x="550" y="610">store</text>
+  <text class="c label" x="550" y="628">textconf · textusers · ephemeral</text>
+  <path class="line" d="M550,534 V590"/>
+  <text class="label" x="558" y="558">Host</text>
+  <text class="label" x="558" y="572">storeHost (cli.zig)</text>
 
   <!-- On disk -->
-  <path class="line" d="M585,762 V810"/>
-  <rect class="disk" x="530" y="810" width="110" height="30" rx="6"/>
-  <text class="c" x="585" y="829">text files</text>
+  <path class="line" d="M660,615 H720"/>
+  <rect class="disk" x="720" y="598" width="130" height="34" rx="6"/>
+  <text class="c" x="785" y="619">text files</text>
+
+  <!-- Control socket -->
+  <path class="line ctl" d="M360,760 V640"/>
+  <path class="line ctl" d="M560,780 H670 V705 H400 V640"/>
+  <text class="label" x="408" y="698">control socket (FILE.sock)</text>
+
+  <!-- zsmbd web -->
+  <rect class="ext" x="20" y="758" width="130" height="44" rx="6"/>
+  <text class="c" x="85" y="776">Browser</text>
+  <text class="c label" x="85" y="792">HTTP</text>
+  <path class="line" d="M150,780 H200"/>
+
+  <rect class="frame" x="180" y="730" width="240" height="140" rx="10"/>
+  <text class="bold" x="194" y="750">zsmbd web</text>
+  <rect class="box" x="200" y="760" width="200" height="40" rx="6"/>
+  <text class="c mono" x="300" y="777">admin web server</text>
+  <text class="c label" x="300" y="792">web/server.zig · 127.0.0.1:PORT</text>
+  <path class="line" d="M250,800 V820"/>
+  <rect class="box" x="200" y="820" width="100" height="32" rx="6"/>
+  <text class="c mono" x="250" y="840">policy/auth</text>
+  <path class="line" d="M300,836 H320"/>
+  <rect class="box" x="320" y="820" width="80" height="32" rx="6"/>
+  <text class="c mono" x="360" y="840">store</text>
+  <path class="line join" d="M360,852 V890 H785 V836"/>
 
   <!-- CLI -->
-  <rect class="frame" x="180" y="870" width="500" height="90" rx="10"/>
-  <text class="bold" x="194" y="892">zsmbd user | share | get | set</text>
-  <text class="label" x="400" y="892">a separate process</text>
-  <rect class="box" x="200" y="908" width="100" height="32" rx="6"/>
-  <text class="c mono" x="250" y="928">cli</text>
-  <path class="line" d="M300,924 H330"/>
-  <rect class="box" x="330" y="908" width="120" height="32" rx="6"/>
-  <text class="c mono" x="390" y="928">policy/auth</text>
-  <path class="line" d="M450,924 H480"/>
-  <rect class="box" x="480" y="908" width="100" height="32" rx="6"/>
-  <text class="c mono" x="530" y="928">store</text>
-  <path class="line" d="M510,908 V855 H440 V840"/>
-  <path class="line" d="M555,908 V840"/>
-
-  <path class="line ctl" d="M680,915 H700 V615 H660"/>
-  <text class="label" x="708" y="760">control socket</text>
-  <text class="label" x="708" y="775">PATH.sock</text>
+  <rect class="frame" x="440" y="730" width="240" height="140" rx="10"/>
+  <text class="bold" x="450" y="750">zsmbd user | share | get | set</text>
+  <rect class="box" x="460" y="760" width="100" height="40" rx="6"/>
+  <text class="c mono" x="510" y="784">cli</text>
+  <path class="line" d="M510,800 V820"/>
+  <rect class="box" x="460" y="820" width="100" height="32" rx="6"/>
+  <text class="c mono" x="510" y="840">policy/auth</text>
+  <path class="line" d="M560,836 H580"/>
+  <rect class="box" x="580" y="820" width="80" height="32" rx="6"/>
+  <text class="c mono" x="620" y="840">store</text>
+  <path class="line" d="M660,836 H785 V632"/>
 </svg>

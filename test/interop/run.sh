@@ -14,6 +14,7 @@ W=$(mktemp -d)
 PORT=4450
 PW='correct horse battery staple'
 SP=
+WP=
 npass=0
 nfail=0
 nskip=0
@@ -23,6 +24,7 @@ Z() { "$BIN" --config "$W/zsmbd.conf" --users "$W/users" "$@"; }
 cleanup() {
     umount "$W/mnt" 2>/dev/null
     [ -n "$SP" ] && kill "$SP" 2>/dev/null
+    [ -n "$WP" ] && kill "$WP" 2>/dev/null
     rm -rf "$W"
 }
 trap cleanup EXIT
@@ -55,7 +57,7 @@ anon() {
 start_server() {
     # Not through Z: $! must be zsmbd itself, to be killed and inspected.
     "$BIN" --config "$W/zsmbd.conf" --users "$W/users" serve \
-        --smb "127.0.0.1:$PORT" --web 127.0.0.1:8445 >"$W/server.log" 2>&1 &
+        --smb "127.0.0.1:$PORT" >"$W/server.log" 2>&1 &
     SP=$!
     n=0
     until grep -q "control socket" "$W/server.log" 2>/dev/null; do
@@ -63,6 +65,22 @@ start_server() {
         if [ $n -gt 100 ] || ! kill -0 "$SP" 2>/dev/null; then
             echo "zsmbd did not start:"
             cat "$W/server.log"
+            exit 1
+        fi
+        sleep 0.1
+    done
+}
+
+# The web console, a process of its own beside serve.
+start_web() {
+    Z web 127.0.0.1:8445 >"$W/web.log" 2>&1 &
+    WP=$!
+    n=0
+    until grep -q "sign in at" "$W/web.log" 2>/dev/null; do
+        n=$((n + 1))
+        if [ $n -gt 100 ] || ! kill -0 "$WP" 2>/dev/null; then
+            echo "zsmbd web did not start:"
+            cat "$W/web.log"
             exit 1
         fi
         sleep 0.1
@@ -160,16 +178,32 @@ parallel_sessions() { # COUNT [enc]
 parallel_100() { parallel_sessions 100; }
 parallel_20_encrypted() { parallel_sessions 20 enc; }
 
-# login TOKEN: the HTTP status of a console sign-in with TOKEN.
+# login TOKEN: the HTTP status of a console sign-in with TOKEN; a
+# session cookie, on success, goes in $W/cookies.
 login() {
-    curl -s -o /dev/null -w '%{http_code}' -H 'X-Zsmbd: 1' -H 'Content-Type: application/json' \
-        --data "{\"token\":\"$1\"}" http://127.0.0.1:8445/api/login
+    curl -s -o /dev/null -w '%{http_code}' -c "$W/cookies" -H 'X-Zsmbd: 1' \
+        -H 'Content-Type: application/json' --data "{\"token\":\"$1\"}" \
+        http://127.0.0.1:8445/api/login
+}
+
+# api METHOD PATH [BODY]: a signed-in console request.
+api() {
+    curl -s -b "$W/cookies" -H 'X-Zsmbd: 1' -H 'Content-Type: application/json' \
+        -X "$1" ${3:+--data "$3"} "http://127.0.0.1:8445$2"
 }
 
 web_sign_in_with_printed_token() {
-    tok=$(sed -n 's/.*#token=\([0-9a-f]*\).*/\1/p' "$W/server.log" | tail -n 1)
+    tok=$(sed -n 's/.*#token=\([0-9a-f]*\).*/\1/p' "$W/web.log" | tail -n 1)
     echo "token: $tok"
-    [ "$(login "$tok")" = 200 ] && [ "$(login "${tok}0")" = 401 ]
+    [ "$(login "${tok}0")" = 401 ] && [ "$(login "$tok")" = 200 ]
+}
+
+# The console reaches serve's lists, ephemeral entries included, through
+# the control socket; here, the stored shares.
+web_lists_serve_shares() {
+    out=$(api GET /api/shares)
+    echo "$out"
+    echo "$out" | grep -q '"name":"rodata"'
 }
 
 ephemeral_share_cannot_take_stored_name() {
@@ -309,8 +343,16 @@ control_nopasswd_drops_client() {
     printf '\n' | Z user nopasswd hal >/dev/null 2>&1 && sleep 1 && ! ls "$M" >/dev/null 2>&1
 }
 
-control_web_stop_start() {
-    Z web stop | grep -q stopped && Z web start 127.0.0.1:8446 | grep -q 8446
+web_activity_shows_mount() {
+    out=$(api GET /api/activity)
+    echo "$out" | cut -c1-300
+    echo "$out" | grep -q '"share":"data"'
+}
+
+web_readonly_drops_mount() {
+    out=$(api PUT /api/shares "{\"name\":\"data\",\"path\":\"$W/data\",\"read_only\":true}")
+    echo "$out"
+    echo "$out" | grep -q '"disconnected":1' && sleep 1 && ! touch "$M/ro3"
 }
 
 # ---------------------------------------------------------------- run
@@ -327,6 +369,7 @@ Z share guest pub >/dev/null
 Z user add hal >/dev/null 2>&1
 printf '%s\n' "$PW" | Z user passwd hal >/dev/null 2>&1
 start_server
+start_web
 
 cd "$W/local" || exit 1
 echo tiny >tiny.txt
@@ -345,6 +388,7 @@ t guest-warning-logged guest_warning_logged
 t guests-refused-while-signing-required guests_refused_while_signing_required
 t parallel-100-sessions parallel_100
 t web-sign-in-with-printed-token web_sign_in_with_printed_token
+t web-lists-serve-shares web_lists_serve_shares
 t ephemeral-share-cannot-take-stored-name ephemeral_share_cannot_take_stored_name
 
 echo "== kernel CIFS client"
@@ -385,7 +429,9 @@ else
     t control-readonly-denies control_readonly_denies
     t control-relax-keeps-old-view control_relax_keeps_old_view
     t control-remount-picks-up-change control_remount_picks_up_change
-    t control-web-stop-start control_web_stop_start
+    t web-activity-shows-mount web_activity_shows_mount
+    t web-readonly-drops-mount web_readonly_drops_mount
+    Z share readwrite data >/dev/null
     t control-nopasswd-drops-client control_nopasswd_drops_client
     umount "$M" 2>/dev/null
 fi

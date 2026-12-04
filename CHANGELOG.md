@@ -7,7 +7,8 @@ the version lives in [build.zig.zon](build.zig.zon), and each release is tagged 
 
 ### Changed
 - zsmbd is simpler, and several features are gone; the list below says what to do instead. zsmbd now needs no library beyond libc, so a musl build is fully static.
-- The web console signs in with a token, as Jupyter does, instead of web passwords. Each start of the console makes a new one. `serve --web` prints a sign-in link (`http://ADDR/#token=TOKEN`), and `zsmbd web start` prints it again while the console runs. `web stop` ends the token and every session.
+- The web console is its own process: `zsmbd --config FILE --users FILE web [ADDR:]PORT` runs it in the foreground until Ctrl-C, beside `serve`, which no longer contains it. It works as the CLI does, editing the files and telling `serve` through the control socket, from which it also gets `serve`'s shares, users, and activity (control socket: `kick ID` and `list activity`). It can't manage a part `serve` keeps in memory.
+- The web console signs in with a token, as Jupyter does, instead of web passwords. Each run of `zsmbd web` makes a new one and prints a sign-in link (`http://ADDR/#token=TOKEN`); the token and every session end with the process.
 - Ephemeral entries (`serve --share`, `--users -`) can't be changed or deleted, the web console included, and one that takes a stored entry's name is refused at startup (`serve` exits 1).
 - The web console's SMB password form sends the password to the server, which hashes it.
 - `user list` prints `password` or `no password` for each user.
@@ -21,6 +22,7 @@ the version lives in [build.zig.zon](build.zig.zon), and each release is tagged 
 - `serve --user`, `--smb-user`, and `--web-user`, and their masking in argv: no secret goes on a command line. Give logins in `--users FILE`, or as `name:nt_hash` lines on stdin with `--users -` (`zsmbd hash LOGIN` makes one).
 - `share readwrite --kick` and `share guest --kick`, the control socket's `share-kick`, and the console's offer to disconnect clients after a relaxing change; clients pick up a relaxing change when they reconnect. libsmbd's kicks (`SMBD_KICK_*`) are unchanged.
 - The password strength meter, in the CLI and the console, and the console's WebAssembly NT hasher.
+- `serve --web`, `zsmbd web start` and `web stop`, and the control socket's `web start`, `web stop`, and `msg` replies: run `zsmbd web` instead.
 
 ## 0.3.0 (2026-11-30)
 

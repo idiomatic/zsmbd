@@ -93,13 +93,17 @@ zsmbd --users users user passwd hal
 ```
 
 ```bash
-sudo zsmbd --config zsmbd.conf --users users \
-  serve --web 8445
+sudo zsmbd --config zsmbd.conf --users users serve
 ```
 
-`user passwd` reads the password from stdin. `--web 8445` opens the web
-console on `127.0.0.1:8445`; `serve` prints a link that signs in to it
-(see [Web console](#web-console)).
+`user passwd` reads the password from stdin. For the web console, run
+`web` with the same files in another terminal (or as a second service);
+it listens on `127.0.0.1:8445` and prints a link that signs in to it (see
+[Web console](#web-console)):
+
+```bash
+zsmbd --config zsmbd.conf --users users web 8445
+```
 
 Connect from a client, naming port 4450 if used (on macOS,
 `smb://HOST:4450/data`).
@@ -119,8 +123,6 @@ usage: zsmbd [--config FILE] [--users FILE|-]
 
   serve [--smb [ADDR:]PORT]
           default: 0.0.0.0:445 (0.0.0.0:4450 as user)
-        [--web [ADDR:]PORT]
-          admin web console, off unless given
         [--share NAME:PATH[:OPTIONS[:TEXT]]]
           ephemeral
   user list
@@ -137,10 +139,9 @@ usage: zsmbd [--config FILE] [--users FILE|-]
   share guest SHARE          allow guests (no sign-in)
   share noguest SHARE
   share del SHARE
-  web start [[ADDR:]PORT]
-      start the web console of a running serve;
-      prints its sign-in link
-  web stop                   stop it
+  web [ADDR:]PORT
+      run the admin web console (ADDR: 127.0.0.1)
+      until stopped; prints its sign-in link
   get [KEY]                  show settings
   set KEY VALUE
   hash [LOGIN]
@@ -150,10 +151,10 @@ usage: zsmbd [--config FILE] [--users FILE|-]
 ```
 
 Each command needs the file it changes: `user` commands need `--users
-FILE`, and `share`, `get`, and `set` need `--config FILE`; without it they
-print their synopsis and exit 2. `hash` uses no file. `web start` and `web
-stop` reach a running `serve` through its [control
-socket](#control-socket), so they need the files (or `--socket`) that
+FILE`, `share`, `get`, and `set` need `--config FILE`, and `web` needs
+both; without them they print their synopsis and exit 2. `hash` uses no
+file. Commands reach a running `serve` through its [control
+socket](#control-socket), so give them the files (or `--socket`) that
 `serve` was given.
 
 Passwords come from stdin, one per line, unechoed at a terminal; only
@@ -188,22 +189,33 @@ when `serve` restarts.
 
 ### Web console
 
-Without `serve --web [ADDR:]PORT` (a bare port listens on `127.0.0.1`)
-there is no web console or HTTP listener. Each start of the console makes
-a random sign-in token, and `serve` prints a link carrying it to stderr:
+The web console is a process of its own, apart from `serve`: `zsmbd
+--config FILE --users FILE web [ADDR:]PORT` (a bare port listens on
+`127.0.0.1`; there is no default port) runs it in the foreground until
+Ctrl-C or SIGTERM. It needs both files, since it edits both. Each run
+makes a random sign-in token and prints a link carrying it to stderr:
 
 ```
   Web console: sign in at http://127.0.0.1:8445/#token=TOKEN
-  (`zsmbd web start` prints this link again)
 ```
 
 The token is in the link's fragment, which the browser never sends to the
 server (the sign-in page also takes it pasted); the page trades it for a
-session cookie (good for 12 hours,
-extended on use) and removes it from the address bar. `zsmbd web start`
-prints the link of a running console again, or starts a stopped one (at
-its last address, or the one given) with a new token. `zsmbd web stop`
-ends the console, its sessions, and its token.
+session cookie (good for 12 hours, extended on use) and removes it from
+the address bar. The token and its sessions end with the process, and
+nothing prints the link again: restart `zsmbd web` for a new one.
+
+The console works like the CLI: it edits the files, then tells a running
+`serve` through its [control socket](#control-socket), which re-reads them
+and drops the connections a tightening change shuts out. While `serve`
+runs, the console lists its shares and users (ephemeral ones included,
+which it refuses to change), and its JSON API also gives its live
+activity and can disconnect a client; with no `serve` answering, it lists
+its files and has no activity.
+
+Limit: the console edits only its files, so it can't manage a part that
+`serve` keeps in memory (run without `--config` or `--users`, or with
+`--users -`); `serve` doesn't read those files.
 
 In the console's Shares panel, turning Read-only on or Allow guests off
 disconnects the share's connections (after a confirmation giving the
@@ -216,9 +228,9 @@ passwords and deletes users.
 ### Stopping
 
 SIGTERM or SIGINT (Ctrl-C) stops `serve` cleanly and exits 0: it drops
-the SMB clients (closing their files, so files marked for deletion go),
-stops the web console, and removes the control socket. A second signal
-ends it at once.
+the SMB clients (closing their files, so files marked for deletion go)
+and removes the control socket. `zsmbd web` stops the same way. A second
+signal ends either at once.
 
 ### Control socket
 
@@ -238,6 +250,13 @@ reconnects under the new rules
 Relaxing drops no one: a client keeps the read-only view, or its guest
 refusal, until it reconnects (for example, by unmounting and mounting the
 share again).
+
+The socket takes one request line per connection: `share NAME`, `user
+NAME`, and `settings` (re-read that part of the files), `kick ID` (drop a
+connection), and `list users`, `list shares`, and `list activity` (one
+line of JSON). It replies `ok N` (N connections dropped), `err TEXT`, or
+`list N` and then N lines. `user list` and `share list` use it, and the
+[web console](#web-console) uses all of it.
 
 With no server running, the CLI says nothing about it. `--socket PATH`
 moves the socket and `--socket none` turns it off; a socket path over 100
@@ -313,9 +332,8 @@ zsmbd --users - serve \
   secrets in the argument list.
 
 Ephemeral entries can't change until `serve` exits: the web console shows
-an ephemeral share with its switches disabled and refuses changes to it,
-and with `--users -` it adds and changes no users. An ephemeral share
-can't take a stored share's name: `serve` refuses to start
+an ephemeral share with its switches disabled and refuses changes to any
+ephemeral entry (HTTP 409). An ephemeral share can't take a stored share's name: `serve` refuses to start
 (`zsmbd: --share NAME: a stored entry has that name`, exit 1). The CLI
 can't change them, but `user list` and `share list` show a running
 `serve`'s list, marked `ephemeral`.
@@ -326,8 +344,8 @@ can't change them, but `user list` and `share list` show a running
   0600, and warns when others can read it.
 - The web console listens on localhost by default and has no TLS; reach it
   remotely through an SSH tunnel (`ssh -L 8445:127.0.0.1:8445 HOST`) or a
-  TLS proxy. Its sign-in link is as good as a password while the console
-  runs; `zsmbd web stop` revokes it.
+  TLS proxy. Its sign-in link is as good as a password while `zsmbd web`
+  runs; stopping it revokes the link.
 - The console sends SMB passwords to the server, which hashes them.
 
 [SECURITY.md](SECURITY.md) maps untrusted input and secrets.

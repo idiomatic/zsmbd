@@ -1,32 +1,34 @@
-//! The control socket: how another process, usually the CLI, tells a running
-//! `serve` that something changed in the store, so it can act at once (drop
-//! connections whose access was tightened, reload settings) instead of at
-//! the next connection. A Unix domain socket beside the store, mode 0600,
-//! one request line per connection and one reply line:
+//! The control socket: how other processes (the CLI, and the web console,
+//! `zsmbd web`) reach a running `serve`. They tell it that something
+//! changed in the store, so it can act at once (drop connections whose
+//! access was tightened, reload settings) instead of at the next
+//! connection, and ask it for what only it knows. A Unix domain socket
+//! beside the store, mode 0600, one request line per connection:
 //!
-//!     share NAME   a share changed or was deleted
-//!     user NAME    a user changed or was deleted
-//!     settings     reload the settings
-//!     web start [[ADDR:]PORT]   start the web console, or if it runs,
-//!                  reply with its sign-in link
-//!     web stop     stop the web console
-//!     list users   the users `serve` sees, ephemeral ones included
-//!     list shares  the shares likewise
+//!     share NAME     a share changed or was deleted
+//!     user NAME      a user changed or was deleted
+//!     settings       reload the settings
+//!     kick ID        drop connection ID
+//!     list users     the users `serve` sees, ephemeral ones included
+//!     list shares    the shares likewise
+//!     list activity  one line of JSON: connections, events, counters
 //!
-//!     ok N         done; N connections were dropped
-//!     msg TEXT     done; TEXT is for the person at the CLI
-//!     err TEXT     refused
-//!     list N       then N lines, as `user list` or `share list` prints them
+//!     ok N           done; N connections were dropped
+//!     err TEXT       refused
+//!     list N         then N lines (`shareLine`, `userLine`, or JSON)
 //!
 //! The server never trusts the line for what changed: it re-reads the store.
 //! This component imports nothing from `smb/`; `Hooks` are how `serve` wires
-//! it to the SMB server, as with web.Live.
+//! it to the SMB server.
 
 const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
 const net = Io.net;
 const Allocator = std.mem.Allocator;
+const store = @import("../store/store.zig");
+const Share = store.Share;
+const User = store.User;
 
 pub const max_line = 256;
 pub const suffix = ".sock";
@@ -37,14 +39,12 @@ pub const Request = union(enum) {
     share: []const u8,
     user: []const u8,
     settings,
-    /// The address argument, if any.
-    web_start: ?[]const u8,
-    web_stop,
+    kick: u64,
     list: List,
 };
 
 /// What `list` asks for.
-pub const List = enum { users, shares };
+pub const List = enum { users, shares, activity };
 
 /// Longest `list` reply accepted, lines included.
 pub const max_list = 1024 * 1024;
@@ -53,16 +53,8 @@ pub const max_list = 1024 * 1024;
 pub fn parse(line: []const u8) ?Request {
     const l = std.mem.trimEnd(u8, line, "\r");
     if (std.mem.eql(u8, l, "settings")) return .settings;
-    if (std.mem.eql(u8, l, "web stop")) return .web_stop;
-    if (std.mem.eql(u8, l, "list users")) return .{ .list = .users };
-    if (std.mem.eql(u8, l, "list shares")) return .{ .list = .shares };
-    if (std.mem.eql(u8, l, "web start")) return .{ .web_start = null };
-    if (std.mem.startsWith(u8, l, "web start ")) {
-        const arg = l[10..];
-        if (arg.len == 0 or arg.len > 64) return null;
-        for (arg) |ch| if (ch <= 0x20 or ch == 0x7f) return null;
-        return .{ .web_start = arg };
-    }
+    if (std.mem.startsWith(u8, l, "list ")) return .{ .list = std.meta.stringToEnum(List, l[5..]) orelse return null };
+    if (std.mem.startsWith(u8, l, "kick ")) return .{ .kick = std.fmt.parseInt(u64, l[5..], 10) catch return null };
     const space = std.mem.indexOfScalar(u8, l, ' ') orelse return null;
     const arg = l[space + 1 ..];
     if (arg.len == 0 or arg.len > 128) return null;
@@ -74,20 +66,17 @@ pub fn parse(line: []const u8) ?Request {
 
 pub const Reply = union(enum) {
     ok: usize,
-    /// Done, with a message for the person at the CLI.
-    text: []const u8,
     err: []const u8,
     /// Lines, each ending in a newline, owned by the caller of `handle`.
     lines: []u8,
 };
 
-/// `ok N\n`, `msg TEXT\n`, or `err TEXT\n` in `buf`; for `lines`, the
-/// `list N\n` line that comes before them.
+/// `ok N\n` or `err TEXT\n` in `buf`; for `lines`, the `list N\n` line
+/// that comes before them.
 pub fn formatReply(buf: []u8, r: Reply) []const u8 {
     return switch (r) {
         .ok => |n| std.fmt.bufPrint(buf, "ok {d}\n", .{n}) catch "err reply\n",
-        .text => |t| std.fmt.bufPrint(buf, "msg {s}\n", .{oneLine(t)}) catch "err reply\n",
-        .err => |t| std.fmt.bufPrint(buf, "err {s}\n", .{t}) catch "err reply\n",
+        .err => |t| std.fmt.bufPrint(buf, "err {s}\n", .{oneLine(t)}) catch "err reply\n",
         .lines => |l| std.fmt.bufPrint(buf, "list {d}\n", .{std.mem.count(u8, l, "\n")}) catch "err reply\n",
     };
 }
@@ -100,7 +89,6 @@ fn oneLine(t: []const u8) []const u8 {
 pub fn parseReply(line: []const u8) ?Reply {
     const l = std.mem.trimEnd(u8, line, "\r\n");
     if (std.mem.startsWith(u8, l, "ok ")) return .{ .ok = std.fmt.parseInt(usize, l[3..], 10) catch return null };
-    if (std.mem.startsWith(u8, l, "msg ")) return .{ .text = l[4..] };
     if (std.mem.startsWith(u8, l, "err ")) return .{ .err = l[4..] };
     return null;
 }
@@ -112,21 +100,21 @@ fn parseListHead(line: []const u8) ?usize {
     return std.fmt.parseInt(usize, l[5..], 10) catch null;
 }
 
-/// What `serve` does for each request; `ctx` is passed back. Each action
+/// What `serve` does for each request; `ctx` is passed back. Each change
 /// returns how many connections it dropped.
 pub const Hooks = struct {
     ctx: ?*anyopaque = null,
     share: *const fn (ctx: ?*anyopaque, name: []const u8) usize,
     user: *const fn (ctx: ?*anyopaque, name: []const u8) usize,
     settings: *const fn (ctx: ?*anyopaque) void,
-    /// Starts the web console (at an optional address); the reply text, if
-    /// any, is written to `buf`.
-    web_start: *const fn (ctx: ?*anyopaque, addr: ?[]const u8, buf: []u8) Reply,
-    web_stop: *const fn (ctx: ?*anyopaque, buf: []u8) Reply,
-    /// The users and the shares `serve` sees, as lines (allocated with
+    /// Drops one connection; false if there is none with that ID.
+    kick: *const fn (ctx: ?*anyopaque, id: u64) bool,
+    /// The users and the shares `serve` sees, as `userLine`s and
+    /// `shareLine`s, and its activity as one line of JSON (allocated with
     /// `gpa`).
     users: *const fn (ctx: ?*anyopaque, gpa: Allocator) anyerror![]u8,
     shares: *const fn (ctx: ?*anyopaque, gpa: Allocator) anyerror![]u8,
+    activity: *const fn (ctx: ?*anyopaque, gpa: Allocator) anyerror![]u8,
 };
 
 /// Room for the longest reply line.
@@ -134,7 +122,7 @@ pub const reply_max = 320;
 
 /// Runs one request line against the hooks. `lines` replies are allocated
 /// with `gpa`, which the caller frees them with.
-pub fn handle(h: Hooks, gpa: Allocator, line: []const u8, buf: []u8) Reply {
+pub fn handle(h: Hooks, gpa: Allocator, line: []const u8) Reply {
     const req = parse(line) orelse return .{ .err = "unknown command" };
     return switch (req) {
         .share => |name| .{ .ok = h.share(h.ctx, name) },
@@ -143,13 +131,62 @@ pub fn handle(h: Hooks, gpa: Allocator, line: []const u8, buf: []u8) Reply {
             h.settings(h.ctx);
             break :blk .{ .ok = 0 };
         },
-        .web_start => |addr| h.web_start(h.ctx, addr, buf),
-        .web_stop => h.web_stop(h.ctx, buf),
+        .kick => |id| if (h.kick(h.ctx, id)) .{ .ok = 1 } else .{ .err = "no such connection" },
         .list => |what| .{ .lines = (switch (what) {
             .users => h.users(h.ctx, gpa),
             .shares => h.shares(h.ctx, gpa),
+            .activity => h.activity(h.ctx, gpa),
         }) catch |e| return .{ .err = @errorName(e) } },
     };
+}
+
+// ---------------------------------------------------------------- list lines
+
+/// One share as `list shares` sends it and `share list` prints it: name,
+/// path, `read-only`, `guest`, and `ephemeral` when they hold, then
+/// `# COMMENT` if any, separated by tabs. Names, paths, and comments hold
+/// no control characters (policy validates them), so a tab separates.
+pub fn shareLine(w: *Io.Writer, s: Share) Io.Writer.Error!void {
+    try w.print("{s}\t{s}{s}{s}{s}", .{ s.name, s.path, if (s.read_only) "\tread-only" else "", if (s.guest_ok) "\tguest" else "", if (s.ephemeral) "\tephemeral" else "" });
+    if (s.comment.len > 0) try w.print("\t# {s}", .{s.comment});
+    try w.writeAll("\n");
+}
+
+/// One user as `list users` sends it and `user list` prints it: name, then
+/// `password` or `no password`, then `ephemeral` if it holds.
+pub fn userLine(w: *Io.Writer, u: User) Io.Writer.Error!void {
+    try w.print("{s}\t{s}{s}\n", .{ u.name, if (u.has_password) "password" else "no password", if (u.ephemeral) "\tephemeral" else "" });
+}
+
+/// A `shareLine` (without its newline) read back; its strings point into
+/// `line`. Null when it isn't one.
+pub fn parseShareLine(line: []const u8) ?Share {
+    var it = std.mem.splitScalar(u8, line, '\t');
+    var s: Share = .{ .name = it.first(), .path = it.next() orelse return null };
+    if (s.name.len == 0 or s.path.len == 0) return null;
+    while (it.next()) |f| {
+        if (std.mem.eql(u8, f, "read-only")) s.read_only = true //
+        else if (std.mem.eql(u8, f, "guest")) s.guest_ok = true //
+        else if (std.mem.eql(u8, f, "ephemeral")) s.ephemeral = true //
+        else if (std.mem.startsWith(u8, f, "# ") and it.peek() == null) s.comment = f[2..] //
+        else return null;
+    }
+    return s;
+}
+
+/// A `userLine` (without its newline) read back; its name points into
+/// `line`. Null when it isn't one.
+pub fn parseUserLine(line: []const u8) ?User {
+    var it = std.mem.splitScalar(u8, line, '\t');
+    const name = it.first();
+    const pw = it.next() orelse return null;
+    var u: User = .{ .name = name, .has_password = std.mem.eql(u8, pw, "password") };
+    if (name.len == 0 or !(u.has_password or std.mem.eql(u8, pw, "no password"))) return null;
+    if (it.next()) |f| {
+        if (!std.mem.eql(u8, f, "ephemeral") or it.next() != null) return null;
+        u.ephemeral = true;
+    }
+    return u;
 }
 
 // ---------------------------------------------------------------- location
@@ -237,7 +274,7 @@ pub const Listener = struct {
         } else |_| {}
         // The socket file is created with the umask's permissions. The umask
         // is the process's, so this runs at `serve`'s start, before the SMB
-        // server or web console can create files that would get it too.
+        // server can create files that would get it too.
         const old = std.c.umask(0o177);
         defer _ = std.c.umask(old);
         var server = try ua.listen(io, .{});
@@ -282,10 +319,9 @@ fn serveOne(l: *Listener, stream: net.Stream) void {
     if (uid != 0 and uid != std.c.geteuid()) return;
     setTimeouts(fd);
     var rbuf: [max_line + 1]u8 = undefined;
-    var text: [reply_max]u8 = undefined;
     var r = stream.reader(l.io, &rbuf);
     const reply: Reply = if (r.interface.takeDelimiter('\n')) |maybe|
-        (if (maybe) |line| handle(l.hooks, l.gpa, line, &text) else Reply{ .err = "empty request" })
+        (if (maybe) |line| handle(l.hooks, l.gpa, line) else Reply{ .err = "empty request" })
     else |_|
         Reply{ .err = "bad request" };
     defer if (reply == .lines) l.gpa.free(reply.lines);
@@ -304,8 +340,6 @@ pub const Result = union(enum) {
     done: usize,
     /// Nothing is listening: no server is running. Not a problem.
     no_server,
-    /// The server did it and has this to say (in the caller's buffer).
-    text: []const u8,
     /// The server refused, with this reason (in the caller's buffer).
     refused: []const u8,
     /// The socket exists but this user may not use it.
@@ -340,7 +374,6 @@ pub fn notify(io: Io, path: []const u8, line: []const u8, buf: []u8) Result {
     const reply = parseReply(got orelse return .{ .failed = "no reply" }) orelse return .{ .failed = "unreadable reply" };
     return switch (reply) {
         .ok => |n| .{ .done = n },
-        .text => |t| .{ .text = keep(buf, t) },
         .err => |t| .{ .refused = keep(buf, t) },
         .lines => .{ .failed = "unreadable reply" },
     };
@@ -356,7 +389,7 @@ pub const ListResult = union(enum) {
     failed: []const u8,
 };
 
-/// Asks the server at `path` for its users or shares.
+/// Asks the server at `path` for its users, shares, or activity.
 pub fn fetchList(io: Io, gpa: Allocator, path: []const u8, what: List, buf: []u8) ListResult {
     const ua = net.UnixAddress.init(path) catch return .{ .failed = "the control path is too long" };
     const stream = ua.connect(io) catch |e| return switch (e) {
@@ -379,16 +412,18 @@ pub fn fetchList(io: Io, gpa: Allocator, path: []const u8, what: List, buf: []u8
         if (parseReply(head)) |reply| if (reply == .err) return .{ .failed = keep(buf, reply.err) };
         return .{ .failed = "unreadable reply" };
     };
-    var lines: std.ArrayList(u8) = .empty;
-    // Every return below but the last is a failure that drops the lines.
-    defer lines.deinit(gpa);
-    for (0..count) |_| {
-        const line = (r.interface.takeDelimiter('\n') catch return .{ .failed = "reply cut short" }) orelse return .{ .failed = "reply cut short" };
-        if (lines.items.len + line.len + 1 > max_list) return .{ .failed = "reply too long" };
-        lines.appendSlice(gpa, line) catch return .{ .failed = "out of memory" };
-        lines.append(gpa, '\n') catch return .{ .failed = "out of memory" };
+    // The rest is the lines, whatever their length (activity is one long
+    // line), up to `max_list` bytes; the server closes after them.
+    const lines = r.interface.allocRemaining(gpa, .limited(max_list)) catch |e| return .{ .failed = switch (e) {
+        error.StreamTooLong => "reply too long",
+        error.OutOfMemory => "out of memory",
+        else => "reply cut short",
+    } };
+    if (std.mem.count(u8, lines, "\n") != count or (lines.len > 0 and lines[lines.len - 1] != '\n')) {
+        gpa.free(lines);
+        return .{ .failed = "reply cut short" };
     }
-    return .{ .lines = lines.toOwnedSlice(gpa) catch return .{ .failed = "out of memory" } };
+    return .{ .lines = lines };
 }
 
 fn keep(buf: []u8, t: []const u8) []const u8 {
@@ -409,11 +444,13 @@ test "requests parse, and everything else is refused" {
     try testing.expectEqualStrings("hal 9000", parse("user hal 9000\r").?.user);
     try testing.expect(parse("settings").? == .settings);
     try testing.expect(parse("settings now") == null);
-    try testing.expect(parse("web stop").? == .web_stop);
-    try testing.expect(parse("web start").?.web_start == null);
-    try testing.expectEqualStrings("[::1]:8445", parse("web start [::1]:8445").?.web_start.?);
-    try testing.expect(parse("web start a b") == null);
-    try testing.expect(parse("web restart") == null);
+    try testing.expectEqual(@as(u64, 42), parse("kick 42").?.kick);
+    try testing.expect(parse("kick") == null);
+    try testing.expect(parse("kick -1") == null);
+    try testing.expect(parse("kick 4 2") == null);
+    try testing.expectEqual(List.activity, parse("list activity").?.list);
+    try testing.expect(parse("list everything") == null);
+    try testing.expect(parse("web start 8445") == null);
     try testing.expect(parse("share") == null);
     try testing.expect(parse("share ") == null);
     try testing.expect(parse("shutdown now") == null);
@@ -427,8 +464,8 @@ test "replies round trip" {
     try testing.expectEqualStrings("ok 3\n", formatReply(&buf, .{ .ok = 3 }));
     try testing.expectEqual(@as(usize, 3), parseReply("ok 3\n").?.ok);
     try testing.expectEqualStrings("no", parseReply("err no\n").?.err);
-    try testing.expectEqualStrings("hi", formatReply(&buf, .{ .text = "hi\nthere" })[4..6]);
-    try testing.expectEqualStrings("hi", parseReply("msg hi\n").?.text);
+    try testing.expectEqualStrings("err hi\n", formatReply(&buf, .{ .err = "hi\nthere" }));
+    try testing.expect(parseReply("msg hi\n") == null);
     try testing.expect(parseReply("ok x") == null);
     try testing.expect(parseReply("what") == null);
 }
@@ -462,11 +499,12 @@ const Count = struct {
     fn settings(ctx: ?*anyopaque) void {
         from(ctx).reloads += 1;
     }
-    fn webStart(_: ?*anyopaque, addr: ?[]const u8, buf: []u8) Reply {
-        return .{ .text = std.fmt.bufPrint(buf, "up on {s}", .{addr orelse "?"}) catch "?" };
+    fn kick(_: ?*anyopaque, id: u64) bool {
+        return id == 7;
     }
-    fn webStop(_: ?*anyopaque, _: []u8) Reply {
-        return .{ .text = "stopped" };
+    fn activity(_: ?*anyopaque, gpa: Allocator) anyerror![]u8 {
+        // Longer than any reply buffer, as real activity is.
+        return std.fmt.allocPrint(gpa, "{{\"connections\":[],\"pad\":\"{s}\"}}\n", .{@as([4000]u8, @splat('x'))});
     }
     fn listUsers(_: ?*anyopaque, gpa: Allocator) anyerror![]u8 {
         return gpa.dupe(u8, "hal\tpassword\nart\tno password\tephemeral\n");
@@ -475,23 +513,21 @@ const Count = struct {
         return gpa.dupe(u8, "");
     }
     fn hooks(c: *Count) Hooks {
-        return .{ .ctx = c, .share = share, .user = user, .settings = settings, .web_start = webStart, .web_stop = webStop, .users = listUsers, .shares = listShares };
+        return .{ .ctx = c, .share = share, .user = user, .settings = settings, .kick = kick, .users = listUsers, .shares = listShares, .activity = activity };
     }
 };
 
 test "requests run the hooks" {
     var c: Count = .{};
     const h = c.hooks();
-    var hb: [reply_max]u8 = undefined;
-    try testing.expectEqual(@as(usize, 2), handle(h, testing.allocator, "share docs", &hb).ok);
+    try testing.expectEqual(@as(usize, 2), handle(h, testing.allocator, "share docs").ok);
     try testing.expectEqualStrings("docs", c.last[0..c.last_len]);
-    try testing.expectEqual(@as(usize, 2), handle(h, testing.allocator, "share Team files", &hb).ok);
-    try testing.expectEqual(@as(usize, 1), handle(h, testing.allocator, "user art", &hb).ok);
-    try testing.expectEqual(@as(usize, 0), handle(h, testing.allocator, "settings", &hb).ok);
-    try testing.expectEqualStrings("unknown command", handle(h, testing.allocator, "reboot", &hb).err);
-    try testing.expectEqualStrings("up on 127.0.0.1:9", handle(h, testing.allocator, "web start 127.0.0.1:9", &hb).text);
-    try testing.expectEqualStrings("up on ?", handle(h, testing.allocator, "web start", &hb).text);
-    try testing.expectEqualStrings("stopped", handle(h, testing.allocator, "web stop", &hb).text);
+    try testing.expectEqual(@as(usize, 2), handle(h, testing.allocator, "share Team files").ok);
+    try testing.expectEqual(@as(usize, 1), handle(h, testing.allocator, "user art").ok);
+    try testing.expectEqual(@as(usize, 0), handle(h, testing.allocator, "settings").ok);
+    try testing.expectEqualStrings("unknown command", handle(h, testing.allocator, "reboot").err);
+    try testing.expectEqual(@as(usize, 1), handle(h, testing.allocator, "kick 7").ok);
+    try testing.expectEqualStrings("no such connection", handle(h, testing.allocator, "kick 8").err);
     try testing.expectEqual(@as(usize, 2), c.shares);
     try testing.expectEqual(@as(usize, 1), c.users);
     try testing.expectEqual(@as(usize, 1), c.reloads);
@@ -541,18 +577,50 @@ test "a client reaches a listening server; stale sockets are replaced" {
     try testing.expectEqual(@as(usize, 1), notify(testing.io, path, "user art", &nb).done);
     try testing.expectEqual(@as(usize, 0), notify(testing.io, path, "settings", &nb).done);
     try testing.expect(notify(testing.io, path, "reboot", &nb) == .refused);
-    try testing.expectEqualStrings("up on 8445", notify(testing.io, path, "web start 8445", &nb).text);
+    try testing.expectEqual(@as(usize, 1), notify(testing.io, path, "kick 7", &nb).done);
     const users = fetchList(testing.io, testing.allocator, path, .users, &nb).lines;
     defer testing.allocator.free(users);
     try testing.expectEqualStrings("hal\tpassword\nart\tno password\tephemeral\n", users);
     const shares = fetchList(testing.io, testing.allocator, path, .shares, &nb).lines;
     defer testing.allocator.free(shares);
     try testing.expectEqualStrings("", shares);
-    try testing.expectEqualStrings("stopped", notify(testing.io, path, "web stop", &nb).text);
+    const activity = fetchList(testing.io, testing.allocator, path, .activity, &nb).lines;
+    defer testing.allocator.free(activity);
+    try testing.expect(activity.len > 4000 and std.mem.startsWith(u8, activity, "{\"connections\""));
     try testing.expectEqual(@as(usize, 1), c.reloads);
 
     // A second server on a live socket refuses to start.
     try testing.expectError(error.AddressInUse, Listener.start(testing.allocator, testing.io, path, c.hooks()));
+}
+
+test "share and user lines round trip" {
+    var buf: [256]u8 = undefined;
+    for ([_]Share{
+        .{ .name = "docs", .path = "/srv/docs", .comment = "Team # files", .read_only = true, .guest_ok = true, .ephemeral = true },
+        .{ .name = "My Share", .path = "/srv/a b" },
+    }) |want| {
+        var w: Io.Writer = .fixed(&buf);
+        try shareLine(&w, want);
+        const line = w.buffered();
+        const got = parseShareLine(line[0 .. line.len - 1]).?;
+        try testing.expectEqualStrings(want.name, got.name);
+        try testing.expectEqualStrings(want.path, got.path);
+        try testing.expectEqualStrings(want.comment, got.comment);
+        try testing.expect(got.read_only == want.read_only and got.guest_ok == want.guest_ok and got.ephemeral == want.ephemeral);
+    }
+    for ([_]User{ .{ .name = "hal", .has_password = true }, .{ .name = "art", .has_password = false, .ephemeral = true } }) |want| {
+        var w: Io.Writer = .fixed(&buf);
+        try userLine(&w, want);
+        const line = w.buffered();
+        const got = parseUserLine(line[0 .. line.len - 1]).?;
+        try testing.expectEqualStrings(want.name, got.name);
+        try testing.expect(got.has_password == want.has_password and got.ephemeral == want.ephemeral);
+    }
+    try testing.expect(parseShareLine("docs") == null);
+    try testing.expect(parseShareLine("docs\t/srv\twritable") == null);
+    try testing.expect(parseShareLine("docs\t/srv\t# c\tguest") == null);
+    try testing.expect(parseUserLine("hal\tmaybe") == null);
+    try testing.expect(parseUserLine("hal\tpassword\tephemeral\tx") == null);
 }
 
 test "a regular file is never replaced" {
@@ -575,11 +643,12 @@ test "fuzz: control requests and replies" {
             if (parse(in)) |req| switch (req) {
                 .share => |name| try testing.expect(name.len > 0 and name.len <= 128),
                 .user => |name| try testing.expect(name.len > 0 and name.len <= 128),
-                .settings, .web_stop, .list => {},
-                .web_start => |a| if (a) |x| try testing.expect(x.len > 0 and x.len <= 64),
+                .settings, .kick, .list => {},
             };
             _ = parseReply(in);
             _ = parseListHead(in);
+            if (parseShareLine(in)) |sh| try testing.expect(sh.name.len > 0 and sh.path.len > 0);
+            if (parseUserLine(in)) |u| try testing.expect(u.name.len > 0);
         }
-    }.one, &.{ "share docs", "share Team files", "user hal\r", "settings", "list users", "ok 12\n", "err nope", "list 3\n" });
+    }.one, &.{ "share docs", "share Team files", "user hal\r", "settings", "list users", "kick 12", "ok 12\n", "err nope", "list 3\n", "docs\t/srv\tread-only\t# Team", "hal\tno password\tephemeral" });
 }
