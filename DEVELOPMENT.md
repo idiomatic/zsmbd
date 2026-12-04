@@ -19,7 +19,7 @@ accepted as a limit (noted where it applies, with why).
 | Security review | Untrusted SMB clients (before and after signing in), share confinement and symlink races, authentication and crypto, resource limits, the web console, the control socket, secrets at rest, and the CI and release supply chain | 2026-11-29 | `facf08e` |
 | Code review | libsmbd and zsmbd: correctness, clarity, and conformance to [AGENTS.md](AGENTS.md) and the [specifications](docs/specifications/README.md) | 2026-11-29 | `facf08e` |
 | Documentation audit | Every document against current behavior and [AGENTS.md](AGENTS.md) | 2026-11-29 | `facf08e` |
-| Interoperability | By hand from current macOS (Finder, `mount_smbfs`) and Windows (Explorer, `net use`) clients, with captures; [test/interop](test/interop/README.md) covers Linux in CI; `zsmbt` under `--profile samba` and `--profile windows` against those servers | 2026-11-24 (macOS 27.2 only) | `d93226c` |
+| Interoperability | By hand from current macOS (Finder, `mount_smbfs`) and Windows (Explorer, `net use`) clients, with captures; [test/interop](test/interop/README.md) covers Linux in CI; `zsmbt` under `--profile samba` and `--profile windows` against those servers | 2026-12-04 (macOS 27.2, Windows 11) | `b8c88e9` |
 | Performance baseline | Sequential read and write throughput (signed and encrypted), metadata-heavy work (Finder listings, `git status`, `rsync`), server-side copies, and latency by connection count, from Linux and macOS clients; profile the hot paths; record the numbers here | Never | |
 | Crash consistency | Kill `serve` at many points (mid-write, mid-rename, during a store or users-file rewrite, with delete-on-close pending); check the store, the text files, and the shares afterward, and that clients reconnect | Never | |
 | Fuzzing campaign | Long ReleaseSafe `--fuzz` runs of every target ([SECURITY.md](SECURITY.md#fuzzing)), on macOS and Linux, beyond CI's weekly 5 hours; triage and fix what's found | Never | |
@@ -129,11 +129,7 @@ Known gaps, the client's reaction unverified:
 
 Tried by hand ([ARCHITECTURE.md](ARCHITECTURE.md) section 13).
 Untried: guests (refused by default as insecure guest logons), port
-445, and Office-style locking. Recheck Explorer against the newer
-access checks Linux and macOS pass: QUERY_DIRECTORY needs
-`FILE_LIST_DIRECTORY`, QUERY_INFO's attribute classes
-`FILE_READ_ATTRIBUTES`, CHANGE_NOTIFY list access, and DesiredAccess 0
-is refused.
+445, and Office-style locking.
 
 #### macOS client oddities
 

@@ -1213,8 +1213,8 @@ libsmbd, are in [DEVELOPMENT.md](DEVELOPMENT.md).
 | C interface | [smoke.c](test/c/smoke.c) passes against the static library, and once by hand against the shared one; the header compiles as C99 and C++17. |
 | `zsmbt` | 169 tests, passing on macOS, Fedora, and Alpine (aarch64). |
 | Linux interop | [run.sh](test/interop/run.sh): 34 tests, passing on Fedora (aarch64, locally) and in CI on Fedora and Alpine. |
-| macOS (by hand) | macOS 27.2 in a VM, port 4450, signing required: `mount_smbfs` and Finder (file operations, `rsync -a`, `cp -c`, `flock`, tags in `._` files, large views and copies) with no server errors. macOS 15: keys and signatures checked from a capture. |
-| Windows 11 (by hand) | Build 26300 (arm64) in a VM, port 4450, signing, then encryption: PowerShell file operations, robocopy, Explorer with CHANGE_NOTIFY, revocation, and SIGTERM, with no server errors. Not yet tried: guests, port 445, and Office-style locking. |
+| macOS (by hand) | macOS 27.2 in a VM, port 4450, signing required, last at `b8c88e9`: `mount_smbfs` and Finder (file operations, `rsync -a`, `ditto`, `cp -c`, exclusive `flock`, delete while open, tags in `._` files, Finder duplicate, rename, and delete, large views and copies, a 2 s unmount) with no server errors. `chmod` sends nothing without Unix extensions, so the read-only attribute is Windows's to test. macOS 15: keys and signatures checked from a capture. |
+| Windows 11 (by hand) | Build 26300 (arm64) in a VM, port 4450, signing, then encryption; last at `b8c88e9`, signing: PowerShell file operations, server-side copy, robocopy, the read-only attribute (overwrite and delete refused), sharing violations, byte-range lock conflicts, delete while open, named streams refused, and Explorer (listing, Properties, new folder, rename, delete, and CHANGE_NOTIFY from another session) under the stricter access checks, with no server errors. Not yet tried: guests, port 445, and Office-style locking. |
 | Embedders | zsmbd, and Humboldt in its file system VMs. |
 | Web console | The API with curl and the interop tests; the page in a browser. |
 
