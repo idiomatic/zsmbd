@@ -109,11 +109,11 @@ pub const Hooks = struct {
     settings: *const fn (ctx: ?*anyopaque) void,
     /// Drops one connection; false if there is none with that ID.
     kick: *const fn (ctx: ?*anyopaque, id: u64) bool,
-    /// The users and the shares `serve` sees, as `userLine`s and
-    /// `shareLine`s, and its activity as one line of JSON (allocated with
-    /// `gpa`).
-    users: *const fn (ctx: ?*anyopaque, gpa: Allocator) anyerror![]u8,
-    shares: *const fn (ctx: ?*anyopaque, gpa: Allocator) anyerror![]u8,
+    /// The users and the shares `serve` sees (freed with `store.freeUsers`
+    /// and `store.freeShares`), and its activity as one line of JSON, all
+    /// allocated with `gpa`.
+    users: *const fn (ctx: ?*anyopaque, gpa: Allocator) anyerror![]User,
+    shares: *const fn (ctx: ?*anyopaque, gpa: Allocator) anyerror![]Share,
     activity: *const fn (ctx: ?*anyopaque, gpa: Allocator) anyerror![]u8,
 };
 
@@ -132,12 +132,28 @@ pub fn handle(h: Hooks, gpa: Allocator, line: []const u8) Reply {
             break :blk .{ .ok = 0 };
         },
         .kick => |id| if (h.kick(h.ctx, id)) .{ .ok = 1 } else .{ .err = "no such connection" },
-        .list => |what| .{ .lines = (switch (what) {
-            .users => h.users(h.ctx, gpa),
-            .shares => h.shares(h.ctx, gpa),
-            .activity => h.activity(h.ctx, gpa),
-        }) catch |e| return .{ .err = @errorName(e) } },
+        .list => |what| .{ .lines = listLines(h, gpa, what) catch |e| return .{ .err = @errorName(e) } },
     };
+}
+
+/// The reply lines of `list WHAT`, allocated with `gpa`.
+fn listLines(h: Hooks, gpa: Allocator, what: List) ![]u8 {
+    var out: Io.Writer.Allocating = .init(gpa);
+    errdefer out.deinit();
+    switch (what) {
+        .users => {
+            const users = try h.users(h.ctx, gpa);
+            defer store.freeUsers(gpa, users);
+            for (users) |u| try userLine(&out.writer, u);
+        },
+        .shares => {
+            const shares = try h.shares(h.ctx, gpa);
+            defer store.freeShares(gpa, shares);
+            for (shares) |s| try shareLine(&out.writer, s);
+        },
+        .activity => return h.activity(h.ctx, gpa),
+    }
+    return out.toOwnedSlice();
 }
 
 // ---------------------------------------------------------------- list lines
@@ -348,26 +364,59 @@ pub const Result = union(enum) {
     failed: []const u8,
 };
 
-/// Sends `line` to the server at `path` and waits (briefly) for its reply.
-/// Text in the result lives in `buf`, which should hold `reply_max` bytes.
-pub fn notify(io: Io, path: []const u8, line: []const u8, buf: []u8) Result {
+/// A connection to the server at `path`, or why there is none.
+const Dial = union(enum) {
+    stream: net.Stream,
+    no_server,
+    denied,
+    /// The socket belongs to another user, so it isn't used.
+    foreign,
+    failed: []const u8,
+};
+
+/// Connects to the server at `path`, if it's this user's (or root's).
+fn dial(io: Io, path: []const u8) Dial {
     const ua = net.UnixAddress.init(path) catch return .{ .failed = "the control path is too long" };
     const stream = ua.connect(io) catch |e| return switch (e) {
         error.FileNotFound, error.ConnectionRefused, error.NotDir => .no_server,
         error.AccessDenied, error.PermissionDenied => .denied,
         else => .{ .failed = @errorName(e) },
     };
-    defer stream.close(io);
     // As the server checks the CLI: a socket another user bound first (in a
     // directory others can write) would hear the CLI's changes and could
     // forge its replies.
-    const uid = peerUid(stream.socket.handle) orelse return .{ .failed = "could not tell who owns the control socket" };
-    if (uid != std.c.geteuid() and uid != 0) return .{ .failed = "the control socket belongs to another user; not telling it" };
+    const uid = peerUid(stream.socket.handle) orelse {
+        stream.close(io);
+        return .{ .failed = "could not tell who owns the control socket" };
+    };
+    if (uid != std.c.geteuid() and uid != 0) {
+        stream.close(io);
+        return .foreign;
+    }
     setTimeouts(stream.socket.handle);
+    return .{ .stream = stream };
+}
+
+/// Sends one request line.
+fn send(io: Io, stream: net.Stream, line: []const u8) error{WriteFailed}!void {
     var wbuf: [max_line + 2]u8 = undefined;
     var w = stream.writer(io, &wbuf);
-    w.interface.print("{s}\n", .{line}) catch return .{ .failed = "could not send" };
-    w.interface.flush() catch return .{ .failed = "could not send" };
+    try w.interface.print("{s}\n", .{line});
+    try w.interface.flush();
+}
+
+/// Sends `line` to the server at `path` and waits (briefly) for its reply.
+/// Text in the result lives in `buf`, which should hold `reply_max` bytes.
+pub fn notify(io: Io, path: []const u8, line: []const u8, buf: []u8) Result {
+    const stream = switch (dial(io, path)) {
+        .stream => |s| s,
+        .no_server => return .no_server,
+        .denied => return .denied,
+        .foreign => return .{ .failed = "the control socket belongs to another user; not telling it" },
+        .failed => |why| return .{ .failed = why },
+    };
+    defer stream.close(io);
+    send(io, stream, line) catch return .{ .failed = "could not send" };
     var rbuf: [reply_max + 8]u8 = undefined;
     var r = stream.reader(io, &rbuf);
     const got = r.interface.takeDelimiter('\n') catch return .{ .failed = "no reply (timed out?)" };
@@ -391,20 +440,16 @@ pub const ListResult = union(enum) {
 
 /// Asks the server at `path` for its users, shares, or activity.
 pub fn fetchList(io: Io, gpa: Allocator, path: []const u8, what: List, buf: []u8) ListResult {
-    const ua = net.UnixAddress.init(path) catch return .{ .failed = "the control path is too long" };
-    const stream = ua.connect(io) catch |e| return switch (e) {
-        error.FileNotFound, error.ConnectionRefused, error.NotDir => .no_server,
-        error.AccessDenied, error.PermissionDenied => .denied,
-        else => .{ .failed = @errorName(e) },
+    const stream = switch (dial(io, path)) {
+        .stream => |s| s,
+        .no_server => return .no_server,
+        .denied => return .denied,
+        .foreign => return .{ .failed = "the control socket belongs to another user; not asking it" },
+        .failed => |why| return .{ .failed = why },
     };
     defer stream.close(io);
-    const uid = peerUid(stream.socket.handle) orelse return .{ .failed = "could not tell who owns the control socket" };
-    if (uid != std.c.geteuid() and uid != 0) return .{ .failed = "the control socket belongs to another user; not asking it" };
-    setTimeouts(stream.socket.handle);
-    var wbuf: [32]u8 = undefined;
-    var w = stream.writer(io, &wbuf);
-    w.interface.print("list {s}\n", .{@tagName(what)}) catch return .{ .failed = "could not send" };
-    w.interface.flush() catch return .{ .failed = "could not send" };
+    var req: [32]u8 = undefined;
+    send(io, stream, std.fmt.bufPrint(&req, "list {t}", .{what}) catch unreachable) catch return .{ .failed = "could not send" };
     var rbuf: [reply_max + 8]u8 = undefined;
     var r = stream.reader(io, &rbuf);
     const head = (r.interface.takeDelimiter('\n') catch return .{ .failed = "no reply (timed out?)" }) orelse return .{ .failed = "no reply" };
@@ -506,11 +551,17 @@ const Count = struct {
         // Longer than any reply buffer, as real activity is.
         return std.fmt.allocPrint(gpa, "{{\"connections\":[],\"pad\":\"{s}\"}}\n", .{@as([4000]u8, @splat('x'))});
     }
-    fn listUsers(_: ?*anyopaque, gpa: Allocator) anyerror![]u8 {
-        return gpa.dupe(u8, "hal\tpassword\nart\tno password\tephemeral\n");
+    fn listUsers(_: ?*anyopaque, gpa: Allocator) anyerror![]User {
+        const users = try gpa.alloc(User, 2);
+        errdefer gpa.free(users);
+        const hal = try gpa.dupe(u8, "hal");
+        errdefer gpa.free(hal);
+        users[0] = .{ .name = hal, .has_password = true };
+        users[1] = .{ .name = try gpa.dupe(u8, "art"), .has_password = false, .ephemeral = true };
+        return users;
     }
-    fn listShares(_: ?*anyopaque, gpa: Allocator) anyerror![]u8 {
-        return gpa.dupe(u8, "");
+    fn listShares(_: ?*anyopaque, gpa: Allocator) anyerror![]Share {
+        return gpa.alloc(Share, 0);
     }
     fn hooks(c: *Count) Hooks {
         return .{ .ctx = c, .share = share, .user = user, .settings = settings, .kick = kick, .users = listUsers, .shares = listShares, .activity = activity };

@@ -1,4 +1,5 @@
-//! zsmbd commands: run the server and manage users, shares, and settings.
+//! zsmbd commands: parse them, manage users, shares, and settings, and run
+//! the web console; `serve` is in serve.zig.
 
 const std = @import("std");
 const Io = std.Io;
@@ -7,8 +8,7 @@ const Db = @import("store/store.zig").Db;
 const db_mod = @import("store/store.zig");
 const auth = @import("policy/auth.zig");
 const web = @import("web/server.zig");
-const smbd = @import("smbd.zig");
-const ephemeral = @import("policy/ephemeral.zig");
+const shutdown = @import("shutdown.zig");
 const control = @import("control/control.zig");
 const crypto = @import("shared/crypto.zig");
 
@@ -55,19 +55,27 @@ pub const usage =
     \\
 ;
 
-/// The commands `run` takes, so main can reject others before opening a store.
-pub const commands = [_][]const u8{ "serve", "user", "share", "web", "get", "set", "hash", "help" };
+/// The commands, parsed once from the command line.
+pub const Command = enum {
+    serve,
+    user,
+    share,
+    web,
+    get,
+    set,
+    hash,
+    help,
 
-pub fn isCommand(s: []const u8) bool {
-    for (commands) |x| if (std.mem.eql(u8, x, s)) return true;
-    return false;
-}
+    pub fn parse(s: []const u8) ?Command {
+        return std.meta.stringToEnum(Command, s);
+    }
+};
 
 /// The usage header and the synopsis lines of `cmd` (with their continuation
-/// lines), or all of the usage when `cmd` is not a command.
-pub fn printUsage(w: *Io.Writer, cmd: ?[]const u8) Io.Writer.Error!void {
-    const name = cmd orelse return w.writeAll(usage);
-    if (!isCommand(name) or std.mem.eql(u8, name, "help")) return w.writeAll(usage);
+/// lines); all of the usage for `help`.
+pub fn printUsage(w: *Io.Writer, cmd: Command) Io.Writer.Error!void {
+    if (cmd == .help) return w.writeAll(usage);
+    const name = @tagName(cmd);
     var it = std.mem.splitScalar(u8, usage, '\n');
     try w.print("{s}\n", .{it.first()});
     var in_cmd = false;
@@ -89,6 +97,7 @@ pub const Cli = struct {
     io: Io,
     db: *Db,
     out: *Io.Writer,
+    /// The command's arguments, after its name.
     args: []const [:0]const u8,
     /// The control socket of a running `serve` on this store, if any.
     control: ?[]const u8 = null,
@@ -96,26 +105,34 @@ pub const Cli = struct {
     stdin_buf: [1024]u8 = undefined,
     stdin: ?Io.File.Reader = null,
 
-    fn next(c: *Cli) ?[]const u8 {
+    pub fn next(c: *Cli) ?[]const u8 {
         if (c.pos >= c.args.len) return null;
         defer c.pos += 1;
         return c.args[c.pos];
     }
-    fn need(c: *Cli) ![]const u8 {
+
+    pub fn need(c: *Cli) ![]const u8 {
         return c.next() orelse error.Usage;
+    }
+
+    /// One reader for the whole command, so consecutive lines aren't lost.
+    pub fn stdinReader(c: *Cli) *Io.Reader {
+        if (c.stdin == null) c.stdin = Io.File.stdin().reader(c.io, &c.stdin_buf);
+        return &c.stdin.?.interface;
     }
 };
 
-pub fn run(c: *Cli) !void {
-    const cmd = try c.need();
-    if (std.mem.eql(u8, cmd, "serve")) return serve(c);
-    if (std.mem.eql(u8, cmd, "user")) return userCmd(c);
-    if (std.mem.eql(u8, cmd, "share")) return shareCmd(c);
-    if (std.mem.eql(u8, cmd, "web")) return webCmd(c);
-    if (std.mem.eql(u8, cmd, "get")) return getCmd(c);
-    if (std.mem.eql(u8, cmd, "hash")) return hashCmd(c);
-    if (std.mem.eql(u8, cmd, "set")) return setCmd(c);
-    return error.Usage;
+pub fn run(c: *Cli, cmd: Command) !void {
+    return switch (cmd) {
+        .serve => @import("serve.zig").run(c),
+        .user => userCmd(c),
+        .share => shareCmd(c),
+        .web => webCmd(c),
+        .get => getCmd(c),
+        .set => setCmd(c),
+        .hash => hashCmd(c),
+        .help => c.out.writeAll(usage),
+    };
 }
 
 fn setCmd(c: *Cli) !void {
@@ -131,8 +148,6 @@ fn setCmd(c: *Cli) !void {
 fn readPassword(c: *Cli) ![]u8 {
     std.debug.print("SMB password: ", .{});
     const stdin = Io.File.stdin();
-    // One reader for the whole command, so consecutive lines aren't lost.
-    if (c.stdin == null) c.stdin = stdin.reader(c.io, &c.stdin_buf);
     // At a terminal, don't echo the password.
     const saved: ?std.posix.termios = if (try stdin.isTty(c.io)) std.posix.tcgetattr(stdin.handle) catch null else null;
     if (saved) |t| {
@@ -145,7 +160,7 @@ fn readPassword(c: *Cli) ![]u8 {
         std.posix.tcsetattr(stdin.handle, .FLUSH, t) catch {};
         EchoGuard.disarm();
     };
-    const line = (try c.stdin.?.interface.takeDelimiter('\n')) orelse return error.EmptyPassword;
+    const line = (try c.stdinReader().takeDelimiter('\n')) orelse return error.EmptyPassword;
     // The line is in the reader's buffer; wipe it once copied.
     defer std.crypto.secureZero(u8, line);
     const pw = std.mem.trimEnd(u8, line, "\r");
@@ -185,7 +200,7 @@ const EchoGuard = struct {
     }
 };
 
-fn freeSecret(c: *Cli, p: []const u8) void {
+pub fn freeSecret(c: *Cli, p: []const u8) void {
     std.crypto.secureZero(u8, @constCast(p));
     c.gpa.free(p);
 }
@@ -197,7 +212,8 @@ fn userCmd(c: *Cli) !void {
         if (try listFromServe(c, .users)) return;
         const users = try c.db.listUsers(c.gpa);
         defer db_mod.freeUsers(c.gpa, users);
-        return writeUsers(c.out, users);
+        for (users) |u| try control.userLine(c.out, u);
+        return;
     }
     const login = try c.need();
     if (c.next() != null) return error.Usage;
@@ -245,7 +261,8 @@ fn shareCmd(c: *Cli) !void {
         if (try listFromServe(c, .shares)) return;
         const shares = try c.db.listShares(c.gpa);
         defer db_mod.freeShares(c.gpa, shares);
-        return writeShares(c.out, shares);
+        for (shares) |x| try control.shareLine(c.out, x);
+        return;
     }
     const name = try c.need();
     if (std.mem.eql(u8, sub, "add")) {
@@ -281,17 +298,6 @@ fn shareCmd(c: *Cli) !void {
         try c.db.putShare(share);
     }
     tell(c, "share", name);
-}
-
-/// One user per line: name, `password` or `no password`, and `ephemeral`
-/// for one given to `serve` (only a running `serve` knows those).
-fn writeUsers(w: *Io.Writer, users: []const db_mod.User) !void {
-    for (users) |u| try control.userLine(w, u);
-}
-
-/// One share per line: name, path, flags, and the comment.
-fn writeShares(w: *Io.Writer, shares: []const db_mod.Share) !void {
-    for (shares) |s| try control.shareLine(w, s);
 }
 
 /// Prints the list of a running `serve` on this store, which includes its
@@ -337,6 +343,7 @@ fn webCmd(c: *Cli) !void {
     if (c.next() != null) return error.Usage;
     if (c.control == null) std.log.warn("no control socket: the console's changes reach clients at their next connection, and it shows no activity", .{});
     var admin: web.Admin = .{ .gpa = c.gpa, .io = c.io, .db = c.db, .control = c.control };
+    defer admin.deinit();
     admin.start(addr) catch |e| {
         std.log.err("cannot listen for the web console on {f}: {s}", .{ addr, @errorName(e) });
         return error.Reported;
@@ -344,12 +351,8 @@ fn webCmd(c: *Cli) !void {
     // The terminal, not the log: the link signs in.
     var link: [128]u8 = undefined;
     std.debug.print("\n  Web console: sign in at {s}\n\n", .{admin.signInLink(&link) orelse "?"});
-    try Shutdown.install();
-    Shutdown.wait();
-    // Connection threads are detached, so the process ends them rather
-    // than unwinding (which would close the store under them).
-    _ = admin.stop();
-    std.process.exit(0);
+    try shutdown.install();
+    shutdown.wait(c.io);
 }
 
 fn getCmd(c: *Cli) !void {
@@ -364,268 +367,13 @@ fn getCmd(c: *Cli) !void {
     }
 }
 
-fn serve(c: *Cli) !void {
-    var smb_addr: []const u8 = defaultSmbPort(std.c.geteuid());
-    var spec: ephemeral.Spec = .init(c.gpa);
-    defer spec.deinit();
-    while (c.next()) |opt| {
-        if (std.mem.eql(u8, opt, "--smb"))
-            smb_addr = try c.need()
-        else if (std.mem.eql(u8, opt, "--share"))
-            spec.addShare(try c.need()) catch |e| return badSpec(opt, e)
-        else
-            return error.Usage;
-    }
-    if (c.db.users == null) {
-        const text = try readStdin(c);
-        defer freeSecret(c, text);
-        spec.addText("stdin", text) catch |e| return badSpec("--users -", e);
-    }
-    for (spec.shares.items) |x| c.db.addEphemeralShare(x) catch |e| return refused("--share", x.name, e);
-    for (spec.logins.items) |l| c.db.addEphemeralUser(l.name, l.nt_hash) catch |e| return refused("--users -", l.name, e);
-
-    const saddr = try parseAddr(smb_addr, "0.0.0.0");
-
-    const settings = try auth.serverSettings(c.gpa, c.db);
-    defer settings.free(c.gpa);
-    var srv: smbd.Server = try .init(c.gpa, c.io, storeHost(c.db), smbConfig(settings));
-    defer srv.deinit();
-    var listener = saddr.listen(c.io, .{ .reuse_address = true }) catch |e| {
-        std.log.err("cannot listen for SMB on {f}: {s} (ports below 1024 need root; try --smb 4450)", .{ saddr, @errorName(e) });
-        return e;
-    };
-    defer listener.deinit(c.io);
-    // The bound address: port 0 becomes a real one (zsmbt reads it here).
-    std.log.info("zsmbd: SMB on {f} as {s}", .{ listener.socket.address, srv.cfg.server_name });
-    if (!smbd.hardware_aes) std.log.warn("this build has no AES instructions (CPU {s}), so signing and encryption are slow; if this CPU has them, rebuild with -Dcpu=native", .{@import("builtin").cpu.model.name});
-
-    var sv: Serving = .{ .c = c, .srv = &srv };
-    sv.warnGuestSigning(null);
-
-    var control_socket: ?*control.Listener = null;
-    if (c.control) |path| {
-        if (control.Listener.start(c.gpa, c.io, path, .{ .ctx = &sv, .share = ctlShare, .user = ctlUser, .settings = ctlSettings, .kick = ctlKick, .users = ctlUsers, .shares = ctlShares, .activity = ctlActivity })) |l| {
-            control_socket = l;
-            std.log.info("zsmbd: control socket {s}", .{path});
-        } else |e| std.log.warn("no control socket at {s}: {s}; CLI changes reach clients on their next connection", .{ path, @errorName(e) });
-    }
-    defer if (control_socket) |l| l.stop();
-    try srv.start(&listener);
-    defer srv.stop();
-    try Shutdown.install();
-    const watcher = try std.Thread.spawn(.{}, stopOnSignal, .{&srv});
-    try srv.wait();
-    // A signal stopped the SMB server: its clients are gone and their
-    // opens closed.
-    watcher.join();
-    if (control_socket) |l| l.stop();
-    std.log.info("zsmbd: stopped", .{});
-    std.process.exit(0);
-}
-
-/// SIGTERM and SIGINT stop `serve` and `web` cleanly. The handler only
-/// writes the signal's number to a pipe (all a handler may safely do);
-/// `wait` reads it. The handler is reset after one signal, so a second one
-/// ends the process at once.
-const Shutdown = struct {
-    var pipe: [2]std.c.fd_t = .{ -1, -1 };
-
-    fn install() !void {
-        if (std.c.pipe(&pipe) != 0) return error.SystemResources;
-        const act: std.posix.Sigaction = .{
-            .handler = .{ .handler = handler },
-            .mask = std.posix.sigemptyset(),
-            .flags = std.posix.SA.RESETHAND | std.posix.SA.RESTART,
-        };
-        std.posix.sigaction(.TERM, &act, null);
-        std.posix.sigaction(.INT, &act, null);
-    }
-
-    fn handler(sig: std.posix.SIG) callconv(.c) void {
-        const b = [1]u8{@intCast(@backingInt(sig))};
-        _ = std.c.write(pipe[1], &b, 1);
-    }
-
-    /// Blocks until the first signal.
-    fn wait() void {
-        var b: [1]u8 = undefined;
-        while (std.c.read(pipe[0], &b, 1) != 1) {}
-        std.log.info("zsmbd: {s}: stopping (again to quit at once)", .{if (b[0] == @backingInt(std.posix.SIG.INT)) "SIGINT" else "SIGTERM"});
-    }
-};
-
-fn stopOnSignal(srv: *smbd.Server) void {
-    Shutdown.wait();
-    srv.stop();
-}
-
-fn smbConfig(s: auth.ServerSettings) smbd.Config {
-    return .{ .server_name = s.server_name, .workgroup = s.workgroup, .signing_required = s.signing_required, .encrypt = s.encrypt };
-}
-
-/// What the control socket's hooks need: the SMB server and the command
-/// line's store.
-const Serving = struct {
-    c: *Cli,
-    srv: *smbd.Server,
-
-    /// Re-reads the settings; a bad value keeps the old ones.
-    fn reload(s: *Serving) void {
-        const settings = auth.serverSettings(s.c.gpa, s.c.db) catch |e| return std.log.warn("settings not reloaded: {s}", .{@errorName(e)});
-        defer settings.free(s.c.gpa);
-        s.srv.setConfig(smbConfig(settings)) catch |e| return std.log.warn("settings not reloaded: {s}", .{@errorName(e)});
-        s.warnGuestSigning(null);
-    }
-
-    /// Share `name` changed in the store: warn, and drop the clients it
-    /// shuts out.
-    fn shareChanged(s: *Serving, name: []const u8) usize {
-        s.warnGuestSigning(name);
-        return s.srv.reconcileShare(name, .none) catch |e| {
-            std.log.warn("share {s} changed, but its clients weren't checked: {s}", .{ name, @errorName(e) });
-            return 0;
-        };
-    }
-
-    /// Warns about each guest share (only `name`, if given) while signing
-    /// is required: anonymous sessions can't sign, so they reach only IPC$.
-    fn warnGuestSigning(s: *Serving, name: ?[]const u8) void {
-        if (!s.srv.signingRequired()) return;
-        const shares = s.c.db.listShares(s.c.gpa) catch return;
-        defer db_mod.freeShares(s.c.gpa, shares);
-        for (shares) |sh| {
-            if (!sh.guest_ok) continue;
-            if (name) |n| if (!std.ascii.eqlIgnoreCase(sh.name, n)) continue;
-            std.log.warn("share {s} allows guests, but signing is required and anonymous sessions can't sign, so guests are refused; set signing_required = no to admit them", .{sh.name});
-        }
-    }
-};
-
-fn serving(ctx: ?*anyopaque) *Serving {
-    return @ptrCast(@alignCast(ctx.?));
-}
-
-fn ctlShare(ctx: ?*anyopaque, name: []const u8) usize {
-    return serving(ctx).shareChanged(name);
-}
-
-fn ctlUser(ctx: ?*anyopaque, name: []const u8) usize {
-    return userChanged(serving(ctx), name);
-}
-
-fn ctlSettings(ctx: ?*anyopaque) void {
-    serving(ctx).reload();
-}
-
-fn ctlUsers(ctx: ?*anyopaque, gpa: Allocator) anyerror![]u8 {
-    const users = try serving(ctx).c.db.listUsers(gpa);
-    defer db_mod.freeUsers(gpa, users);
-    var out: Io.Writer.Allocating = .init(gpa);
-    errdefer out.deinit();
-    try writeUsers(&out.writer, users);
-    return out.toOwnedSlice();
-}
-
-fn ctlShares(ctx: ?*anyopaque, gpa: Allocator) anyerror![]u8 {
-    const shares = try serving(ctx).c.db.listShares(gpa);
-    defer db_mod.freeShares(gpa, shares);
-    var out: Io.Writer.Allocating = .init(gpa);
-    errdefer out.deinit();
-    try writeShares(&out.writer, shares);
-    return out.toOwnedSlice();
-}
-
-fn ctlKick(ctx: ?*anyopaque, id: u64) bool {
-    return serving(ctx).srv.kick(id);
-}
-
-/// One line of JSON, which the web console passes to its page unread.
-fn ctlActivity(ctx: ?*anyopaque, gpa: Allocator) anyerror![]u8 {
-    var out: Io.Writer.Allocating = .init(gpa);
-    errdefer out.deinit();
-    try serving(ctx).srv.writeActivity(gpa, &out.writer);
-    try out.writer.writeByte('\n');
-    return out.toOwnedSlice();
-}
-
-fn userChanged(s: *Serving, name: []const u8) usize {
-    return s.srv.reconcileUser(name) catch |e| {
-        std.log.warn("user {s} changed, but their clients weren't checked: {s}", .{ name, @errorName(e) });
-        return 0;
-    };
-}
-
-// libsmbd's host: shares and SMB users come from the store, and its log goes
-// to std.log.
-
-fn storeHost(db: *Db) smbd.Host {
-    return .{ .ctx = db, .vtable = &.{ .listShares = hostShares, .ntHash = hostNtHash, .log = hostLog } };
-}
-
-fn hostDb(ctx: ?*anyopaque) *Db {
-    return @ptrCast(@alignCast(ctx.?));
-}
-
-fn hostError(e: db_mod.Error) smbd.Error {
-    return if (e == error.OutOfMemory) error.OutOfMemory else error.HostFailed;
-}
-
-fn hostShares(ctx: ?*anyopaque, gpa: Allocator) smbd.Error![]smbd.Share {
-    const stored = hostDb(ctx).listShares(gpa) catch |e| return hostError(e);
-    defer gpa.free(stored);
-    // The strings move to the new list.
-    const shares = gpa.alloc(smbd.Share, stored.len) catch {
-        for (stored) |sh| sh.free(gpa);
-        return error.OutOfMemory;
-    };
-    for (stored, shares) |sh, *out| out.* = .{ .name = sh.name, .path = sh.path, .comment = sh.comment, .read_only = sh.read_only, .guest_ok = sh.guest_ok };
-    return shares;
-}
-
-fn hostNtHash(ctx: ?*anyopaque, name: []const u8) smbd.Error!?[16]u8 {
-    return hostDb(ctx).ntHash(name) catch |e| hostError(e);
-}
-
-fn hostLog(_: ?*anyopaque, level: smbd.Level, conn_id: u64, kind: []const u8, msg: []const u8) void {
-    const f = "[{d}] {s}: {s}";
-    const args = .{ conn_id, kind, msg };
-    switch (level) {
-        .err => std.log.err(f, args),
-        .warn => std.log.warn(f, args),
-        .info => std.log.info(f, args),
-    }
-}
-
 /// Only root can listen on 445, so everyone else gets a high port.
-fn defaultSmbPort(euid: std.c.uid_t) []const u8 {
+pub fn defaultSmbPort(euid: std.c.uid_t) []const u8 {
     return if (euid == 0) "445" else "4450";
 }
 
-/// Reports an ephemeral entry the store refused; a failure, exit 1.
-fn refused(opt: []const u8, name: []const u8, e: anyerror) error{Reported} {
-    std.debug.print("zsmbd: {s} {s}: {s}\n", .{ opt, name, auth.describe(e) });
-    return error.Reported;
-}
-
-/// Reports a bad `--share` or `--users -`; a usage error.
-fn badSpec(opt: []const u8, e: anyerror) error{Usage} {
-    std.debug.print("zsmbd: {s}: {s}\n", .{ opt, auth.describe(e) });
-    return error.Usage;
-}
-
-const max_stdin = 1024 * 1024;
-
-/// All of stdin (the users file of `--users -`); the caller frees it.
-fn readStdin(c: *Cli) ![]u8 {
-    if (c.stdin == null) c.stdin = Io.File.stdin().reader(c.io, &c.stdin_buf);
-    return c.stdin.?.interface.allocRemaining(c.gpa, .limited(max_stdin)) catch |e| switch (e) {
-        error.OutOfMemory => return e,
-        else => return error.Store,
-    };
-}
-
 /// `[ADDR]:PORT` or `PORT`; a missing address is `default_host`.
-fn parseAddr(s: []const u8, default_host: []const u8) !Io.net.IpAddress {
+pub fn parseAddr(s: []const u8, default_host: []const u8) !Io.net.IpAddress {
     const colon = std.mem.lastIndexOfScalar(u8, s, ':');
     const port = std.fmt.parseInt(u16, s[if (colon) |i| i + 1 else 0..], 10) catch return error.Usage;
     var host = if (colon) |i| s[0..i] else "";
@@ -652,12 +400,12 @@ test "listen addresses default their host" {
 test "usage for one command" {
     var buf: [2048]u8 = undefined;
     var w: Io.Writer = .fixed(&buf);
-    try printUsage(&w, "hash");
+    try printUsage(&w, .hash);
     const s = w.buffered();
     try std.testing.expect(std.mem.indexOf(u8, s, "a users-file line") != null);
     try std.testing.expect(std.mem.indexOf(u8, s, "hash [LOGIN]") != null);
     try std.testing.expect(std.mem.indexOf(u8, s, "share") == null);
-    try std.testing.expect(isCommand("share") and !isCommand("shares"));
+    try std.testing.expect(Command.parse("share") == .share and Command.parse("shares") == null);
 }
 
 test "extra arguments are usage errors" {

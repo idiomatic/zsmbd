@@ -131,8 +131,6 @@ pub const Access = struct {
     pub const file_generic_read: u32 = 0x00120089;
     pub const file_generic_write: u32 = 0x00120116;
     pub const file_generic_execute: u32 = 0x001200A0;
-    /// Rights that modify the file system.
-    pub const any_write: u32 = write_data | append_data | write_ea | write_attributes | delete | delete_child | write_dac | write_owner;
     pub const read_only_max: u32 = file_generic_read | file_generic_execute;
 };
 

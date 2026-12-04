@@ -103,6 +103,10 @@ fn avPair(b: *wire.Buf, id: u16, val: []const u8) !void {
     _ = try b.utf16(val);
 }
 
+/// Which way a message travels, which picks the NTLM signing and sealing
+/// keys (MS-NLMP 3.4.5.2, 3.4.5.3).
+pub const Direction = enum { client_to_server, server_to_client };
+
 pub const AuthResult = struct {
     user: []u8,
     domain: []u8,
@@ -117,23 +121,25 @@ pub const AuthResult = struct {
         gpa.free(r.workstation);
     }
 
-    pub fn signKey(r: *const AuthResult, client: bool) [16]u8 {
-        return deriveKey(&r.session_key, if (client)
-            "session key to client-to-server signing key magic constant\x00"
-        else
-            "session key to server-to-client signing key magic constant\x00");
+    fn signKey(r: *const AuthResult, dir: Direction) [16]u8 {
+        return deriveKey(&r.session_key, switch (dir) {
+            .client_to_server => "session key to client-to-server signing key magic constant\x00",
+            .server_to_client => "session key to server-to-client signing key magic constant\x00",
+        });
     }
-    pub fn sealKey(r: *const AuthResult, client: bool) [16]u8 {
-        return deriveKey(&r.session_key, if (client)
-            "session key to client-to-server sealing key magic constant\x00"
-        else
-            "session key to server-to-client sealing key magic constant\x00");
+
+    fn sealKey(r: *const AuthResult, dir: Direction) [16]u8 {
+        return deriveKey(&r.session_key, switch (dir) {
+            .client_to_server => "session key to client-to-server sealing key magic constant\x00",
+            .server_to_client => "session key to server-to-client sealing key magic constant\x00",
+        });
     }
 
     /// NTLM message signature (MS-NLMP 3.4.4.2) with sequence number 0,
-    /// as used for the SPNEGO mechListMIC.
-    pub fn mic(r: *const AuthResult, client: bool, msg: []const u8) [16]u8 {
-        const sk = r.signKey(client);
+    /// as used for the SPNEGO mechListMIC, with the keys of the direction
+    /// the MIC travels.
+    pub fn mic(r: *const AuthResult, dir: Direction, msg: []const u8) [16]u8 {
+        const sk = r.signKey(dir);
         var h = HmacMd5.init(&sk);
         h.update(&.{ 0, 0, 0, 0 });
         h.update(msg);
@@ -143,7 +149,7 @@ pub const AuthResult = struct {
         wire.put32(&out, 0, 1);
         @memcpy(out[4..12], full[0..8]);
         if (r.flags & Flag.key_exch != 0) {
-            var rc = crypto.Rc4.init(&r.sealKey(client));
+            var rc = crypto.Rc4.init(&r.sealKey(dir));
             rc.apply(out[4..12]);
         }
         wire.put32(&out, 12, 0);
@@ -169,15 +175,19 @@ fn field(msg: []const u8, off: usize) ![]const u8 {
 
 pub const LookupError = error{ NoSuchUser, OutOfMemory };
 
+/// Whether `msg` is long enough for an AUTHENTICATE message and says it is one.
+fn isAuthenticate(msg: []const u8) bool {
+    return msg.len >= 64 and std.mem.eql(u8, msg[0..8], "NTLMSSP\x00") and wire.get32(msg, 8) == 3;
+}
+
 /// The user name (UTF-8) of an AUTHENTICATE message, for logging; null when
 /// the message is malformed. The caller frees the result.
 pub fn userName(gpa: Allocator, msg: []const u8) ?[]u8 {
-    if (msg.len < 64 or !std.mem.eql(u8, msg[0..8], "NTLMSSP\x00") or wire.get32(msg, 8) != 3) return null;
+    if (!isAuthenticate(msg)) return null;
     const raw = field(msg, 36) catch return null;
     return wire.utf16ToUtf8(gpa, raw) catch null;
 }
 
-/// `lookup` receives the user name (UTF-8) and returns the 16-byte NT hash.
 const av_flag_mic: u32 = 0x00000002;
 /// Offset of the MIC in an AUTHENTICATE message, after the version.
 const mic_off = 72;
@@ -212,6 +222,8 @@ fn validMic(s: *const Server, msg: []const u8, key: *const [16]u8) bool {
     return std.crypto.timing_safe.eql([16]u8, want, msg[mic_off..mic_end][0..16].*);
 }
 
+/// Verify an NTLMv2 AUTHENTICATE message against the challenge `s` sent.
+/// `lookup` receives the user name (UTF-8) and returns its NT hash.
 pub fn authenticate(
     s: *Server,
     msg: []const u8,
@@ -219,8 +231,7 @@ pub fn authenticate(
     comptime lookup: fn (@TypeOf(lookup_ctx), []const u8) LookupError![16]u8,
 ) !AuthResult {
     const gpa = s.gpa;
-    if (msg.len < 64 or !std.mem.eql(u8, msg[0..8], "NTLMSSP\x00") or wire.get32(msg, 8) != 3)
-        return error.Malformed;
+    if (!isAuthenticate(msg)) return error.Malformed;
     const lm = try field(msg, 12);
     const nt = try field(msg, 20);
     const dom_raw = try field(msg, 28);

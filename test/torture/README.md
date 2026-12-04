@@ -5,7 +5,6 @@ test. It replaces `smbtorture`, which needs a Samba build, assumes Samba's
 behavior, and can't assert zsmbd's own choices. Unlike
 [test/interop](../interop/README.md), which drives real clients, it needs
 no root, kernel module, or client packages, and runs on macOS.
-
 `zig build torture` installs `zig-out/bin/zsmbt`:
 
 ```bash
@@ -20,10 +19,10 @@ zig-out/bin/zsmbt --target 10.0.0.5:445 \
   from its log, so no other server can answer) with its own share and user
   (in `var/torture/`, removed afterward unless `--keep`), and judges it as
   profile `zsmbd`, printing its log after a failure.
-* `--target HOST:PORT` tests a running server. It requires `--profile` and
-  `--user`, so a result says what it was judged against. `--share` names a
-  read-write disk share (default `data`) and `--share2` another, for
-  cross-share tests (skipped without it); `--server` makes both.
+* `--target HOST:PORT` tests a running server and requires `--profile`
+  and `--user`, so a result says what it was judged against. `--share`
+  names a read-write disk share (default `data`) and `--share2` another,
+  for cross-share tests (skipped without it); `--server` makes both.
 * Profiles: `zsmbd`, `samba`, `windows`. Tests of zsmbd's own choices (no
   older dialect, AES-CMAC only, signing required) skip under the others.
 * `-f PATTERN` selects tests (`*` and `?`; a bare suite name matches its
@@ -71,8 +70,8 @@ the specification section it checks. Use `t.session()` for a logged-on
 connection, `t.scratch()` for the test's own directory on the share
 (removed afterward over a fresh connection, even after a failure),
 `t.expectStatus`, and `t.only(.zsmbd)` for a zsmbd choice. Tests open
-their own connections and share no state; a new one must fail on the code
-it guards.
+their own connections and share no state; a new test must fail on the
+code it guards.
 
 Not yet covered: forged fields (raw mode), compounds and credits,
 encryption, IOCTLs other than server-side copies, and hostile input.

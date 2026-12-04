@@ -73,18 +73,55 @@ pub const Event = struct {
     }
 };
 
-/// One row of the activity view: a valid session (`tree_id` 0, `name` the
-/// user, empty for anonymous) or one of its trees (`name` the share). The
+/// What an event is about, as the activity view and the host's log name it.
+pub const EventKind = enum { smb, auth, tree, share, user };
+
+/// One row of the activity view: a valid session or one of its trees. The
 /// rows mirror `Conn.sessions`, which only the connection's thread may read.
 const Watch = struct {
     conn_id: u64,
     session_id: u64,
-    tree_id: u32,
-    name: []u8,
-    /// Tree rows: the share's path as configured when the client connected.
-    path: []u8,
-    read_only: bool,
     since_ms: i64,
+    row: Row,
+
+    const Row = union(enum) {
+        /// `user` is empty for an anonymous session.
+        session: struct { user: []const u8 },
+        /// `path` is the share's path as configured when the client
+        /// connected.
+        tree: struct { id: u32, share: []const u8, path: []const u8, read_only: bool },
+    };
+
+    /// Which rows `dropWatch` removes: a connection's, a session's (with
+    /// its trees), or one tree's.
+    const Scope = union(enum) {
+        conn: u64,
+        session: struct { conn: u64, session: u64 },
+        tree: struct { conn: u64, session: u64, tree: u32 },
+    };
+
+    fn in(w: *const Watch, scope: Scope) bool {
+        return switch (scope) {
+            .conn => |c| w.conn_id == c,
+            .session => |s| w.conn_id == s.conn and w.session_id == s.session,
+            .tree => |t| w.conn_id == t.conn and w.session_id == t.session and w.row == .tree and w.row.tree.id == t.tree,
+        };
+    }
+
+    /// Whether this is the row of an anonymous session.
+    fn anonymous(w: *const Watch) bool {
+        return w.row == .session and w.row.session.user.len == 0;
+    }
+
+    fn free(w: Watch, gpa: Allocator) void {
+        switch (w.row) {
+            .session => |s| gpa.free(s.user),
+            .tree => |t| {
+                gpa.free(t.share);
+                gpa.free(t.path);
+            },
+        }
+    }
 };
 
 /// Whether two peers are the same host (the port aside).
@@ -195,7 +232,8 @@ pub const Server = struct {
         srv.cfg.free(srv.gpa);
         srv.conns.deinit(srv.gpa);
         srv.nodes.deinit(srv.gpa);
-        srv.deinitMonitor();
+        for (srv.watch.items) |w| w.free(srv.gpa);
+        srv.watch.deinit(srv.gpa);
     }
 
     pub fn nowMs(srv: *Server) i64 {
@@ -231,7 +269,7 @@ pub const Server = struct {
         const ids = srv.staleOnSettings(srv.gpa, !old.signing_required and cfg.signing_required, !old.encrypt and cfg.encrypt) catch return;
         defer srv.gpa.free(ids);
         const n = srv.kickAll(ids);
-        if (n > 0) srv.log(0, "smb", "settings tightened: {d} connection(s) dropped", .{n});
+        if (n > 0) srv.log(0, .smb, "settings tightened: {d} connection(s) dropped", .{n});
     }
 
     /// Connections a tightened setting shuts out: with `signing`, those
@@ -243,10 +281,10 @@ pub const Server = struct {
         var ids: std.ArrayList(u64) = .empty;
         errdefer ids.deinit(gpa);
         for (srv.watch.items) |w| {
-            const stale = if (w.tree_id == 0)
-                encryption
-            else
-                signing and !std.ascii.eqlIgnoreCase(w.name, "IPC$") and srv.sessionIsAnonymous(w.conn_id, w.session_id);
+            const stale = switch (w.row) {
+                .session => encryption,
+                .tree => |t| signing and !std.ascii.eqlIgnoreCase(t.share, "IPC$") and srv.sessionIsAnonymous(w.conn_id, w.session_id),
+            };
             if (stale and std.mem.indexOfScalar(u64, ids.items, w.conn_id) == null) try ids.append(gpa, w.conn_id);
         }
         return ids.toOwnedSlice(gpa);
@@ -267,20 +305,27 @@ pub const Server = struct {
         return srv.cfg.signing_required;
     }
 
+    pub fn encryptRequired(srv: *Server) bool {
+        srv.lock();
+        defer srv.unlock();
+        return srv.cfg.encrypt;
+    }
+
     /// Records an event for the activity view and passes it to the host.
-    pub fn log(srv: *Server, conn_id: u64, kind: []const u8, comptime fmt: []const u8, args: anytype) void {
+    pub fn log(srv: *Server, conn_id: u64, kind: EventKind, comptime fmt: []const u8, args: anytype) void {
         srv.logAt(.info, conn_id, kind, fmt, args);
     }
 
-    pub fn logAt(srv: *Server, level: Level, conn_id: u64, kind: []const u8, comptime fmt: []const u8, args: anytype) void {
+    pub fn logAt(srv: *Server, level: Level, conn_id: u64, kind: EventKind, comptime fmt: []const u8, args: anytype) void {
+        const name = @tagName(kind);
         var e: Event = undefined;
         e.time_ms = srv.nowMs();
         e.conn_id = conn_id;
-        e.kind_len = @intCast(@min(kind.len, e.kind.len));
-        @memcpy(e.kind[0..e.kind_len], kind[0..e.kind_len]);
+        e.kind_len = @intCast(name.len);
+        @memcpy(e.kind[0..name.len], name);
         const m = cleanText(std.fmt.bufPrint(&e.msg, fmt, args) catch e.msg[0..]);
         e.msg_len = @intCast(m.len);
-        srv.host.log(level, conn_id, kind, m);
+        srv.host.log(level, conn_id, name, m);
         srv.lock();
         defer srv.unlock();
         srv.events[srv.event_head] = e;
@@ -314,12 +359,12 @@ pub const Server = struct {
                 // retrying at once would spin; wait for descriptors or
                 // memory to come back.
                 error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded, error.SystemResources, error.NetworkDown => {
-                    srv.logAt(.warn, 0, "smb", "accept: {s}; retrying in {d} ms", .{ @errorName(e), accept_backoff_ms });
+                    srv.logAt(.warn, 0, .smb, "accept: {s}; retrying in {d} ms", .{ @errorName(e), accept_backoff_ms });
                     srv.io.sleep(.fromMilliseconds(accept_backoff_ms), .awake) catch return;
                     continue;
                 },
                 else => {
-                    srv.logAt(.warn, 0, "smb", "accept: {s}", .{@errorName(e)});
+                    srv.logAt(.warn, 0, .smb, "accept: {s}", .{@errorName(e)});
                     continue;
                 },
             };
@@ -327,7 +372,7 @@ pub const Server = struct {
                 // One line per burst, not one per refused client.
                 const now = srv.nowMs();
                 if (e != error.TooManyConnections or now - last_refusal_ms > 10_000)
-                    srv.logAt(.warn, 0, "smb", "connection not started: {s}", .{@errorName(e)});
+                    srv.logAt(.warn, 0, .smb, "connection not started: {s}", .{@errorName(e)});
                 if (e == error.TooManyConnections) last_refusal_ms = now;
                 stream.close(srv.io);
             };
@@ -381,7 +426,7 @@ pub const Server = struct {
     pub fn removeConn(srv: *Server, c: *Conn) void {
         srv.lock();
         defer srv.unlock();
-        srv.dropWatch(c.id, null, null);
+        srv.dropWatch(.{ .conn = c.id });
         for (srv.conns.items, 0..) |x, i| if (x == c) {
             _ = srv.conns.swapRemove(i);
             break;
@@ -393,63 +438,46 @@ pub const Server = struct {
     /// Records a signed-in session (`user` empty for anonymous). Best effort:
     /// the view is for the admin console only.
     pub fn watchSession(srv: *Server, conn_id: u64, session_id: u64, user: []const u8) void {
-        srv.addWatch(.{ .conn_id = conn_id, .session_id = session_id, .tree_id = 0, .name = user, .path = "", .read_only = false });
+        const u = srv.gpa.dupe(u8, user) catch return;
+        srv.addWatch(conn_id, session_id, .{ .session = .{ .user = u } });
     }
 
     pub fn watchTree(srv: *Server, conn_id: u64, session_id: u64, tree_id: u32, share: []const u8, path: []const u8, read_only: bool) void {
-        srv.addWatch(.{ .conn_id = conn_id, .session_id = session_id, .tree_id = tree_id, .name = share, .path = path, .read_only = read_only });
+        const s = srv.gpa.dupe(u8, share) catch return;
+        const p = srv.gpa.dupe(u8, path) catch {
+            srv.gpa.free(s);
+            return;
+        };
+        srv.addWatch(conn_id, session_id, .{ .tree = .{ .id = tree_id, .share = s, .path = p, .read_only = read_only } });
     }
 
     pub fn unwatchSession(srv: *Server, conn_id: u64, session_id: u64) void {
         srv.lock();
         defer srv.unlock();
-        srv.dropWatch(conn_id, session_id, null);
+        srv.dropWatch(.{ .session = .{ .conn = conn_id, .session = session_id } });
     }
 
     pub fn unwatchTree(srv: *Server, conn_id: u64, session_id: u64, tree_id: u32) void {
         srv.lock();
         defer srv.unlock();
-        srv.dropWatch(conn_id, session_id, tree_id);
+        srv.dropWatch(.{ .tree = .{ .conn = conn_id, .session = session_id, .tree = tree_id } });
     }
 
-    pub fn deinitMonitor(srv: *Server) void {
-        for (srv.watch.items) |w| {
-            srv.gpa.free(w.name);
-            srv.gpa.free(w.path);
-        }
-        srv.watch.deinit(srv.gpa);
-        srv.watch = .empty;
-    }
-
-    const NewWatch = struct { conn_id: u64, session_id: u64, tree_id: u32, name: []const u8, path: []const u8, read_only: bool };
-
-    fn addWatch(srv: *Server, n: NewWatch) void {
-        const name = srv.gpa.dupe(u8, n.name) catch return;
-        const path = srv.gpa.dupe(u8, n.path) catch {
-            srv.gpa.free(name);
-            return;
-        };
-        const since = srv.nowMs();
+    /// Adds a row whose strings `srv.gpa` owns, or frees them.
+    fn addWatch(srv: *Server, conn_id: u64, session_id: u64, row: Watch.Row) void {
+        const w: Watch = .{ .conn_id = conn_id, .session_id = session_id, .since_ms = srv.nowMs(), .row = row };
         srv.lock();
         defer srv.unlock();
-        srv.watch.append(srv.gpa, .{ .conn_id = n.conn_id, .session_id = n.session_id, .tree_id = n.tree_id, .name = name, .path = path, .read_only = n.read_only, .since_ms = since }) catch {
-            srv.gpa.free(name);
-            srv.gpa.free(path);
-        };
+        srv.watch.append(srv.gpa, w) catch w.free(srv.gpa);
     }
 
-    /// Removes the rows of a connection, of one of its sessions (with its
-    /// trees), or of one tree. Caller holds the lock.
-    fn dropWatch(srv: *Server, conn_id: u64, session_id: ?u64, tree_id: ?u32) void {
+    /// Caller holds the lock.
+    fn dropWatch(srv: *Server, scope: Watch.Scope) void {
         var i: usize = 0;
         while (i < srv.watch.items.len) {
             const w = srv.watch.items[i];
-            const hit = w.conn_id == conn_id and
-                (session_id == null or w.session_id == session_id.?) and
-                (tree_id == null or w.tree_id == tree_id.?);
-            if (hit) {
-                srv.gpa.free(w.name);
-                srv.gpa.free(w.path);
+            if (w.in(scope)) {
+                w.free(srv.gpa);
                 _ = srv.watch.orderedRemove(i);
             } else i += 1;
         }
@@ -492,21 +520,22 @@ pub const Server = struct {
             try j.objectField("sessions");
             try j.beginArray();
             for (srv.watch.items) |s| {
-                if (s.conn_id != c.id or s.tree_id != 0) continue;
+                if (s.conn_id != c.id or s.row != .session) continue;
                 try j.beginObject();
                 try j.objectField("id");
                 try j.write(s.session_id);
                 try j.objectField("user");
-                try j.write(s.name);
+                try j.write(s.row.session.user);
                 try j.objectField("anonymous");
-                try j.write(s.name.len == 0);
+                try j.write(s.anonymous());
                 try j.objectField("since_ms");
                 try j.write(s.since_ms);
                 try j.objectField("trees");
                 try j.beginArray();
-                for (srv.watch.items) |t| {
-                    if (t.conn_id != c.id or t.session_id != s.session_id or t.tree_id == 0) continue;
-                    try j.write(.{ .id = t.tree_id, .share = t.name, .read_only = t.read_only, .since_ms = t.since_ms });
+                for (srv.watch.items) |r| {
+                    if (r.conn_id != c.id or r.session_id != s.session_id or r.row != .tree) continue;
+                    const t = r.row.tree;
+                    try j.write(.{ .id = t.id, .share = t.share, .read_only = t.read_only, .since_ms = r.since_ms });
                 }
                 try j.endArray();
                 try j.endObject();
@@ -552,19 +581,21 @@ pub const Server = struct {
         defer srv.unlock();
         var ids: std.ArrayList(u64) = .empty;
         errdefer ids.deinit(gpa);
-        for (srv.watch.items) |t| {
-            if (t.tree_id == 0 or !std.ascii.eqlIgnoreCase(t.name, share)) continue;
+        for (srv.watch.items) |w| {
+            if (w.row != .tree) continue;
+            const t = w.row.tree;
+            if (!std.ascii.eqlIgnoreCase(t.share, share)) continue;
             const stale = if (cur) |c|
                 (!t.read_only and c.read_only) or !std.mem.eql(u8, t.path, c.path) or
-                    (!c.guest_ok and srv.sessionIsAnonymous(t.conn_id, t.session_id)) or
+                    (!c.guest_ok and srv.sessionIsAnonymous(w.conn_id, w.session_id)) or
                     (relax == .writable and t.read_only and !c.read_only)
             else
                 true;
-            if (stale and std.mem.indexOfScalar(u64, ids.items, t.conn_id) == null) try ids.append(gpa, t.conn_id);
+            if (stale and std.mem.indexOfScalar(u64, ids.items, w.conn_id) == null) try ids.append(gpa, w.conn_id);
         }
         // A refused anonymous session has no tree, so it is found by name.
         if (relax == .guests) if (cur) |c| if (c.guest_ok) for (srv.watch.items) |s| {
-            if (s.tree_id == 0 and s.name.len == 0 and std.mem.indexOfScalar(u64, ids.items, s.conn_id) == null) try ids.append(gpa, s.conn_id);
+            if (s.anonymous() and std.mem.indexOfScalar(u64, ids.items, s.conn_id) == null) try ids.append(gpa, s.conn_id);
         };
         return ids.toOwnedSlice(gpa);
     }
@@ -572,7 +603,7 @@ pub const Server = struct {
     /// Caller holds the lock.
     fn sessionIsAnonymous(srv: *Server, conn_id: u64, session_id: u64) bool {
         for (srv.watch.items) |s| {
-            if (s.tree_id == 0 and s.conn_id == conn_id and s.session_id == session_id) return s.name.len == 0;
+            if (s.row == .session and s.conn_id == conn_id and s.session_id == session_id) return s.anonymous();
         }
         return false;
     }
@@ -591,7 +622,7 @@ pub const Server = struct {
         const ids = try srv.staleOnShare(srv.gpa, name, cur, relax);
         defer srv.gpa.free(ids);
         const n = srv.kickAll(ids);
-        if (n > 0) srv.log(0, "share", "{s} changed: {d} connection(s) dropped", .{ name, n });
+        if (n > 0) srv.log(0, .share, "{s} changed: {d} connection(s) dropped", .{ name, n });
         return n;
     }
 
@@ -603,7 +634,7 @@ pub const Server = struct {
         var ids: std.ArrayList(u64) = .empty;
         errdefer ids.deinit(gpa);
         for (srv.watch.items) |w| {
-            if (w.tree_id != 0 or w.name.len == 0 or !std.ascii.eqlIgnoreCase(w.name, name)) continue;
+            if (w.row != .session or w.anonymous() or !std.ascii.eqlIgnoreCase(w.row.session.user, name)) continue;
             if (std.mem.indexOfScalar(u64, ids.items, w.conn_id) == null) try ids.append(gpa, w.conn_id);
         }
         return ids.toOwnedSlice(gpa);
@@ -619,7 +650,7 @@ pub const Server = struct {
         const ids = try srv.connectionsOfUser(srv.gpa, name);
         defer srv.gpa.free(ids);
         const n = srv.kickAll(ids);
-        if (n > 0) srv.log(0, "user", "{s} lost SMB access: {d} connection(s) dropped", .{ name, n });
+        if (n > 0) srv.log(0, .user, "{s} lost SMB access: {d} connection(s) dropped", .{ name, n });
         return n;
     }
 
@@ -688,35 +719,32 @@ pub const Server = struct {
     /// A directory moved from `old` to `new`: pending CHANGE_NOTIFYs on it
     /// or beneath it, on every connection, follow it.
     pub fn dirRenamed(srv: *Server, old: []const u8, new: []const u8) void {
-        srv.lock();
-        const conns = srv.gpa.dupe(*Conn, srv.conns.items) catch {
-            srv.unlock();
-            return;
-        };
-        for (conns) |c| c.ref();
-        srv.unlock();
-        defer {
-            for (conns) |c| c.unref();
-            srv.gpa.free(conns);
-        }
+        const conns = srv.refConns() orelse return;
+        defer srv.unrefConns(conns);
         for (conns) |c| c.renameNotifies(old, new);
     }
 
     /// Notify connections with CHANGE_NOTIFY requests pending on `dir_path`
     /// (an absolute host path) that its contents changed.
     pub fn dirChanged(srv: *Server, dir_path: []const u8, origin: *Conn) void {
-        srv.lock();
-        const conns = srv.gpa.dupe(*Conn, srv.conns.items) catch {
-            srv.unlock();
-            return;
-        };
-        for (conns) |c| c.ref();
-        srv.unlock();
-        defer {
-            for (conns) |c| c.unref();
-            srv.gpa.free(conns);
-        }
+        const conns = srv.refConns() orelse return;
+        defer srv.unrefConns(conns);
         for (conns) |c| c.completeNotifies(dir_path, origin);
+    }
+
+    /// The connections, each referenced so it outlives the server lock;
+    /// null when memory runs out.
+    fn refConns(srv: *Server) ?[]*Conn {
+        srv.lock();
+        defer srv.unlock();
+        const conns = srv.gpa.dupe(*Conn, srv.conns.items) catch return null;
+        for (conns) |c| c.ref();
+        return conns;
+    }
+
+    fn unrefConns(srv: *Server, conns: []*Conn) void {
+        for (conns) |c| c.unref();
+        srv.gpa.free(conns);
     }
 };
 
@@ -842,7 +870,7 @@ test "the activity view lists connections, sessions, trees, and events" {
     t.srv.watchSession(c.id, 7, "hal");
     t.srv.watchTree(c.id, 7, 3, "data", "/srv/data", true);
     t.srv.watchSession(c.id, 8, "");
-    t.srv.log(c.id, "auth", "hal logged on from {s}", .{"HAL9000"});
+    t.srv.log(c.id, .auth, "hal logged on from {s}", .{"HAL9000"});
 
     var aw: Io.Writer.Allocating = .init(testing.allocator);
     defer aw.deinit();
@@ -879,7 +907,7 @@ test "the event log is written oldest first after it wraps" {
     var t: conn_mod.TestConn = undefined;
     try t.init();
     defer t.deinit();
-    for (0..t.srv.events.len + 3) |i| t.srv.log(1, "n", "event {d}", .{i});
+    for (0..t.srv.events.len + 3) |i| t.srv.log(1, .smb, "event {d}", .{i});
     var aw: Io.Writer.Allocating = .init(testing.allocator);
     defer aw.deinit();
     try t.srv.writeActivity(testing.allocator, &aw.writer);

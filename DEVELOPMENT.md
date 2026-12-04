@@ -74,28 +74,11 @@ marked "reproduced" were run; the rest were read from code.
   serialize onto the control socket (`list activity`, which
   `zsmbd web` passes on unread), and `smbd_activity_json` stays JSON
   for C hosts, an exception in [AGENTS.md](AGENTS.md).
-* **Boolean blindness:** `Location.users` plus `users_stdin`; event kinds as strings through `Host.log` and the C
-  callback; `Negotiated.dialect` and `cipher` as `u16`s; `Watch` rows
-  told apart by `tree_id == 0`; `sign`/`encrypt` bools where a
-  protection union fits; `openFile(create, excl, trunc)`;
-  `client: bool` in NTLM key derivation; `is_write` in `lockConflict`.
-* **Control flags:** `warnGuestSigning(?name)`;
-  `printUsage(?cmd)`; `files.closeAll` and `dropWatch` with null
-  meaning all; `vfs.unlink(is_dir)`; `setDelete(value)`;
-  `copyChunk(need_read)`; `winPath(leading)`.
-* **Waiting outside `std.Io`:** the web console's raw threads (its
-  connection threads are detached, so `zsmbd web` must `exit` rather
-  than unwind, and `Admin.stop` leaves the accept thread and its listener if
-  its self-connect fails); `Shutdown`'s raw thread and pipe
-  (spins on a 0 read; no `CLOEXEC`); all file I/O in
-  [vfs.zig](src/smb/vfs.zig) (no cancellation; uneven `EINTR`
-  handling).
-* **Dead code:** `Open.fileIdMatches`, `Access.any_write`,
-  `OpenMode.write`, the `*_ms` timestamps, unread `Negotiated` fields,
-  `Pipe.bound`, `completeNotifies`'s `origin`,
-  `handshake.signingRequired`, `check_mod` duplicating `mod`.
-* **Long functions:** `files.create`, `files.rename`, and the
-  `Result.sign`/`key`/`session` interplay in `walkChain` and `handle`.
+* **Boolean blindness:** event kinds reach the C callback as strings
+  (`Host.log` and `smbd.h` keep them, for embedders).
+* **Waiting outside `std.Io`:** all file I/O in
+  [vfs.zig](src/smb/vfs.zig) (no cancellation; only opens, reads, and
+  writes retry on `EINTR`).
 * Case folding is ASCII only (`é` and `É` differ).
 
 #### Tests

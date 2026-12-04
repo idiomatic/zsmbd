@@ -37,14 +37,14 @@ const no_activity =
 /// A sign-in or session token: 32 random bytes as hex.
 pub const Token = [64]u8;
 
-/// A listening console: its socket, its sign-in token, and whether it is
-/// being stopped.
+/// A listening console: its socket, its sign-in token, its accept loop,
+/// and its connections' tasks.
 const Running = struct {
     server: net.Server,
     addr: net.IpAddress,
     token: Token,
-    stopping: std.atomic.Value(bool) = .init(false),
-    thread: std.Thread = undefined,
+    accepting: Io.Future(void) = undefined,
+    conns: Io.Group = .init,
 };
 
 /// The body of `PUT /api/shares`.
@@ -69,22 +69,20 @@ pub const Admin = struct {
     sessions: std.StringHashMapUnmanaged(i64) = .empty,
     /// The listening console, null while stopped (guarded by `mutex`).
     running: ?*Running = null,
-    /// Counts stops, so connections of an earlier run end.
-    generation: std.atomic.Value(u32) = .init(0),
     /// The console listens on a loopback address, so requests must name it.
     loopback: std.atomic.Value(bool) = .init(false),
     /// Every read and write on a console connection, including the wait for
     /// the next request on a kept-alive one, gives up after this, so idle or
     /// stalled clients can't hold the `max_conns` connections.
     io_timeout: Io.Clock.Duration = .{ .raw = .fromSeconds(30), .clock = .awake },
-    /// Open HTTP connections, each a thread; at most `max_conns`.
+    /// Open HTTP connections, each a task; at most `max_conns`.
     conns: std.atomic.Value(u32) = .init(0),
 
     fn nowMs(a: *Admin) i64 {
         return Io.Clock.real.now(a.io).toMilliseconds();
     }
 
-    /// Starts the console on `addr` on its own thread. Fails if it is
+    /// Starts the console on `addr` in tasks of its own. Fails if it is
     /// already running or the address can't be bound.
     pub fn start(a: *Admin, addr: net.IpAddress) !void {
         a.mutex.lockUncancelable(a.io);
@@ -94,11 +92,10 @@ pub const Admin = struct {
         errdefer a.gpa.destroy(r);
         const token = try randomToken(a.io);
         const server = try addr.listen(a.io, .{ .reuse_address = true });
-        // The bound address (port 0 becomes a real one), which `stop` dials
-        // to wake the accept thread.
+        // The bound address: port 0 becomes a real one.
         r.* = .{ .server = server, .addr = server.socket.address, .token = token };
         errdefer r.server.deinit(a.io);
-        r.thread = try std.Thread.spawn(.{}, acceptMain, .{ a, r });
+        r.accepting = try a.io.concurrent(acceptLoop, .{ a, r });
         a.running = r;
         a.loopback.store(isLoopback(addr), .release);
         std.log.info("zsmbd {s}: admin web UI on http://{f}/", .{ @import("build_options").version, addr });
@@ -115,8 +112,9 @@ pub const Admin = struct {
         return std.fmt.bufPrint(buf, "http://{f}/#token={s}", .{ r.addr, &r.token }) catch null;
     }
 
-    /// Stops the console: no new connections, no sessions. Returns false if
-    /// it wasn't running.
+    /// Stops the console: no new connections, no sessions, and every
+    /// connection ended before it returns. Returns false if it wasn't
+    /// running.
     pub fn stop(a: *Admin) bool {
         a.mutex.lockUncancelable(a.io);
         const r = a.running orelse {
@@ -124,56 +122,41 @@ pub const Admin = struct {
             return false;
         };
         a.running = null;
-        r.stopping.store(true, .release);
-        _ = a.generation.fetchAdd(1, .acq_rel);
         a.clearSessionsLocked();
         a.mutex.unlock(a.io);
-        // Wake the accept thread, then close the listener once it's done.
-        var wake = r.addr;
-        switch (wake) {
-            .ip4 => |*x| if (std.mem.allEqual(u8, &x.bytes, 0)) {
-                x.bytes = .{ 127, 0, 0, 1 };
-            },
-            .ip6 => |*x| if (std.mem.allEqual(u8, &x.bytes, 0)) {
-                x.bytes[15] = 1;
-            },
-        }
-        if (wake.connect(a.io, .{ .mode = .stream })) |s| {
-            s.close(a.io);
-            r.thread.join();
-            r.server.deinit(a.io);
-            a.gpa.destroy(r);
-        } else |_| {
-            // The thread can't be woken; joining would wait for good, so
-            // it and its listener are left (it ends at the next accept).
-            r.thread.detach();
-        }
+        // The accept loop first, so no connection starts after the group's
+        // cancel.
+        r.accepting.cancel(a.io);
+        r.conns.cancel(a.io);
+        r.server.deinit(a.io);
+        a.gpa.destroy(r);
         std.log.info("zsmbd: admin web UI stopped", .{});
         return true;
     }
 
-    fn acceptMain(a: *Admin, r: *Running) void {
-        while (!r.stopping.load(.acquire)) {
+    /// Stops the console and frees its sessions.
+    pub fn deinit(a: *Admin) void {
+        _ = a.stop();
+        a.clearSessionsLocked();
+        a.sessions.deinit(a.gpa);
+    }
+
+    fn acceptLoop(a: *Admin, r: *Running) void {
+        while (true) {
             const stream = r.server.accept(a.io) catch |e| {
-                if (r.stopping.load(.acquire)) return;
+                if (e == error.Canceled) return;
                 std.log.warn("admin accept: {s}", .{@errorName(e)});
                 continue;
             };
-            if (r.stopping.load(.acquire)) {
-                stream.close(a.io);
-                return;
-            }
             if (a.conns.fetchAdd(1, .acq_rel) >= max_conns) {
                 _ = a.conns.fetchSub(1, .acq_rel);
                 stream.close(a.io);
                 continue;
             }
-            const t = std.Thread.spawn(.{}, connMain, .{ a, stream }) catch {
+            r.conns.concurrent(a.io, connMain, .{ a, stream }) catch {
                 _ = a.conns.fetchSub(1, .acq_rel);
                 stream.close(a.io);
-                continue;
             };
-            t.detach();
         }
     }
 
@@ -188,12 +171,10 @@ pub const Admin = struct {
         r.timeout = .{ .duration = a.io_timeout };
         var w: timed.Writer = .init(stream, a.io, &wbuf, .{ .duration = a.io_timeout });
         var hs = http.Server.init(&r.interface, &w.interface);
-        const gen = a.generation.load(.acquire);
         while (true) {
             var req = hs.receiveHead() catch return;
-            if (a.generation.load(.acquire) != gen) return;
             a.handle(&req) catch |e| {
-                std.log.warn("admin request failed: {s}", .{@errorName(e)});
+                if (e != error.Canceled) std.log.warn("admin request failed: {s}", .{@errorName(e)});
                 return;
             };
             // A response that left the body unread closes the connection.
@@ -707,7 +688,7 @@ test "only the running console's token signs in, and stopping ends sessions" {
     var db = try Db.memory(gpa, io);
     defer db.close();
     var a: Admin = .{ .gpa = gpa, .io = io, .db = &db };
-    defer a.sessions.deinit(gpa);
+    defer a.deinit();
     var buf: [128]u8 = undefined;
     try std.testing.expectEqual(null, a.signInLink(&buf));
     try std.testing.expectEqual(null, try a.signIn(&@as(Token, @splat('0'))));
@@ -730,15 +711,15 @@ test "a console connection that stalls is closed" {
     var db = try Db.memory(gpa, io);
     defer db.close();
     var a: Admin = .{ .gpa = gpa, .io = io, .db = &db, .io_timeout = .{ .raw = .fromMilliseconds(100), .clock = .awake } };
-    defer a.sessions.deinit(gpa);
-    // One connection's thread, as the accept loop starts it.
+    defer a.deinit();
+    // One connection, as the accept loop starts it.
     var listener = try (try net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{});
     defer listener.deinit(io);
     const s = try listener.socket.address.connect(io, .{ .mode = .stream });
     defer s.close(io);
     a.conns.store(1, .release);
-    const t = try std.Thread.spawn(.{}, Admin.connMain, .{ &a, try listener.accept(io) });
-    defer t.join();
+    var t = try io.concurrent(Admin.connMain, .{ &a, try listener.accept(io) });
+    defer t.await(io);
     var wbuf: [64]u8 = undefined;
     var w = s.writer(io, &wbuf);
     try w.interface.writeAll("GET / HTTP/1.1\r\nHost: localhost\r\n");
@@ -758,12 +739,10 @@ test "the API answers over a socket: sign-in, then a share change" {
     var pbuf: [std.fs.max_path_bytes]u8 = undefined;
     const share_path = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
     var a: Admin = .{ .gpa = gpa, .io = io, .db = &db };
-    defer a.sessions.deinit(gpa);
-    defer a.clearSessionsLocked();
+    defer a.deinit();
     // A running console, for its token, served here on a socket of the
     // test's own.
     try a.start(try net.IpAddress.parse("127.0.0.1", 0));
-    defer _ = a.stop();
     var link_buf: [128]u8 = undefined;
     const link = a.signInLink(&link_buf).?;
     const sign_in = link[std.mem.indexOf(u8, link, "#token=").? + 7 ..];
@@ -772,8 +751,8 @@ test "the API answers over a socket: sign-in, then a share change" {
     const s = try listener.socket.address.connect(io, .{ .mode = .stream });
     defer s.close(io);
     a.conns.store(1, .release);
-    const t = try std.Thread.spawn(.{}, Admin.connMain, .{ &a, try listener.accept(io) });
-    defer t.join();
+    var t = try io.concurrent(Admin.connMain, .{ &a, try listener.accept(io) });
+    defer t.await(io);
     var wbuf: [1024]u8 = undefined;
     var w = s.writer(io, &wbuf);
     var rbuf: [4096]u8 = undefined;

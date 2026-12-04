@@ -1,15 +1,14 @@
 # libsmbd
 
-libsmbd is zsmbd's SMB 3.1.1 file server, packaged for Zig programs to
+libsmbd is zsmbd's SMB 3.1.1 file server, for Zig and C programs to
 embed. It handles connections, sessions, signing, encryption, and files;
 the embedding program, the *host*, supplies shares and users and receives
-the log, so libsmbd stores nothing. zsmbd is a host too; its store adapter
-is in [cli.zig](../cli.zig).
+the log, so libsmbd stores nothing. zsmbd is a host too (`storeHost` in
+[serve.zig](../serve.zig)).
 
 The library is [src/smbd.zig](../smbd.zig) (the `smbd` module), this
-directory, and [src/shared/](../shared/). It links only libc.
-Its design is in [ARCHITECTURE.md](../../ARCHITECTURE.md) section 6,
-"Embedding".
+directory, and [src/shared/](../shared/); it links only libc. Its design
+is in [ARCHITECTURE.md](../../ARCHITECTURE.md) section 6, "Embedding".
 
 ## Using it
 
@@ -31,11 +30,13 @@ tasks and must be thread-safe:
 |---|---|
 | `listShares(ctx, gpa)` | every share, allocated with `gpa` (libsmbd frees it with `smbd.freeShares`) |
 | `ntHash(ctx, name)` | the user's NT hash (`smbd.ntHash` of the password), or null |
-| `log(ctx, level, conn_id, kind, msg)` | nothing; `msg` lasts only for the call |
+| `log(ctx, level, conn_id, kind, msg)` | nothing; `kind` (`smb`, `auth`, `tree`, `share`, or `user`) and `msg` last only for the call; `conn_id` 0 is the server |
 
-Share and user names match case-insensitively. A share's `path` must be an
-absolute directory; libsmbd resolves it with `realpath` on every
-TREE_CONNECT, so changes reach the next connection unannounced.
+Errors are `smbd.Error`: `OutOfMemory`, or `HostFailed`, which fails the
+request, not the server. Share and user names match case-insensitively.
+A share's `path` must be an absolute directory; libsmbd resolves it with
+`realpath` on every TREE_CONNECT, so changes reach the next connection
+unannounced.
 
 ```zig
 var srv: smbd.Server = try .init(gpa, io, host, .{
@@ -59,7 +60,8 @@ task in the server's `Io.Group`.
 - `Server.init(gpa, io, host, config)` creates a server that serves nothing
   yet; it must not move once started.
 - `start(&listener)` accepts clients until `stop`; `adopt(stream)` serves
-  one the host accepted, which stays the host's on error.
+  one the host accepted, which stays the host's on error (`Stopped`,
+  `TooManyConnections`: 1024 in all, 256 per address).
 - `stop()` refuses new clients, drops every client, and returns once their
   tasks end. Call it once, never from a `Host` function. `wait()` blocks
   until `stop` has finished; `deinit()` frees the server.
@@ -68,8 +70,8 @@ task in the server's `Io.Group`.
   session keeps the signing rule it negotiated.
 - `reconcileShare(name, kick)` and `reconcileUser(name)`, called after a
   share or user changes, drop the clients whose access tightened and return
-  how many. `kick` (`.writable` or `.guests`) also drops those still on
-  stricter rules after a relaxing change.
+  how many. `kick` (`smbd.Kick`: `.none`, `.writable`, or `.guests`) also
+  drops those still on stricter rules after a relaxing change.
 - `kick(conn_id)` drops one client.
 - `writeActivity(gpa, writer)` writes the JSON activity view: connections,
   sessions, trees, the last 512 events, and counters; `stats` holds the
@@ -78,9 +80,10 @@ task in the server's `Io.Group`.
 ## From C
 
 `zig build lib` installs `zig-out/lib/libsmbd.a`, the shared library
-(`libsmbd.so` or `libsmbd.dylib`), and `zig-out/include/smbd.h`, which
-documents every function; each release's `zsmbd-dev` archive has the same
-files for its platform. Link with `-lsmbd`; it needs only libc.
+(`libsmbd.so` or `libsmbd.dylib`), and `zig-out/include/smbd.h`
+([source](../../include/smbd.h)), which documents every function; each
+release's `zsmbd-dev` archive has the same files for its platform. Link
+with `-lsmbd`; it needs only libc.
 
 ```c
 static int shares(void *ctx, smbd_shares *out) {
@@ -108,9 +111,9 @@ smbd_free(srv); /* stops, then frees */
 ```
 
 Callbacks run on libsmbd's threads and must be thread-safe. While any
-server exists, libsmbd installs do-nothing SIGIO and SIGPIPE handlers. The
-C interface is unstable before 1.0; [test/c/smoke.c](../../test/c/smoke.c)
-exercises all of it.
+server exists, libsmbd installs do-nothing SIGIO and SIGPIPE handlers,
+restoring the previous ones after the last. The C interface is unstable
+before 1.0; [test/c/smoke.c](../../test/c/smoke.c) exercises all of it.
 
 ## Performance
 

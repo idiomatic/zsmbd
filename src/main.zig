@@ -29,8 +29,7 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, args[i], "--users") and i + 1 < args.len) {
             i += 1;
             // Later `--users` wins: a file, or `-` for stdin (serve only).
-            loc.users_stdin = std.mem.eql(u8, args[i], "-");
-            loc.users = if (loc.users_stdin) null else args[i];
+            loc.users = if (std.mem.eql(u8, args[i], "-")) .stdin else .{ .file = args[i] };
         } else if (std.mem.eql(u8, args[i], "--socket") and i + 1 < args.len) {
             i += 1;
             socket_arg = args[i];
@@ -47,47 +46,20 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
-    const cmd = args[i];
-    if (std.mem.eql(u8, cmd, "help")) return out.writeAll(usage);
-    if (!cli.isCommand(cmd)) usageExit(cmd);
-    const is = struct {
-        fn f(a: []const u8, b: []const u8) bool {
-            return std.mem.eql(u8, a, b);
-        }
-    }.f;
-    if (loc.users_stdin and !is(cmd, "serve")) {
-        std.debug.print("zsmbd: --users - works only with serve\n", .{});
-        usageExit(cmd);
-    }
-    // Only `serve` keeps a part in memory; the CLI changes files.
-    if (is(cmd, "user") and loc.users == null) {
-        std.debug.print("zsmbd: give --users FILE\n", .{});
-        usageExit(cmd);
-    }
-    if ((is(cmd, "share") or is(cmd, "get") or is(cmd, "set")) and loc.config == null) {
-        std.debug.print("zsmbd: give --config FILE\n", .{});
-        usageExit(cmd);
-    }
-    // The console changes both files, and only through them reaches `serve`.
-    if (is(cmd, "web") and (loc.config == null or loc.users == null)) {
-        std.debug.print("zsmbd: give --config FILE and --users FILE\n", .{});
-        usageExit(cmd);
-    }
-    if (is(cmd, "serve")) {
-        if (loc.config == null) std.log.info("no --config: settings and shares are in memory, so they end with this run", .{});
-        if (loc.users == null and !loc.users_stdin) std.log.info("no --users: users are in memory, so they end with this run", .{});
-    }
+    const cmd = cli.Command.parse(args[i]) orelse unknownExit();
+    if (cmd == .help) return out.writeAll(usage);
+    checkStore(cmd, loc);
     // `hash` makes users-file lines for another machine, so it opens no store.
-    const no_store = is(cmd, "hash");
+    const no_store = cmd == .hash;
     // The control socket sits beside the store's first file (see
     // control.zig); a path too long for a socket just turns it off.
     const control_path: ?[]const u8 = if (no_store) null else control.pathFor(init.arena.allocator(), .{
         .arg = socket_arg,
         .config = loc.config,
-        .users = loc.users,
+        .users = loc.users.path(),
     }) catch |e| blk: {
         // Only `serve` says so; for the CLI no socket just means no notice.
-        if (e == error.NameTooLong and is(cmd, "serve"))
+        if (e == error.NameTooLong and cmd == .serve)
             std.log.warn("no control socket: its path is too long for a socket; give --socket PATH", .{});
         break :blk null;
     };
@@ -98,8 +70,8 @@ pub fn main(init: std.process.Init) !void {
     };
     defer if (!no_store) db.close();
 
-    var c: cli.Cli = .{ .gpa = gpa, .io = io, .db = &db, .out = out, .args = args[i..], .control = control_path };
-    cli.run(&c) catch |e| {
+    var c: cli.Cli = .{ .gpa = gpa, .io = io, .db = &db, .out = out, .args = args[i + 1 ..], .control = control_path };
+    cli.run(&c, cmd) catch |e| {
         out.flush() catch {};
         if (e == error.Usage) usageExit(cmd);
         // Already reported where it happened.
@@ -108,8 +80,38 @@ pub fn main(init: std.process.Init) !void {
     };
 }
 
+/// Refuses, as a usage error, a command without the files it changes. Only
+/// `serve` keeps a part in memory (and says so); the CLI changes files.
+fn checkStore(cmd: cli.Command, loc: Db.Location) void {
+    if (loc.users == .stdin and cmd != .serve) {
+        std.debug.print("zsmbd: --users - works only with serve\n", .{});
+        usageExit(cmd);
+    }
+    const has_users = loc.users == .file;
+    switch (cmd) {
+        .user => if (!has_users) {
+            std.debug.print("zsmbd: give --users FILE\n", .{});
+            usageExit(cmd);
+        },
+        .share, .get, .set => if (loc.config == null) {
+            std.debug.print("zsmbd: give --config FILE\n", .{});
+            usageExit(cmd);
+        },
+        // The console changes both files, and only through them reaches `serve`.
+        .web => if (loc.config == null or !has_users) {
+            std.debug.print("zsmbd: give --config FILE and --users FILE\n", .{});
+            usageExit(cmd);
+        },
+        .serve => {
+            if (loc.config == null) std.log.info("no --config: settings and shares are in memory, so they end with this run", .{});
+            if (loc.users == .memory) std.log.info("no --users: users are in memory, so they end with this run", .{});
+        },
+        .hash, .help => {},
+    }
+}
+
 /// Prints the usage of `cmd` to stderr and exits with status 2.
-fn usageExit(cmd: []const u8) noreturn {
+fn usageExit(cmd: cli.Command) noreturn {
     var buf: [1024]u8 = undefined;
     const w = std.debug.lockStderr(&buf);
     cli.printUsage(&w.file_writer.interface, cmd) catch {};
@@ -117,7 +119,14 @@ fn usageExit(cmd: []const u8) noreturn {
     std.process.exit(2);
 }
 
+/// Prints all of the usage to stderr and exits with status 2.
+fn unknownExit() noreturn {
+    std.debug.print("{s}", .{usage});
+    std.process.exit(2);
+}
+
 test {
+    // Not serve.zig, which would pull in libsmbd's tests and fuzz targets.
     _ = @import("cli.zig");
     _ = @import("policy/auth.zig");
     _ = @import("policy/ephemeral.zig");

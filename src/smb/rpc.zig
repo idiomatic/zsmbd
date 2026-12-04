@@ -205,8 +205,7 @@ pub const Pipe = struct {
             }
             off += 24 + @as(usize, n_syn) * 20;
         }
-        b.set16(8, @intCast(b.len()));
-        try p.out.appendSlice(p.gpa, b.items());
+        try p.queue(&b);
     }
 
     fn respond(p: *Pipe, call_id: u32, ctx_id: u16, stub: []const u8) !void {
@@ -225,8 +224,7 @@ pub const Pipe = struct {
             try b.u8_(0); // cancel_count
             try b.u8_(0);
             try b.bytes(stub[off .. off + n]);
-            b.set16(8, @intCast(b.len()));
-            try p.out.appendSlice(p.gpa, b.items());
+            try p.queue(&b);
             off += n;
             if (off == stub.len) break;
         }
@@ -242,6 +240,11 @@ pub const Pipe = struct {
         try b.u8_(0);
         try b.u32_(code);
         try b.u32_(0);
+        try p.queue(&b);
+    }
+
+    /// Patch the PDU's frag_length and queue it for `read`.
+    fn queue(p: *Pipe, b: *Buf) !void {
         b.set16(8, @intCast(b.len()));
         try p.out.appendSlice(p.gpa, b.items());
     }
@@ -313,20 +316,16 @@ fn netrShareEnum(b: *Buf, stub: []const u8, shares: []const ShareEntry) !bool {
     if (n > 0) {
         try b.u32_(n); // array max_count
         var ref: u32 = 0x00020008;
-        for (shares) |_| {
+        // Each entry: the name's referent, then for level 1 the type and
+        // the comment's referent; the strings follow the array.
+        for (shares) |s| {
             try b.u32_(ref);
             ref += 4;
             if (level == 1) {
-                // type is filled below via second pass
-                try b.u32_(0);
+                try b.u32_(s.kind);
                 try b.u32_(ref);
                 ref += 4;
             }
-        }
-        // Patch types (kept separate so referent ids stay sequential).
-        if (level == 1) {
-            const arr = base + 24;
-            for (shares, 0..) |s, i| b.set32(arr + i * 12 + 4, s.kind);
         }
         for (shares) |s| {
             try putString(b, base, s.name);

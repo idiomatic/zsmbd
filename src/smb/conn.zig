@@ -16,7 +16,6 @@ const timed = @import("../shared/timed.zig");
 const TimedReader = timed.Reader;
 const TimedWriter = timed.Writer;
 const ntlm = @import("auth/ntlm.zig");
-const spnego = @import("auth/spnego.zig");
 const files = @import("files.zig");
 const handshake = @import("handshake.zig");
 const rpc = @import("rpc.zig");
@@ -30,6 +29,48 @@ const max_frame: usize = max_io_size + 64 * 1024;
 /// A compound's responses go out in one frame of at most 16 MiB, so once
 /// they reach this, the rest of the chain fails rather than buffering more.
 const max_chain_reply: usize = 0xFFFFFF - transform_size - max_frame;
+pub const transform_size = 52;
+/// Pending CHANGE_NOTIFYs a connection may hold; Explorer and Finder keep
+/// one per open window.
+const max_notifies = 1024;
+
+/// The ciphers zsmbd seals with, by their NEGOTIATE IDs.
+pub const Cipher = enum(u16) {
+    aes128_ccm = proto.Cipher.aes128_ccm,
+    aes128_gcm = proto.Cipher.aes128_gcm,
+};
+
+/// What NEGOTIATE settled, kept by the connection.
+pub const Negotiated = struct {
+    dialect: Dialect = .none,
+    /// Null when the client offered no cipher the server supports.
+    cipher: ?Cipher = null,
+    /// What the NEGOTIATE response promised, whatever later reloads say.
+    signing_required: bool = false,
+    /// SHA-512 over the NEGOTIATE request and response; each session
+    /// continues it through SESSION_SETUP.
+    preauth: [64]u8 = @splat(0),
+
+    pub const Dialect = enum {
+        /// Before NEGOTIATE.
+        none,
+        /// After an SMB1 upgrade, until the SMB2 NEGOTIATE.
+        wildcard,
+        smb311,
+    };
+};
+
+/// The key that signs a response, and whether it signs one whose request
+/// wasn't signed.
+pub const Signer = struct { key: [16]u8, always: bool };
+
+/// How a message sent on its own goes out: plain, signed with a key, or
+/// sealed with one.
+pub const Protection = union(enum) {
+    none,
+    sign: [16]u8,
+    seal: [16]u8,
+};
 
 pub const Session = struct {
     id: u64,
@@ -37,35 +78,46 @@ pub const Session = struct {
     auth: ?ntlm.Server = null,
     mech_types: []u8 = &.{},
     user: []u8 = &.{},
-    domain: []u8 = &.{},
-    workstation: []u8 = &.{},
     anonymous: bool = false,
-    session_key: [16]u8 = @splat(0),
+    /// What plain (unencrypted) requests need: a valid signature (`sign`),
+    /// or nothing at all, since they are refused (`seal`, after the same
+    /// signature check).
+    protect: enum { none, sign, seal } = .none,
     signing_key: [16]u8 = @splat(0),
     dec_key: [16]u8 = @splat(0),
     enc_key: [16]u8 = @splat(0),
-    sign: bool = false,
-    encrypt: bool = false,
     preauth: [64]u8 = @splat(0),
     trees: std.AutoHashMapUnmanaged(u32, *Tree) = .empty,
     next_tree_id: u32 = 1,
-    created_ms: i64,
 
     pub fn hasKey(s: *const Session) bool {
         return s.state == .valid and !s.anonymous;
+    }
+
+    /// What signs the session's responses: its key, on every response when
+    /// the session signs or seals, else on those to signed requests.
+    pub fn signer(s: *const Session) ?Signer {
+        if (!s.hasKey()) return null;
+        return .{ .key = s.signing_key, .always = s.protect != .none };
+    }
+
+    /// How a response sent on its own (a CHANGE_NOTIFY completion) goes
+    /// out; `sealed` says its request came encrypted.
+    pub fn protection(s: *const Session, sealed: bool) Protection {
+        if (sealed or s.protect == .seal) return .{ .seal = s.enc_key };
+        if (s.protect == .sign) return .{ .sign = s.signing_key };
+        return .none;
     }
 };
 
 pub const Tree = struct {
     id: u32,
-    session_id: u64,
     share: []u8,
     root: [:0]u8,
     /// The device of `root`; file IDs on other devices are hashed.
     dev: u64,
     ipc: bool,
     read_only: bool,
-    connected_ms: i64,
 
     pub fn maxAccess(t: *const Tree) u32 {
         return if (t.read_only or t.ipc) proto.Access.read_only_max else proto.Access.file_all;
@@ -90,7 +142,6 @@ pub const Open = struct {
     create_options: u32,
     delete_on_close: bool = false,
     position: u64 = 0,
-    opened_ms: i64,
     // Directory enumeration state.
     dir_names: ?[][]u8 = null,
     dir_pos: usize = 0,
@@ -99,13 +150,8 @@ pub const Open = struct {
     dir_any: bool = false,
     // Named pipe.
     pipe: ?*rpc.Pipe = null,
-    // Activity counters (monitor).
-    bytes_read: u64 = 0,
+    /// Bytes written through the handle, so its CLOSE notifies the directory.
     bytes_written: u64 = 0,
-
-    pub fn fileIdMatches(o: *const Open, persistent: u64) bool {
-        return o.persistent_id == persistent;
-    }
 };
 
 /// A pending CHANGE_NOTIFY request; everything needed to send the completion
@@ -119,10 +165,7 @@ pub const Notify = struct {
     dir_path: [:0]u8,
     watch_tree: bool,
     /// Copied from the session so another thread can sign or seal.
-    sign: bool,
-    signing_key: [16]u8,
-    encrypt: bool,
-    enc_key: [16]u8,
+    protection: Protection,
     /// Queued by the frame being answered, whose interim response is not
     /// yet written; a completion meanwhile waits in `done`.
     held: bool = false,
@@ -145,7 +188,7 @@ pub const Conn = struct {
     peer_len: u8 = 0,
     refs: std.atomic.Value(u32) = .init(1),
     closed: std.atomic.Value(bool) = .init(false),
-    neg: files.Negotiated = .{},
+    neg: Negotiated = .{},
     sessions: std.AutoHashMapUnmanaged(u64, *Session) = .empty,
     opens: files.Opens = .{},
     /// Serializes socket writes (this thread and notify completions).
@@ -169,12 +212,23 @@ pub const Conn = struct {
 
     pub fn unref(c: *Conn) void {
         if (c.refs.fetchSub(1, .acq_rel) != 1) return;
-        const io = c.srv.io;
-        c.stream.close(io);
-        for (c.notifies.items) |n| c.gpa.free(n.dir_path);
-        c.notifies.deinit(c.gpa);
-        for (c.outbox.items) |n| c.gpa.free(n.dir_path);
-        c.outbox.deinit(c.gpa);
+        c.stream.close(c.srv.io);
+        c.destroy();
+    }
+
+    /// Close the handles and forget the sessions and their trees.
+    fn release(c: *Conn) void {
+        files.closeEveryOpen(c);
+        var it = c.sessions.valueIterator();
+        while (it.next()) |s| freeSession(c.gpa, s.*);
+        c.sessions.deinit(c.gpa);
+        c.opens.map.deinit(c.gpa);
+    }
+
+    /// Free the notify queues and the connection itself.
+    fn destroy(c: *Conn) void {
+        freeNotifies(c.gpa, &c.notifies);
+        freeNotifies(c.gpa, &c.outbox);
         c.gpa.destroy(c);
     }
 
@@ -245,7 +299,7 @@ pub const Conn = struct {
                 break :blk c.outbox.orderedRemove(0);
             };
             defer c.gpa.free(n.dir_path);
-            c.sendAsync(n, n.done.?) catch {};
+            c.sendAsync(n) catch {};
         }
     }
 
@@ -279,41 +333,36 @@ pub const Conn = struct {
     /// Complete the matching notifies from this connection's own thread.
     fn finishNotifies(c: *Conn, m: Match, status: u32) void {
         var done: std.ArrayList(Notify) = .empty;
-        defer {
-            for (done.items) |n| c.gpa.free(n.dir_path);
-            done.deinit(c.gpa);
-        }
+        defer freeNotifies(c.gpa, &done);
         c.takeNotifies(m, status, &done);
-        for (done.items) |n| c.sendAsync(n, status) catch {};
+        for (done.items) |n| c.sendAsync(n) catch {};
     }
 
     /// Remove the matching notifies into `done`, with `status` in `done`;
     /// those held for their interim response are marked and stay.
     fn takeNotifies(c: *Conn, m: Match, status: u32, done: *std.ArrayList(Notify)) void {
-        {
-            c.notify_mutex.lockUncancelable(c.srv.io);
-            defer c.notify_mutex.unlock(c.srv.io);
-            var i: usize = 0;
-            while (i < c.notifies.items.len) {
-                const n = &c.notifies.items[i];
-                const hit = n.done == null and switch (m) {
-                    .handle => |v| n.volatile_id == v,
-                    .cancel => |k| k.id == (if (k.is_async) n.async_id else n.msg_id) and (k.sealed or !n.encrypt),
-                    // Any spelling of the directory: at worst a watcher of
-                    // another directory, on a case-sensitive file system,
-                    // re-lists for nothing.
-                    .path => |p| vfs.eqlFold(n.dir_path, p) or (n.watch_tree and vfs.underFold(p, n.dir_path)),
-                };
-                if (hit and n.held) {
-                    n.done = status;
-                    i += 1;
-                } else if (hit) {
-                    var x = n.*;
-                    x.done = status;
-                    done.append(c.gpa, x) catch break;
-                    _ = c.notifies.swapRemove(i);
-                } else i += 1;
-            }
+        c.notify_mutex.lockUncancelable(c.srv.io);
+        defer c.notify_mutex.unlock(c.srv.io);
+        var i: usize = 0;
+        while (i < c.notifies.items.len) {
+            const n = &c.notifies.items[i];
+            const hit = n.done == null and switch (m) {
+                .handle => |v| n.volatile_id == v,
+                .cancel => |k| k.id == (if (k.is_async) n.async_id else n.msg_id) and (k.sealed or n.protection != .seal),
+                // Any spelling of the directory: at worst a watcher of
+                // another directory, on a case-sensitive file system,
+                // re-lists for nothing.
+                .path => |p| vfs.eqlFold(n.dir_path, p) or (n.watch_tree and vfs.underFold(p, n.dir_path)),
+            };
+            if (hit and n.held) {
+                n.done = status;
+                i += 1;
+            } else if (hit) {
+                var x = n.*;
+                x.done = status;
+                done.append(c.gpa, x) catch break;
+                _ = c.notifies.swapRemove(i);
+            } else i += 1;
         }
     }
 
@@ -321,10 +370,7 @@ pub const Conn = struct {
     /// completions that came meanwhile, so none overtakes its interim.
     pub fn releaseNotifies(c: *Conn) void {
         var done: std.ArrayList(Notify) = .empty;
-        defer {
-            for (done.items) |n| c.gpa.free(n.dir_path);
-            done.deinit(c.gpa);
-        }
+        defer freeNotifies(c.gpa, &done);
         {
             c.notify_mutex.lockUncancelable(c.srv.io);
             defer c.notify_mutex.unlock(c.srv.io);
@@ -341,17 +387,18 @@ pub const Conn = struct {
                 } else i += 1;
             }
         }
-        for (done.items) |n| c.sendAsync(n, n.done.?) catch {};
+        for (done.items) |n| c.sendAsync(n) catch {};
     }
 
-    /// Send the final response of an asynchronous CHANGE_NOTIFY.
-    fn sendAsync(c: *Conn, n: Notify, status: u32) !void {
+    /// Send the final response of an asynchronous CHANGE_NOTIFY, with the
+    /// status in its `done`.
+    fn sendAsync(c: *Conn, n: Notify) !void {
         var b = Buf.init(c.gpa);
         defer b.deinit();
         try b.bytes(&proto.protocol_id);
         try b.u16_(64); // StructureSize
         try b.u16_(0); // CreditCharge
-        try b.u32_(status);
+        try b.u32_(n.done.?);
         try b.u16_(@backingInt(Command.change_notify));
         try b.u16_(0); // CreditResponse: credits were granted with the interim
         try b.u32_(proto.Flags.server_to_redir | proto.Flags.async_command);
@@ -361,31 +408,31 @@ pub const Conn = struct {
         try b.u64_(n.session_id);
         try b.zeros(16); // Signature
         try files.notifyBody(&b);
-        try c.writeMessage(b.items(), n.session_id, n.sign and !n.encrypt, n.signing_key, if (n.encrypt) n.enc_key else null);
-    }
-
-    /// Sign `msg` in place (when `sign`), seal it (when `enc_key` is set),
-    /// frame it, and write it to the socket.
-    pub fn writeMessage(c: *Conn, msg: []u8, session_id: u64, sign: bool, signing_key: [16]u8, enc_key: ?[16]u8) !void {
-        if (sign) signMessage(msg, signing_key);
-        try c.writeFrame(msg, session_id, enc_key);
+        switch (n.protection) {
+            .none => try c.writeFrame(b.items(), null),
+            .sign => |key| {
+                signMessage(b.items(), key);
+                try c.writeFrame(b.items(), null);
+            },
+            .seal => |key| try c.writeFrame(b.items(), .{ .session_id = n.session_id, .key = key }),
+        }
     }
 
     /// Seal `msg` (one message or a whole compound chain, already signed)
-    /// when `enc_key` is set, frame it, and write it to the socket.
-    pub fn writeFrame(c: *Conn, msg: []const u8, session_id: u64, enc_key: ?[16]u8) !void {
+    /// when `sealing` is set, frame it, and write it to the socket.
+    pub fn writeFrame(c: *Conn, msg: []const u8, sealing: ?Seal) !void {
         const io = c.srv.io;
         var frame: [4]u8 = undefined;
         var th: [transform_size]u8 = undefined;
         var sealed: []u8 = &.{};
         defer c.gpa.free(sealed);
         var body: []const u8 = msg;
-        if (enc_key) |key| {
+        if (sealing) |s| {
             sealed = try c.gpa.alloc(u8, msg.len);
-            seal(io, c.neg.cipher, key, session_id, msg, &th, sealed);
+            seal(io, c.neg.cipher.?, s.key, s.session_id, msg, &th, sealed);
             body = sealed;
         }
-        const total = body.len + (if (enc_key != null) th.len else 0);
+        const total = body.len + (if (sealing != null) th.len else 0);
         if (total > 0xFFFFFF) return error.MessageTooLarge;
         std.mem.writeInt(u32, &frame, @intCast(total), .big);
         c.write_mutex.lockUncancelable(io);
@@ -395,49 +442,50 @@ pub const Conn = struct {
         // A client that won't take a write in time is dropped: its socket
         // is shut down, which ends its own task's read.
         errdefer c.stream.shutdown(io, .both) catch {};
-        errdefer if (w.err) |e| if (e == error.Timeout) c.srv.log(c.id, "smb", "dropped: a write timed out", .{});
+        errdefer if (w.err) |e| if (e == error.Timeout) c.srv.log(c.id, .smb, "dropped: a write timed out", .{});
         try w.interface.writeAll(&frame);
-        if (enc_key != null) try w.interface.writeAll(&th);
+        if (sealing != null) try w.interface.writeAll(&th);
         try w.interface.writeAll(body);
         try w.interface.flush();
         _ = c.srv.stats.bytes_out.fetchAdd(total + 4, .monotonic);
     }
 };
 
-pub const transform_size = 52;
-
-/// Pending CHANGE_NOTIFYs a connection may hold; Explorer and Finder keep
-/// one per open window.
-const max_notifies = 1024;
+fn freeNotifies(gpa: Allocator, list: *std.ArrayList(Notify)) void {
+    for (list.items) |n| gpa.free(n.dir_path);
+    list.deinit(gpa);
+}
 
 /// Encrypt `msg` into `sealed` (the same length) and fill the transform
 /// header `th`, with a fresh random nonce (MS-SMB2 3.1.4.3).
-pub fn seal(io: Io, cipher: u16, key: [16]u8, session_id: u64, msg: []const u8, th: *[transform_size]u8, sealed: []u8) void {
+pub fn seal(io: Io, cipher: Cipher, key: [16]u8, session_id: u64, msg: []const u8, th: *[transform_size]u8, sealed: []u8) void {
     @memcpy(th[0..4], &proto.transform_id);
     @memset(th[20..36], 0);
-    const gcm = cipher == proto.Cipher.aes128_gcm;
-    io.random(th[20..][0..if (gcm) 12 else crypto.ccm_nonce_len]);
+    io.random(th[20..][0..switch (cipher) {
+        .aes128_gcm => crypto.gcm_nonce_len,
+        .aes128_ccm => crypto.ccm_nonce_len,
+    }]);
     wire.put32(th, 36, @intCast(msg.len));
     wire.put16(th, 40, 0);
     wire.put16(th, 42, 1); // Encrypted
     wire.put64(th, 44, session_id);
     var tag: [16]u8 = undefined;
-    if (gcm)
-        crypto.gcmEncrypt(sealed, &tag, msg, th[20..52], th[20..][0..crypto.gcm_nonce_len], key)
-    else
-        crypto.ccmEncrypt(sealed, &tag, msg, th[20..52], th[20..][0..crypto.ccm_nonce_len], key);
+    switch (cipher) {
+        .aes128_gcm => crypto.gcmEncrypt(sealed, &tag, msg, th[20..52], th[20..][0..crypto.gcm_nonce_len], key),
+        .aes128_ccm => crypto.ccmEncrypt(sealed, &tag, msg, th[20..52], th[20..][0..crypto.ccm_nonce_len], key),
+    }
     @memcpy(th[4..20], &tag);
 }
 
 /// Decrypt and authenticate the payload of a transform frame whose header
 /// has been checked into `plain` (`frame.len - transform_size` bytes).
-pub fn unseal(cipher: u16, key: [16]u8, frame: []const u8, plain: []u8) error{AuthenticationFailed}!void {
+pub fn unseal(cipher: Cipher, key: [16]u8, frame: []const u8, plain: []u8) error{AuthenticationFailed}!void {
     const th = frame[0..transform_size];
     const tag = th[4..20].*;
-    if (cipher == proto.Cipher.aes128_gcm)
-        try crypto.gcmDecrypt(plain, frame[transform_size..], tag, th[20..52], th[20..][0..crypto.gcm_nonce_len], key)
-    else
-        try crypto.ccmDecrypt(plain, frame[transform_size..], tag, th[20..52], th[20..][0..crypto.ccm_nonce_len], key);
+    switch (cipher) {
+        .aes128_gcm => try crypto.gcmDecrypt(plain, frame[transform_size..], tag, th[20..52], th[20..][0..crypto.gcm_nonce_len], key),
+        .aes128_ccm => try crypto.ccmDecrypt(plain, frame[transform_size..], tag, th[20..52], th[20..][0..crypto.ccm_nonce_len], key),
+    }
 }
 
 /// Sign one message in place with AES-CMAC and set the signed flag.
@@ -576,8 +624,6 @@ pub fn requiredCharge(cmd: Command, b: []const u8) u64 {
 
 // ---------------------------------------------------------------- request loop
 
-/// Run the connection until the client leaves or breaks the protocol, then
-/// release everything it holds, including the caller's reference.
 /// Whether the client may sit idle between frames: it has signed in, or
 /// reached a share (a guest). Before that, each frame must come within
 /// `Server.io_timeout`, so sockets that never sign in don't hold the server's
@@ -593,6 +639,8 @@ fn mayIdle(c: *Conn) bool {
     return false;
 }
 
+/// Run the connection until the client leaves or breaks the protocol, then
+/// release everything it holds, including the caller's reference.
 pub fn serve(c: *Conn) void {
     defer shutdown(c);
     const io = c.srv.io;
@@ -603,28 +651,25 @@ pub fn serve(c: *Conn) void {
     while (true) {
         r.timeout = if (mayIdle(c)) .none else .{ .duration = c.srv.io_timeout };
         const n = readFrameLen(&r.interface) catch |e| {
-            if (e != error.EndOfStream) c.srv.log(c.id, "smb", "dropped while reading: {s}", .{r.errName(e)});
+            if (e != error.EndOfStream) c.srv.log(c.id, .smb, "dropped while reading: {s}", .{r.errName(e)});
             return;
         };
         r.timeout = .{ .duration = c.srv.io_timeout };
         const frame = readFrameBody(&r.interface, c.gpa, n) catch |e| {
-            if (e != error.EndOfStream) c.srv.log(c.id, "smb", "dropped while reading: {s}", .{r.errName(e)});
+            if (e != error.EndOfStream) c.srv.log(c.id, .smb, "dropped while reading: {s}", .{r.errName(e)});
             return;
         };
         defer c.gpa.free(frame);
         _ = c.srv.stats.bytes_in.fetchAdd(frame.len + 4, .monotonic);
         out.clear();
         const reply = handleFrame(c, frame, &out) catch |e| {
-            c.srv.log(c.id, "smb", "dropped: {s}", .{@errorName(e)});
+            c.srv.log(c.id, .smb, "dropped: {s}", .{@errorName(e)});
             return;
         };
-        if (out.len() > 0) {
-            const sid = if (reply.seal) |x| x.session_id else 0;
-            c.writeFrame(out.items(), sid, if (reply.seal) |x| x.key else null) catch |e| {
-                c.srv.log(c.id, "smb", "dropped while writing: {s}", .{@errorName(e)});
-                return;
-            };
-        }
+        if (out.len() > 0) c.writeFrame(out.items(), reply.seal) catch |e| {
+            c.srv.log(c.id, .smb, "dropped while writing: {s}", .{@errorName(e)});
+            return;
+        };
         c.releaseNotifies();
         if (!reply.keep) return;
     }
@@ -645,17 +690,17 @@ pub const Seal = struct { session_id: u64, key: [16]u8 };
 pub fn handleFrame(c: *Conn, frame: []const u8, out: *Buf) !Reply {
     if (frame.len < 4) return error.Malformed;
     if (std.mem.eql(u8, frame[0..4], &proto.transform_id)) {
-        if (c.neg.dialect != proto.Dialect.smb311) return error.NotNegotiated;
+        if (c.neg.dialect != .smb311) return error.NotNegotiated;
         const s = try transformSession(c, frame);
         const plain = try c.gpa.alloc(u8, frame.len - transform_size);
         defer c.gpa.free(plain);
-        unseal(c.neg.cipher, s.dec_key, frame, plain) catch return error.DecryptionFailed;
+        unseal(c.neg.cipher.?, s.dec_key, frame, plain) catch return error.DecryptionFailed;
         const sealed: Seal = .{ .session_id = s.id, .key = s.enc_key };
         return .{ .keep = try walkChain(c, plain, out, s.id), .seal = sealed };
     }
     if (std.mem.eql(u8, frame[0..4], &proto.smb1_id)) {
         // Only as the first frame, and only to upgrade to SMB2.
-        if (c.neg.dialect != 0 or !smb1OffersSmb2(frame)) return error.Smb1;
+        if (c.neg.dialect != .none or !smb1OffersSmb2(frame)) return error.Smb1;
         try handshake.wildcardResponse(c, out);
         return .{ .keep = true };
     }
@@ -668,7 +713,7 @@ fn transformSession(c: *Conn, frame: []const u8) !*Session {
     if (frame.len < transform_size + hdr) return error.Malformed;
     if (wire.get32(frame, 36) != frame.len - transform_size) return error.Malformed;
     if (wire.get16(frame, 42) != 1) return error.Malformed; // Encrypted
-    if (c.neg.cipher == 0) return error.NoCipher;
+    if (c.neg.cipher == null) return error.NoCipher;
     const s = c.sessions.get(wire.get64(frame, 44)) orelse return error.UnknownSession;
     if (!s.hasKey()) return error.UnknownSession;
     return s;
@@ -683,22 +728,23 @@ const Chain = struct {
     tree: ?*Tree = null,
     fid: ?files.FileId = null,
     status: u32 = Status.success,
+
+    fn signer(ch: *const Chain) ?Signer {
+        return if (ch.session) |s| s.signer() else null;
+    }
 };
 
 /// A response in `out`, signed with `key` once the chain is complete.
 const Span = struct { start: usize, len: usize, key: ?[16]u8 };
 
+/// The outcome of one request of a chain.
 const Result = struct {
     status: u32,
-    /// The session whose key signs the response.
-    session: ?*Session = null,
-    /// Sign even though the session alone would not: the final
-    /// SESSION_SETUP, or (with `key`) a signing session that is gone.
-    sign: bool = false,
-    /// The signing key of a session that is gone (LOGOFF).
-    key: ?[16]u8 = null,
-    /// The session whose preauth hash takes the finished response.
-    preauth: ?*Session = null,
+    /// What signs the response; a copy, since the request may have ended
+    /// the session (LOGOFF).
+    signer: ?Signer = null,
+    /// The preauthentication hash that takes the finished response.
+    preauth: ?*[64]u8 = null,
     notify: ?Notify = null,
     disconnect: bool = false,
 };
@@ -729,65 +775,84 @@ fn walkChain(c: *Conn, frame: []const u8, out: *Buf, enc_sid: ?u64) !bool {
             cancel(c, msg, chain.encrypted);
             continue;
         }
-        // NEGOTIATE comes first, alone in its frame, and only once.
-        const negotiated = c.neg.dialect == proto.Dialect.smb311;
-        if (cmd == .negotiate) {
-            if (negotiated) return error.Renegotiate;
-            if (msg.len != frame.len) return error.Malformed;
-        } else if (!negotiated) return error.NotNegotiated;
-        if (!c.credits.consume(wire.get64(msg, 24), wire.get16(msg, 6))) return error.BadMessageId;
-        const granted = c.credits.grant(wire.get16(msg, 14)); // CreditRequest
+        const granted = try admit(c, cmd, msg, msg.len == frame.len);
 
         one.clear();
         try responseHeader(&one, msg, granted);
-        var res = if (out.len() >= max_chain_reply)
-            Result{ .status = Status.insufficient_resources, .session = chain.session }
-        else if (cmd == .negotiate) blk: {
-            const n = try handshake.negotiate(c, msg, &one);
-            break :blk Result{ .status = n.status, .disconnect = n.disconnect };
-        } else handle(c, cmd, msg, &chain, &one) catch |e| Result{ .status = vfs.status(e), .session = chain.session };
-        if (res.notify) |n| {
-            if (c.queueNotify(n)) |async_id| {
-                wire.put32(one.items(), 16, wire.get32(one.items(), 16) | proto.Flags.async_command);
-                wire.put64(one.items(), 32, async_id);
-            } else |_| {
-                c.gpa.free(n.dir_path);
-                res.status = Status.insufficient_resources;
-                one.list.shrinkRetainingCapacity(hdr);
-            }
-        }
+        var res = try answer(c, cmd, msg, &chain, &one, out.len());
+        pend(c, &res, &one);
         if (res.status != Status.success and res.status != Status.pending and one.len() == hdr) try files.errorBody(&one);
         wire.put32(one.items(), 8, res.status);
-        if (cmd == .negotiate and res.status == Status.success) handshake.hashResponse(c, one.items());
-        if (res.preauth) |s| handshake.hashInto(&s.preauth, one.items());
+        if (res.preauth) |h| crypto.preauthExtend(h, one.items());
         chain.status = res.status;
         chain.first = false;
         if (res.disconnect) {
             keep = false;
-            c.srv.log(c.id, "smb", "closing after {s}: {s}", .{ std.enums.tagName(Command, cmd) orelse "unknown", Status.name(res.status) });
+            c.srv.log(c.id, .smb, "closing after {s}: {s}", .{ std.enums.tagName(Command, cmd) orelse "unknown", Status.name(res.status) });
         }
 
         try out.alignTo(8);
         // A sealed chain is authenticated by the cipher, not signed. A
         // signed request gets a signed reply (MS-SMB2 3.3.4.1.1).
         const signed_req = flags & proto.Flags.signed != 0;
-        const avail: ?[16]u8 = res.key orelse if (res.session) |s| (if (s.hasKey()) s.signing_key else null) else null;
-        const signs = res.sign or signed_req or (if (res.session) |s| s.sign else false);
-        const key: ?[16]u8 = if (!chain.encrypted and signs) avail else null;
+        const key: ?[16]u8 = if (chain.encrypted) null else if (res.signer) |sg| (if (sg.always or signed_req) sg.key else null) else null;
         try spans.append(c.gpa, .{ .start = out.len(), .len = one.len(), .key = key });
         try out.bytes(one.items());
         if (!keep) break;
     }
-    // Link the responses, padding each but the last to 8 bytes, then sign.
-    const all = out.items();
-    for (spans.items, 0..) |*sp, i| {
-        if (i + 1 < spans.items.len) {
-            sp.len = spans.items[i + 1].start - sp.start;
+    linkAndSign(out.items(), spans.items);
+    return keep;
+}
+
+/// Check a request's place on the connection (NEGOTIATE comes first, alone
+/// in its frame, and only once) and spend its credits. Returns the credits
+/// granted.
+fn admit(c: *Conn, cmd: Command, msg: []const u8, alone: bool) !u16 {
+    const negotiated = c.neg.dialect == .smb311;
+    if (cmd == .negotiate) {
+        if (negotiated) return error.Renegotiate;
+        if (!alone) return error.Malformed;
+    } else if (!negotiated) return error.NotNegotiated;
+    if (!c.credits.consume(wire.get64(msg, 24), wire.get16(msg, 6))) return error.BadMessageId;
+    return c.credits.grant(wire.get16(msg, 14)); // CreditRequest
+}
+
+/// Answer one request into `one`, past its header; `sent` counts the
+/// chain's responses so far. Failures of the request become its status.
+fn answer(c: *Conn, cmd: Command, msg: []const u8, chain: *Chain, one: *Buf, sent: usize) !Result {
+    if (sent >= max_chain_reply) return .{ .status = Status.insufficient_resources, .signer = chain.signer() };
+    if (cmd == .negotiate) {
+        const n = try handshake.negotiate(c, msg, one);
+        const ok = n.status == Status.success;
+        return .{ .status = n.status, .disconnect = n.disconnect, .preauth = if (ok) &c.neg.preauth else null };
+    }
+    return handle(c, cmd, msg, chain, one) catch |e| .{ .status = vfs.status(e), .signer = chain.signer() };
+}
+
+/// Queue the CHANGE_NOTIFY a request left pending, and mark its interim
+/// response async; one that can't be queued fails the request.
+fn pend(c: *Conn, res: *Result, one: *Buf) void {
+    const n = res.notify orelse return;
+    if (c.queueNotify(n)) |async_id| {
+        wire.put32(one.items(), 16, wire.get32(one.items(), 16) | proto.Flags.async_command);
+        wire.put64(one.items(), 32, async_id);
+    } else |_| {
+        c.gpa.free(n.dir_path);
+        res.status = Status.insufficient_resources;
+        one.list.shrinkRetainingCapacity(hdr);
+    }
+}
+
+/// Link a chain's responses in `all`, padding each but the last to 8 bytes,
+/// then sign those with a key.
+fn linkAndSign(all: []u8, spans: []Span) void {
+    for (spans, 0..) |*sp, i| {
+        if (i + 1 < spans.len) {
+            sp.len = spans[i + 1].start - sp.start;
             wire.put32(all, sp.start + 20, @intCast(sp.len));
         }
     }
-    for (spans.items) |sp| if (sp.key) |k| signMessage(all[sp.start..][0..sp.len], k);
-    return keep;
+    for (spans) |sp| if (sp.key) |k| signMessage(all[sp.start..][0..sp.len], k);
 }
 
 /// A response header for `req`: same command, message ID, tree, and session.
@@ -805,6 +870,12 @@ fn responseHeader(out: *Buf, req: []const u8, credits: u16) !void {
     try out.zeros(16); // Signature
 }
 
+/// The 4-byte body of ECHO, LOGOFF, and TREE_DISCONNECT responses.
+fn emptyBody(out: *Buf) !void {
+    try out.u16_(4);
+    try out.u16_(0);
+}
+
 /// Whether `msg` (one message of a chain, through its padding) carries the
 /// session's AES-CMAC signature (MS-SMB2 3.1.5.1). Sessions without a key
 /// (anonymous, or still in SESSION_SETUP) never verify.
@@ -814,6 +885,8 @@ fn signatureValid(s: *const Session, msg: []const u8) bool {
     return std.crypto.timing_safe.eql([16]u8, sig, msg[48..64].*);
 }
 
+/// One request other than NEGOTIATE and CANCEL: the chain's rules, then the
+/// session's.
 fn handle(c: *Conn, cmd: Command, msg: []const u8, chain: *Chain, out: *Buf) !Result {
     const related = wire.get32(msg, 16) & proto.Flags.related_operations != 0;
     if (related and chain.first) return .{ .status = Status.invalid_parameter };
@@ -826,64 +899,70 @@ fn handle(c: *Conn, cmd: Command, msg: []const u8, chain: *Chain, out: *Buf) !Re
 
     switch (cmd) {
         .echo => {
-            try out.u16_(4);
-            try out.u16_(0);
+            try emptyBody(out);
             return .{ .status = Status.success };
         },
         .session_setup => {
             const o = try handshake.sessionSetup(c, msg, chain.first and wire.get32(msg, 20) == 0, out);
-            return .{ .status = o.status, .session = o.session, .sign = o.sign, .preauth = if (o.hash) o.session else null };
+            return .{ .status = o.status, .signer = o.signer, .preauth = o.preauth };
         },
         else => {},
     }
 
-    const s = if (related) chain.session orelse return .{ .status = Status.invalid_parameter } else c.sessions.get(wire.get64(msg, 40)) orelse
-        return .{ .status = Status.user_session_deleted };
+    const s = (if (related) chain.session else c.sessions.get(wire.get64(msg, 40))) orelse
+        return .{ .status = if (related) Status.invalid_parameter else Status.user_session_deleted };
     chain.session = s;
     if (s.state != .valid) return .{ .status = Status.user_session_deleted };
-    const flagged = wire.get32(msg, 16) & proto.Flags.signed != 0;
-    if (!chain.encrypted and (s.sign or flagged) and !signatureValid(s, msg)) return .{ .status = Status.access_denied };
-    if (s.encrypt and !chain.encrypted) return .{ .status = Status.access_denied, .session = s };
+    if (!chain.encrypted) {
+        const flagged = wire.get32(msg, 16) & proto.Flags.signed != 0;
+        if ((s.protect != .none or flagged) and !signatureValid(s, msg)) return .{ .status = Status.access_denied };
+        if (s.protect == .seal) return .{ .status = Status.access_denied, .signer = s.signer() };
+    }
+    // Taken before the request runs: LOGOFF frees the session.
+    const signer = s.signer();
+    var r = try onSession(c, cmd, msg, related, s, chain, out);
+    r.signer = signer;
+    return r;
+}
 
-    if (cmd == .logoff) {
-        // The body is written first, so a failure still finds the session.
-        try out.u16_(4);
-        try out.u16_(0);
-        const key = s.signing_key;
-        const signs = s.sign;
-        logoff(c, s);
-        // Its trees and handles are gone too; a related request after this
-        // must not reach them.
-        chain.session = null;
-        chain.tree = null;
-        chain.fid = null;
-        return .{ .status = Status.success, .key = key, .sign = signs };
+/// A request on valid session `s`, which it may end (LOGOFF).
+fn onSession(c: *Conn, cmd: Command, msg: []const u8, related: bool, s: *Session, chain: *Chain, out: *Buf) !Result {
+    switch (cmd) {
+        .logoff => {
+            // The body is written first, so a failure still finds the session.
+            try emptyBody(out);
+            logoff(c, s);
+            // Its trees and handles are gone too; a related request after
+            // this must not reach them.
+            chain.session = null;
+            chain.tree = null;
+            chain.fid = null;
+            return .{ .status = Status.success };
+        },
+        .tree_connect => {
+            const r = try handshake.treeConnect(c, s, msg, out);
+            if (r.tree) |t| chain.tree = t;
+            return .{ .status = r.status };
+        },
+        else => {},
     }
 
-    if (cmd == .tree_connect) {
-        const r = try handshake.treeConnect(c, s, msg, out);
-        if (r.tree) |t| chain.tree = t;
-        return .{ .status = r.status, .session = s };
-    }
-
-    const t = if (related) chain.tree orelse return .{ .status = Status.invalid_parameter, .session = s } else s.trees.get(wire.get32(msg, 36)) orelse
-        return .{ .status = Status.network_name_deleted, .session = s };
+    const t = (if (related) chain.tree else s.trees.get(wire.get32(msg, 36))) orelse
+        return .{ .status = if (related) Status.invalid_parameter else Status.network_name_deleted };
     chain.tree = t;
-
     if (cmd == .tree_disconnect) {
         disconnectTree(c, s, t);
         chain.tree = null;
-        try out.u16_(4);
-        try out.u16_(0);
-        return .{ .status = Status.success, .session = s };
+        try emptyBody(out);
+        return .{ .status = Status.success };
     }
-    if (!files.handles(cmd)) return .{ .status = Status.not_supported, .session = s };
+    if (!files.handles(cmd)) return .{ .status = Status.not_supported };
 
     var ctx: files.Ctx = .{ .conn = c, .session = s, .tree = t, .related = if (related) chain.fid else null, .encrypted = chain.encrypted };
     const r = files.dispatch(&ctx, cmd, msg, out);
     // A failed CREATE leaves no handle for the requests after it.
     if (cmd == .create) chain.fid = r.fid;
-    return .{ .status = r.status, .session = s, .notify = r.notify, .disconnect = r.disconnect };
+    return .{ .status = r.status, .notify = r.notify, .disconnect = r.disconnect };
 }
 
 /// CANCEL: complete the matching pending CHANGE_NOTIFY with STATUS_CANCELLED.
@@ -899,7 +978,7 @@ fn cancel(c: *Conn, msg: []const u8, encrypted: bool) void {
             const s = named orelse return;
             if (!signatureValid(s, msg)) return;
         }
-        if (named) |s| if (s.encrypt) return;
+        if (named) |s| if (s.protect == .seal) return;
     }
     const is_async = flags & proto.Flags.async_command != 0;
     c.finishNotifies(.{ .cancel = .{
@@ -911,7 +990,7 @@ fn cancel(c: *Conn, msg: []const u8, encrypted: bool) void {
 
 /// LOGOFF: close the session's handles and trees, then forget it.
 pub fn logoff(c: *Conn, s: *Session) void {
-    files.closeAll(c, s.id, null);
+    files.closeSessionOpens(c, s.id);
     c.srv.unwatchSession(c.id, s.id);
     _ = c.sessions.remove(s.id);
     freeSession(c.gpa, s);
@@ -919,7 +998,7 @@ pub fn logoff(c: *Conn, s: *Session) void {
 
 /// TREE_DISCONNECT: close the tree's handles, then forget it.
 pub fn disconnectTree(c: *Conn, s: *Session, t: *Tree) void {
-    files.closeAll(c, s.id, t);
+    files.closeTreeOpens(c, t);
     c.srv.unwatchTree(c.id, s.id, t.id);
     _ = s.trees.remove(t.id);
     freeTree(c.gpa, t);
@@ -938,9 +1017,6 @@ fn freeSession(gpa: Allocator, s: *Session) void {
     if (s.auth) |*a| a.deinit();
     gpa.free(s.mech_types);
     gpa.free(s.user);
-    gpa.free(s.domain);
-    gpa.free(s.workstation);
-    std.crypto.secureZero(u8, &s.session_key);
     std.crypto.secureZero(u8, &s.signing_key);
     std.crypto.secureZero(u8, &s.dec_key);
     std.crypto.secureZero(u8, &s.enc_key);
@@ -950,11 +1026,7 @@ fn freeSession(gpa: Allocator, s: *Session) void {
 /// Release everything the connection holds and drop the loop's reference.
 fn shutdown(c: *Conn) void {
     c.closed.store(true, .release);
-    files.closeAll(c, null, null);
-    var it = c.sessions.valueIterator();
-    while (it.next()) |s| freeSession(c.gpa, s.*);
-    c.sessions.deinit(c.gpa);
-    c.opens.map.deinit(c.gpa);
+    c.release();
     c.srv.removeConn(c);
     c.unref();
 }
@@ -1080,22 +1152,12 @@ pub const TestConn = struct {
         t.srv.logon_delay = .zero;
         t.conn = try gpa.create(Conn);
         t.conn.* = .{ .gpa = gpa, .srv = &t.srv, .id = 1, .stream = undefined };
-        t.conn.neg.dialect = proto.Dialect.smb311;
+        t.conn.neg.dialect = .smb311;
     }
 
     pub fn deinit(t: *TestConn) void {
-        const gpa = testing.allocator;
-        const c = t.conn;
-        files.closeAll(c, null, null);
-        var it = c.sessions.valueIterator();
-        while (it.next()) |s| freeSession(gpa, s.*);
-        c.sessions.deinit(gpa);
-        c.opens.map.deinit(gpa);
-        for (c.notifies.items) |n| gpa.free(n.dir_path);
-        c.notifies.deinit(gpa);
-        for (c.outbox.items) |n| gpa.free(n.dir_path);
-        c.outbox.deinit(gpa);
-        gpa.destroy(c);
+        t.conn.release();
+        t.conn.destroy();
         t.srv.deinit();
         t.host.deinit();
     }
@@ -1105,7 +1167,7 @@ pub const TestConn = struct {
     pub fn dropSessions(t: *TestConn) void {
         const gpa = testing.allocator;
         const c = t.conn;
-        files.closeAll(c, null, null);
+        files.closeEveryOpen(c);
         while (true) {
             var it = c.sessions.valueIterator();
             const s = it.next() orelse break;
@@ -1118,21 +1180,20 @@ pub const TestConn = struct {
         t.srv.nodes.clearAndFree(gpa);
     }
 
-    /// A valid, unsigned session 7 with tree 3 on `IPC$`.
-    pub fn addSession(t: *TestConn, sign: bool) !*Session {
+    /// A valid session 7, neither signing nor sealing, with tree 3 on
+    /// `IPC$`.
+    pub fn addSession(t: *TestConn) !*Session {
         const gpa = testing.allocator;
         const s = try gpa.create(Session);
-        s.* = .{ .id = 7, .state = .valid, .sign = sign, .created_ms = 0 };
+        s.* = .{ .id = 7, .state = .valid };
         const tree = try gpa.create(Tree);
         tree.* = .{
             .id = 3,
-            .session_id = 7,
             .share = try gpa.dupe(u8, "IPC$"),
             .root = try gpa.dupeSentinel(u8, "/", 0),
             .dev = 0,
             .ipc = true,
             .read_only = true,
-            .connected_ms = 0,
         };
         try s.trees.put(gpa, 3, tree);
         try t.conn.sessions.put(gpa, 7, s);
@@ -1185,7 +1246,8 @@ test "sessions, trees, logoff, and the signature check" {
     try testing.expectEqual(Status.user_session_deleted, statusAt(&out, 0));
 
     // A signing session refuses unsigned and wrongly signed requests.
-    const s = try t.addSession(true);
+    const s = try t.addSession();
+    s.protect = .sign;
     s.signing_key = @splat(0x5A);
     out.clear();
     testHeader(&m, .tree_disconnect, 1, 0, 0);
@@ -1228,7 +1290,7 @@ test "sessions, trees, logoff, and the signature check" {
     try testing.expectEqual(Status.access_denied, statusAt(&out, 0));
     s.anonymous = false;
 
-    s.sign = false;
+    s.protect = .none;
     out.clear();
     testHeader(&m, .tree_disconnect, 6, 0, 0);
     wire.put64(&m, 40, 7);
@@ -1267,7 +1329,7 @@ test "related requests inherit the session and stop after a failure" {
     var t: TestConn = undefined;
     try t.init();
     defer t.deinit();
-    _ = try t.addSession(false);
+    _ = try t.addSession();
     var out = Buf.init(testing.allocator);
     defer out.deinit();
     // A related first request is invalid.
@@ -1310,7 +1372,7 @@ test "a related CLOSE after a failure still closes the handle" {
     var t: TestConn = undefined;
     try t.init();
     defer t.deinit();
-    _ = try t.addSession(false);
+    _ = try t.addSession();
     t.conn.credits.high = 8;
     const gpa = testing.allocator;
     var create: Buf = .init(gpa);
@@ -1380,13 +1442,13 @@ test "a related CLOSE after a failure still closes the handle" {
 /// Point tree 3 of a new session 7 at `tmp`.
 fn testShare(t: *TestConn, tmp: *testing.TmpDir) !void {
     const gpa = testing.allocator;
-    const s = try t.addSession(false);
+    const s = try t.addSession();
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const n = try tmp.dir.realPath(testing.io, &buf);
     const root = try gpa.dupeSentinel(u8, buf[0..n], 0);
     errdefer gpa.free(root);
     const tree = try gpa.create(Tree);
-    tree.* = .{ .id = 3, .session_id = 7, .share = try gpa.dupe(u8, "data"), .root = root, .dev = (try vfs.statPath(root)).dev, .ipc = false, .read_only = false, .connected_ms = 0 };
+    tree.* = .{ .id = 3, .share = try gpa.dupe(u8, "data"), .root = root, .dev = (try vfs.statPath(root)).dev, .ipc = false, .read_only = false };
     freeTree(gpa, s.trees.get(3).?);
     try s.trees.put(gpa, 3, tree);
 }
@@ -1452,7 +1514,7 @@ test "a plain CANCEL leaves a sealed notify alone" {
     try t.init();
     defer t.deinit();
     const gpa = testing.allocator;
-    _ = try t.conn.queueNotify(.{ .async_id = 0, .msg_id = 9, .session_id = 7, .tree_id = 3, .volatile_id = 1, .dir_path = try gpa.dupeSentinel(u8, "/srv/data", 0), .watch_tree = false, .sign = false, .signing_key = @splat(0), .encrypt = true, .enc_key = @splat(0) });
+    _ = try t.conn.queueNotify(.{ .async_id = 0, .msg_id = 9, .session_id = 7, .tree_id = 3, .volatile_id = 1, .dir_path = try gpa.dupeSentinel(u8, "/srv/data", 0), .watch_tree = false, .protection = .{ .seal = @splat(0) } });
     t.conn.releaseNotifies();
     // Naming a session that doesn't exist, by message ID.
     var m: [hdr + 4]u8 = @splat(0);
@@ -1467,7 +1529,7 @@ test "pending notifies follow a renamed directory" {
     try t.init();
     defer t.deinit();
     const gpa = testing.allocator;
-    const base: Notify = .{ .async_id = 0, .msg_id = 9, .session_id = 7, .tree_id = 3, .volatile_id = 1, .dir_path = undefined, .watch_tree = false, .sign = false, .signing_key = @splat(0), .encrypt = false, .enc_key = @splat(0) };
+    const base: Notify = .{ .async_id = 0, .msg_id = 9, .session_id = 7, .tree_id = 3, .volatile_id = 1, .dir_path = undefined, .watch_tree = false, .protection = .none };
     for ([_][]const u8{ "/srv/a", "/srv/a/sub", "/srv/ab" }) |p| {
         var n = base;
         n.dir_path = try gpa.dupeSentinel(u8, p, 0);
@@ -1484,7 +1546,7 @@ test "a change completes a notify on any spelling of its directory" {
     try t.init();
     defer t.deinit();
     const gpa = testing.allocator;
-    const base: Notify = .{ .async_id = 0, .msg_id = 9, .session_id = 7, .tree_id = 3, .volatile_id = 1, .dir_path = undefined, .watch_tree = false, .sign = false, .signing_key = @splat(0), .encrypt = false, .enc_key = @splat(0) };
+    const base: Notify = .{ .async_id = 0, .msg_id = 9, .session_id = 7, .tree_id = 3, .volatile_id = 1, .dir_path = undefined, .watch_tree = false, .protection = .none };
     var n = base;
     n.dir_path = try gpa.dupeSentinel(u8, "/srv/Data", 0);
     _ = try t.conn.queueNotify(n);
@@ -1511,8 +1573,7 @@ test "another connection's change never waits on a watcher's socket" {
     defer client.close(io);
     t.conn.stream = try listener.accept(io);
     defer t.conn.stream.close(io);
-    t.conn.neg.cipher = 0;
-    _ = try t.conn.queueNotify(.{ .async_id = 0, .msg_id = 9, .session_id = 7, .tree_id = 3, .volatile_id = 1, .dir_path = try gpa.dupeSentinel(u8, "/srv/data", 0), .watch_tree = false, .sign = false, .signing_key = @splat(0), .encrypt = false, .enc_key = @splat(0) });
+    _ = try t.conn.queueNotify(.{ .async_id = 0, .msg_id = 9, .session_id = 7, .tree_id = 3, .volatile_id = 1, .dir_path = try gpa.dupeSentinel(u8, "/srv/data", 0), .watch_tree = false, .protection = .none });
     t.conn.releaseNotifies();
 
     // The watcher's writer is stuck (as on a client that stopped reading).
@@ -1590,7 +1651,7 @@ test "a notify completed in its own compound waits for the interim" {
 }
 
 /// `msg` sealed in a transform frame for session `sid`.
-fn sealFrame(cipher: u16, key: [16]u8, sid: u64, msg: []const u8) ![]u8 {
+fn sealFrame(cipher: Cipher, key: [16]u8, sid: u64, msg: []const u8) ![]u8 {
     const f = try testing.allocator.alloc(u8, transform_size + msg.len);
     seal(testing.io, cipher, key, sid, msg, f[0..transform_size], f[transform_size..]);
     return f;
@@ -1598,7 +1659,7 @@ fn sealFrame(cipher: u16, key: [16]u8, sid: u64, msg: []const u8) ![]u8 {
 
 test "seal and unseal round-trip with both ciphers" {
     const msg = "open the pod bay doors, hal";
-    for ([_]u16{ proto.Cipher.aes128_gcm, proto.Cipher.aes128_ccm }) |cipher| {
+    for ([_]Cipher{ .aes128_gcm, .aes128_ccm }) |cipher| {
         const f = try sealFrame(cipher, @splat(9), 7, msg);
         defer testing.allocator.free(f);
         try testing.expectEqual(@as(u64, 7), wire.get64(f, 44));
@@ -1616,11 +1677,11 @@ test "encrypted requests: decryption, sealed replies, and refusals" {
     var t: TestConn = undefined;
     try t.init();
     defer t.deinit();
-    const s = try t.addSession(false);
-    s.encrypt = true;
+    const s = try t.addSession();
+    s.protect = .seal;
     s.dec_key = @splat(1);
     s.enc_key = @splat(2);
-    t.conn.neg.cipher = proto.Cipher.aes128_ccm;
+    t.conn.neg.cipher = .aes128_ccm;
     var out = Buf.init(testing.allocator);
     defer out.deinit();
     var m: [hdr + 4]u8 = @splat(0);
@@ -1636,7 +1697,7 @@ test "encrypted requests: decryption, sealed replies, and refusals" {
 
     // Sealed with the client's key, it reaches the handler, and the reply
     // is to be sealed with the server's key, unsigned.
-    for ([_]u16{ proto.Cipher.aes128_ccm, proto.Cipher.aes128_gcm }) |cipher| {
+    for ([_]Cipher{ .aes128_ccm, .aes128_gcm }) |cipher| {
         t.conn.neg.cipher = cipher;
         out.clear();
         testHeader(&m, .tree_disconnect, id, 0, 0);
@@ -1658,13 +1719,13 @@ test "encrypted requests: decryption, sealed replies, and refusals" {
     testHeader(&m, .tree_disconnect, id, 0, 0);
     wire.put64(&m, 40, 7);
     wire.put32(&m, 36, 9);
-    const good = try sealFrame(t.conn.neg.cipher, s.dec_key, 7, &m);
+    const good = try sealFrame(t.conn.neg.cipher.?, s.dec_key, 7, &m);
     defer testing.allocator.free(good);
     const f = try testing.allocator.dupe(u8, good);
     defer testing.allocator.free(f);
     f[transform_size + 5] ^= 1;
     try testing.expectError(error.DecryptionFailed, handleFrame(t.conn, f, &out));
-    const wrong = try sealFrame(t.conn.neg.cipher, s.enc_key, 7, &m);
+    const wrong = try sealFrame(t.conn.neg.cipher.?, s.enc_key, 7, &m);
     defer testing.allocator.free(wrong);
     try testing.expectError(error.DecryptionFailed, handleFrame(t.conn, wrong, &out));
     @memcpy(f, good);
@@ -1674,11 +1735,11 @@ test "encrypted requests: decryption, sealed replies, and refusals" {
     wire.put32(f, 36, m.len - 1);
     try testing.expectError(error.Malformed, handleFrame(t.conn, f, &out));
     wire.put64(&m, 40, 8);
-    const other = try sealFrame(t.conn.neg.cipher, s.dec_key, 7, &m);
+    const other = try sealFrame(t.conn.neg.cipher.?, s.dec_key, 7, &m);
     defer testing.allocator.free(other);
     try testing.expectError(error.SessionMismatch, handleFrame(t.conn, other, &out));
     const saved = t.conn.neg.cipher;
-    t.conn.neg.cipher = 0;
+    t.conn.neg.cipher = null;
     try testing.expectError(error.NoCipher, handleFrame(t.conn, good, &out));
     t.conn.neg.cipher = saved;
     s.anonymous = true;
@@ -1689,7 +1750,7 @@ test "encrypted requests: decryption, sealed replies, and refusals" {
     out.clear();
     testHeader(&m, .logoff, id, 0, 0);
     wire.put64(&m, 40, 7);
-    const lo = try sealFrame(t.conn.neg.cipher, s.dec_key, 7, &m);
+    const lo = try sealFrame(t.conn.neg.cipher.?, s.dec_key, 7, &m);
     defer testing.allocator.free(lo);
     const r = try handleFrame(t.conn, lo, &out);
     try testing.expectEqual(Status.success, statusAt(&out, 0));
@@ -1719,15 +1780,15 @@ test "fuzz: frames, compound chains, and credits" {
     @memcpy(smb1[0..5], "\xFFSMB\x72");
     wire.put16(&smb1, 33, 11);
     @memcpy(smb1[35..], "\x02SMB 2.???\x00");
-    const sealed = try sealFrame(proto.Cipher.aes128_gcm, @splat(1), 7, &echo2);
+    const sealed = try sealFrame(.aes128_gcm, @splat(1), 7, &echo2);
     defer testing.allocator.free(sealed);
     const seeds = [_][]const u8{ &echo2, &td_logoff, &cancel_msg, &smb1, sealed };
 
     try @import("../shared/fuzz.zig").run(&t, struct {
         fn one(tc: *TestConn, in: []const u8) !void {
-            (try tc.addSession(false)).dec_key = @splat(1);
+            (try tc.addSession()).dec_key = @splat(1);
             defer tc.dropSessions();
-            tc.conn.neg.cipher = proto.Cipher.aes128_gcm;
+            tc.conn.neg.cipher = .aes128_gcm;
             tc.conn.credits = .{ .high = Credits.window };
             var out = Buf.init(testing.allocator);
             defer out.deinit();

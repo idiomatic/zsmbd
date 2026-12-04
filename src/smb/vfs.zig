@@ -35,7 +35,7 @@ pub const Error = error{
     OutOfMemory,
 };
 
-pub fn mapErrno(e: c.E) Error {
+fn mapErrno(e: c.E) Error {
     return switch (e) {
         .NOENT => error.NotFound,
         .EXIST => error.Exists,
@@ -196,8 +196,25 @@ pub fn statFd(fd: Fd) Error!Info {
     }
 }
 
-pub fn statAt(dirfd: Fd, name: [*:0]const u8, follow: bool) Error!Info {
-    const flags: u32 = if (follow) 0 else c.AT.SYMLINK_NOFOLLOW;
+/// `name` in `dirfd`, following a final symlink.
+pub fn statAt(dirfd: Fd, name: [*:0]const u8) Error!Info {
+    return statFlags(dirfd, name, 0);
+}
+
+/// `name` in `dirfd`; a final symlink is reported as one.
+pub fn lstatAt(dirfd: Fd, name: [*:0]const u8) Error!Info {
+    return statFlags(dirfd, name, c.AT.SYMLINK_NOFOLLOW);
+}
+
+pub fn statPath(path: [:0]const u8) Error!Info {
+    return statAt(c.AT.FDCWD, path.ptr);
+}
+
+fn lstatPath(path: [:0]const u8) Error!Info {
+    return lstatAt(c.AT.FDCWD, path.ptr);
+}
+
+fn statFlags(dirfd: Fd, name: [*:0]const u8, flags: u32) Error!Info {
     if (is_linux) {
         var st: std.os.linux.Statx = undefined;
         try check(c.statx(dirfd, name, flags, statxMask(), &st));
@@ -209,40 +226,46 @@ pub fn statAt(dirfd: Fd, name: [*:0]const u8, follow: bool) Error!Info {
     }
 }
 
-pub fn lstatPath(path: [:0]const u8) Error!Info {
-    return statAt(c.AT.FDCWD, path.ptr, false);
+pub const OpenMode = enum {
+    read,
+    read_write,
+
+    fn flags(m: OpenMode) c.O {
+        return .{
+            .ACCMODE = switch (m) {
+                .read => .RDONLY,
+                .read_write => .RDWR,
+            },
+            .CLOEXEC = true,
+            .NOFOLLOW = true,
+        };
+    }
+};
+
+/// Open an existing file, never through a final symlink.
+pub fn openFile(path: [:0]const u8, mode: OpenMode) Error!Fd {
+    return open(path, mode.flags());
 }
 
-pub fn statPath(path: [:0]const u8) Error!Info {
-    return statAt(c.AT.FDCWD, path.ptr, true);
+/// Create a file that must not exist yet (mode 0666 less the umask).
+pub fn createFile(path: [:0]const u8, mode: OpenMode) Error!Fd {
+    var o = mode.flags();
+    o.CREAT = true;
+    o.EXCL = true;
+    return open(path, o);
 }
 
-pub const OpenMode = enum { read, write, rdwr };
+pub fn openDir(path: [:0]const u8) Error!Fd {
+    return open(path, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true, .NOFOLLOW = true });
+}
 
-pub fn openFile(path: [:0]const u8, mode: OpenMode, create: bool, excl: bool, trunc: bool) Error!Fd {
-    var o: c.O = .{ .CLOEXEC = true, .NOFOLLOW = true };
-    o.ACCMODE = switch (mode) {
-        .read => .RDONLY,
-        .write => .WRONLY,
-        .rdwr => .RDWR,
-    };
-    o.CREAT = create;
-    o.EXCL = excl;
-    o.TRUNC = trunc;
+fn open(path: [:0]const u8, o: c.O) Error!Fd {
     while (true) {
         const fd = c.openat(c.AT.FDCWD, path.ptr, o, @as(c_uint, 0o666));
         if (fd >= 0) return fd;
         const e = c.errno(fd);
-        if (e == .INTR) continue;
-        return mapErrno(e);
+        if (e != .INTR) return mapErrno(e);
     }
-}
-
-pub fn openDir(path: [:0]const u8) Error!Fd {
-    const o: c.O = .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true, .NOFOLLOW = true };
-    const fd = c.openat(c.AT.FDCWD, path.ptr, o, @as(c_uint, 0));
-    if (fd < 0) return mapErrno(c.errno(fd));
-    return fd;
 }
 
 pub fn closeFd(fd: Fd) void {
@@ -253,8 +276,14 @@ pub fn mkdir(path: [:0]const u8) Error!void {
     try check(c.mkdirat(c.AT.FDCWD, path.ptr, 0o777));
 }
 
-pub fn unlink(path: [:0]const u8, is_dir: bool) Error!void {
-    try check(c.unlinkat(c.AT.FDCWD, path.ptr, if (is_dir) c.AT.REMOVEDIR else 0));
+/// Remove a file (not a directory).
+pub fn unlink(path: [:0]const u8) Error!void {
+    try check(c.unlinkat(c.AT.FDCWD, path.ptr, 0));
+}
+
+/// Remove an empty directory.
+pub fn rmdir(path: [:0]const u8) Error!void {
+    try check(c.unlinkat(c.AT.FDCWD, path.ptr, c.AT.REMOVEDIR));
 }
 
 pub fn rename(old: [:0]const u8, new: [:0]const u8) Error!void {
@@ -353,16 +382,12 @@ fn flagUnsupported(e: c.E) bool {
 }
 
 fn timespecs(atime_nt: ?u64, mtime_nt: ?u64) [2]c.timespec {
-    var t: [2]c.timespec = .{ c.UTIME.OMIT, c.UTIME.OMIT };
-    if (atime_nt) |v| {
-        const u = proto.ntToUnix(v);
-        t[0] = .{ .sec = @intCast(u.sec), .nsec = @intCast(u.nsec) };
-    }
-    if (mtime_nt) |v| {
-        const u = proto.ntToUnix(v);
-        t[1] = .{ .sec = @intCast(u.sec), .nsec = @intCast(u.nsec) };
-    }
-    return t;
+    return .{ timespec(atime_nt), timespec(mtime_nt) };
+}
+
+fn timespec(nt: ?u64) c.timespec {
+    const u = proto.ntToUnix(nt orelse return c.UTIME.OMIT);
+    return .{ .sec = @intCast(u.sec), .nsec = @intCast(u.nsec) };
 }
 
 /// Set access/modify times; null leaves a time unchanged.
@@ -556,67 +581,46 @@ pub fn underFold(path: []const u8, dir: []const u8) bool {
 pub fn resolve(gpa: Allocator, root: []const u8, rel: []const u8) Error!Resolved {
     var cur: [:0]u8 = try gpa.dupeSentinel(u8, root, 0);
     errdefer gpa.free(cur);
-    if (rel.len == 0) {
-        return .{ .path = cur, .info = try statPath(cur) };
-    }
+    if (rel.len == 0) return .{ .path = cur, .info = try statPath(cur) };
     var it = std.mem.splitScalar(u8, rel, '/');
-    var info: ?Info = null;
     while (it.next()) |comp| {
         const last = it.peek() == null;
-        var cand = try joinZ(gpa, cur, comp);
-        var st = lstatPath(cand) catch |e| switch (e) {
-            error.NotFound => blk: {
-                const found = findCaseless(gpa, cur, comp) catch |x| {
-                    gpa.free(cand);
-                    return x;
-                };
-                if (found) |real| {
-                    defer gpa.free(real);
-                    gpa.free(cand);
-                    cand = try joinZ(gpa, cur, real);
-                    break :blk lstatPath(cand) catch null;
-                }
-                break :blk null;
-            },
-            error.NotDir => {
-                gpa.free(cand);
-                return error.PathNotFound;
-            },
-            else => |x| {
-                gpa.free(cand);
-                return x;
-            },
-        };
-        if (st) |s| if (s.kind == .symlink) {
-            const rp = realpath(gpa, cand) catch {
-                gpa.free(cand);
-                // Dangling or looping link: treat as absent (it cannot be opened).
-                if (last) return error.NotFound;
-                return error.PathNotFound;
-            };
-            if (!underRoot(root, rp)) {
-                gpa.free(rp);
-                gpa.free(cand);
-                return error.AccessDenied;
-            }
-            gpa.free(cand);
-            cand = rp;
-            st = statPath(cand) catch |x| {
-                gpa.free(cand);
-                return x;
-            };
-        };
+        const next = try resolveEntry(gpa, root, cur, comp, last);
         gpa.free(cur);
-        cur = cand;
-        if (st == null) {
-            if (!last) return error.PathNotFound;
-            info = null;
-            break;
-        }
-        if (!last and st.?.kind != .dir) return error.PathNotFound;
-        info = st;
+        cur = next.path;
+        if (last) return next;
+        const i = next.info orelse return error.PathNotFound;
+        if (i.kind != .dir) return error.PathNotFound;
     }
-    return .{ .path = cur, .info = info };
+    unreachable; // `rel` has at least one component
+}
+
+/// The entry `name` of directory `dir`, matched case-insensitively when
+/// no exact match exists, and followed when it is a symlink that stays in
+/// the share. The returned path is the caller's.
+fn resolveEntry(gpa: Allocator, root: []const u8, dir: [:0]const u8, name: []const u8, last: bool) Error!Resolved {
+    var path = try joinZ(gpa, dir, name);
+    errdefer gpa.free(path);
+    var info: ?Info = lstatPath(path) catch |e| switch (e) {
+        error.NotFound => null,
+        error.NotDir => return error.PathNotFound,
+        else => |x| return x,
+    };
+    if (info == null) if (try findCaseless(gpa, dir, name)) |real| {
+        defer gpa.free(real);
+        const p = try joinZ(gpa, dir, real);
+        gpa.free(path);
+        path = p;
+        info = lstatPath(path) catch null;
+    };
+    const i = info orelse return .{ .path = path, .info = null };
+    if (i.kind != .symlink) return .{ .path = path, .info = i };
+    // A dangling or looping link is absent: it can't be opened.
+    const target = realpath(gpa, path) catch return if (last) error.NotFound else error.PathNotFound;
+    gpa.free(path);
+    path = target;
+    if (!underRoot(root, path)) return error.AccessDenied;
+    return .{ .path = path, .info = try statPath(path) };
 }
 
 pub fn basename(p: []const u8) []const u8 {

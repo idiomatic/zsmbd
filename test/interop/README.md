@@ -1,18 +1,18 @@
 # Interoperability tests
 
-[run.sh](run.sh), in POSIX `sh`, starts a real `zsmbd serve`, with the web
-console (`zsmbd web 127.0.0.1:8445`, logging to `web.log`) beside it, and
-drives them with Linux's own SMB clients and `curl`. It runs as root on Fedora or Alpine; CI runs it on
-both, x86_64 and aarch64, after the unit tests:
+[run.sh](run.sh), in POSIX `sh`, starts a real `zsmbd serve` and web
+console (`zsmbd web 127.0.0.1:8445`, logging to `web.log`) and drives
+them with Linux's own SMB clients and `curl`. It runs as root on Fedora
+or Alpine; CI runs it on both, x86_64 and aarch64, after the unit tests:
 
 ```bash
 zig build
 sh test/interop/run.sh            # or: ... PATH/TO/zsmbd
 ```
 
-Needs `smbclient`, `cifs-utils`, `rsync`, `git`, `diff`, `flock`, `curl`,
-and optionally `python3` (the `fcntl` lock test). The server keeps its
-state in a config file and a users file in a temporary directory.
+It needs `smbclient`, `cifs-utils`, `rsync`, `git`, `diff`, `flock`,
+`curl`, and optionally `python3` (the `fcntl` lock test). The server keeps
+its config and users files in a temporary directory.
 
 | Group | Client | Covers |
 |---|---|---|
@@ -24,11 +24,10 @@ state in a config file and a users file in a temporary directory.
 
 Kernel tests need root, the host's `cifs` module, and a privileged
 container (`--privileged`, or `--cap-add ALL` for Apple's `container`).
-Without them the group is skipped, or fails if `INTEROP_REQUIRE_KERNEL=1`,
-as in CI.
+Without them the group is skipped, or fails if `INTEROP_REQUIRE_KERNEL=1`
+(as in CI).
 
-On a Mac, build the Linux binary on the host, static since zsmbd needs no
-library beyond libc:
+On a Mac, build a static Linux binary on the host:
 
 ```bash
 zig build -Dtarget=aarch64-linux-musl \
@@ -40,10 +39,8 @@ compiles inside it, so 1 GB of memory is enough. A share on a
 bind-mounted APFS volume is case-insensitive, unlike CI's.
 
 Output is a `PASS` or `FAIL` line per test with the tail of its output,
-then a summary; the server log is printed after a failure. The exit status
-is 1 on any failure.
-
-Each test fails on the code before the fix it covers (`ls -l` and `rm -rf`
-on a kernel mount, and the guest warning).
+then a summary, and the server log after a failure; the exit status is 1
+on any failure. Tests written for a fix (`ls -l` and `rm -rf` on a kernel
+mount, and the guest warning) fail on the code before it.
 
 Windows and macOS clients are tested by hand, not here.

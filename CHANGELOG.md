@@ -12,6 +12,8 @@ the version lives in [build.zig.zon](build.zig.zon), and each release is tagged 
 - Ephemeral entries (`serve --share`, `--users -`) can't be changed or deleted, the web console included, and one that takes a stored entry's name is refused at startup (`serve` exits 1).
 - The web console's SMB password form sends the password to the server, which hashes it.
 - `user list` prints `password` or `no password` for each user.
+- libsmbd (Zig, unstable before 1.0): `Server.log` and `Server.logAt` take an `EventKind` instead of a string, and `Server.deinitMonitor` is gone (`deinit` does its work). The C interface is unchanged.
+- The code is reorganized: `serve` in its own file, CREATE and rename in named steps, enums for protection, dialect, and cipher in place of flags, and dead fields removed.
 
 ### Removed
 - SQLite and `--db`. Settings and shares live in `--config FILE`, and users in `--users FILE`; `serve` keeps a part with no file in memory. To move a 0.3 database to files, with the `sqlite3` tool:
@@ -23,6 +25,12 @@ the version lives in [build.zig.zon](build.zig.zon), and each release is tagged 
 - `share readwrite --kick` and `share guest --kick`, the control socket's `share-kick`, and the console's offer to disconnect clients after a relaxing change; clients pick up a relaxing change when they reconnect. libsmbd's kicks (`SMBD_KICK_*`) are unchanged.
 - The password strength meter, in the CLI and the console, and the console's WebAssembly NT hasher.
 - `serve --web`, `zsmbd web start` and `web stop`, and the control socket's `web start`, `web stop`, and `msg` replies: run `zsmbd web` instead.
+
+### Fixed
+- A CREATE that ran out of memory could leave a newly made file behind; the handle is now allocated first.
+- `serve` stopped the SMB server and the control socket twice on SIGTERM, hidden by its forced exit; `serve` and `zsmbd web` now unwind and exit 0.
+- The signal pipe could spin on an empty read and leaked into child processes (no close-on-exec).
+- Opening a directory didn't retry after a signal interrupted it, as opening a file did.
 
 ## 0.3.0 (2026-11-30)
 

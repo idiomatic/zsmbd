@@ -38,21 +38,30 @@ pub const Db = struct {
     pub const Location = struct {
         /// Text file for settings and shares; null keeps them in memory.
         config: ?[]const u8 = null,
-        /// Text file for users; null keeps them in memory.
-        users: ?[]const u8 = null,
-        /// Users come from stdin (`--users -`) instead.
-        users_stdin: bool = false,
+        users: Users = .memory,
+    };
+
+    /// Where users come from: `--users FILE`, `--users -`, or neither.
+    pub const Users = union(enum) {
+        memory,
+        file: []const u8,
+        /// Users-file lines on stdin, all ephemeral (`serve` only).
+        stdin,
+
+        /// The file, if users live in one.
+        pub fn path(u: Users) ?[]const u8 {
+            return if (u == .file) u.file else null;
+        }
     };
 
     pub fn openAt(gpa: Allocator, io: Io, loc: Location) Error!Db {
         const conf = if (loc.config) |p| try textconf.Conf.open(gpa, io, p) else try textconf.Conf.memory(gpa);
         errdefer conf.close();
-        const users: ?*textusers.Users = if (loc.users_stdin)
-            null
-        else if (loc.users) |p|
-            try textusers.Users.open(gpa, io, p)
-        else
-            try textusers.Users.memory(gpa);
+        const users: ?*textusers.Users = switch (loc.users) {
+            .memory => try textusers.Users.memory(gpa),
+            .file => |p| try textusers.Users.open(gpa, io, p),
+            .stdin => null,
+        };
         return .{ .gpa = gpa, .conf = conf, .users = users, .io = io };
     }
 
@@ -244,7 +253,7 @@ test "ephemeral entries are listed, can't change, and can't take a stored name" 
 }
 
 test "users from stdin are the only users, and none can change" {
-    var db = try Db.openAt(testing.allocator, testing.io, .{ .users_stdin = true });
+    var db = try Db.openAt(testing.allocator, testing.io, .{ .users = .stdin });
     defer db.close();
     try db.addEphemeralUser("art", @splat(1));
     try testing.expect((try db.ntHash("art")) != null);

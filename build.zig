@@ -92,19 +92,10 @@ pub fn build(b: *std.Build) void {
 
     // Compile-only check for other targets (no linking):
     //   zig build check -Dtarget=x86_64-linux-gnu
-    const check_mod = b.createModule(.{
-        .root_source_file = b.path("src/main.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    check_mod.addOptions("build_options", options);
-    const check_obj = b.addExecutable(.{ .name = "zsmbd-check", .root_module = check_mod });
     const check_step = b.step("check", "Type-check without linking");
-    check_step.dependOn(&check_obj.step);
-    const check_tests = b.addTest(.{ .root_module = check_mod });
-    check_step.dependOn(&check_tests.step);
-    check_step.dependOn(&b.addTest(.{ .root_module = smbd }).step);
+    check_step.dependOn(&exe.step);
+    check_step.dependOn(&tests.step);
+    check_step.dependOn(&smbd_tests.step);
     check_step.dependOn(&zsmbt.step);
     check_step.dependOn(&lib_static.step);
 }

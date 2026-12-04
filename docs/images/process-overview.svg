@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 910" width="900" height="910" role="img" aria-labelledby="title desc">
   <title id="title">zsmbd process overview</title>
-  <desc id="desc">The zsmbd serve process with its SMB listener, connection threads, SMB modules, shared server state, control listener, and store. The web console (zsmbd web) and the CLI run as separate processes: each edits the text files and tells serve through the control socket.</desc>
+  <desc id="desc">The zsmbd serve process with its SMB listener, connection tasks, SMB modules, shared server state, control listener, and store. The web console (zsmbd web) and the CLI run as separate processes: each edits the text files and tells serve through the control socket.</desc>
   <style>
     text { font: 12px system-ui, -apple-system, "Segoe UI", sans-serif; fill: #1f2328; }
     .mono { font: 11px ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
@@ -53,7 +53,7 @@
   <text class="label" x="278" y="126">accept</text>
 
   <rect class="box" x="200" y="140" width="140" height="36" rx="6"/>
-  <text class="c mono" x="270" y="162">conn thread ×N</text>
+  <text class="c mono" x="270" y="162">conn task ×N</text>
   <path class="line" d="M270,176 V210"/>
   <path class="line" d="M200,158 H188 V492 H200"/>
 
@@ -98,7 +98,7 @@
   <text class="c label" x="550" y="628">textconf · textusers · ephemeral</text>
   <path class="line" d="M550,534 V590"/>
   <text class="label" x="558" y="558">Host</text>
-  <text class="label" x="558" y="572">storeHost (cli.zig)</text>
+  <text class="label" x="558" y="572">storeHost (serve.zig)</text>
 
   <!-- On disk -->
   <path class="line" d="M660,615 H720"/>

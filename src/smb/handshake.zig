@@ -16,7 +16,9 @@ const vfs = @import("vfs.zig");
 const conn_mod = @import("conn.zig");
 const host_mod = @import("host.zig");
 const Conn = conn_mod.Conn;
+const Cipher = conn_mod.Cipher;
 const Session = conn_mod.Session;
+const Signer = conn_mod.Signer;
 const Tree = conn_mod.Tree;
 
 const hdr = proto.header_size;
@@ -31,36 +33,26 @@ const max_mech_types = 1024;
 /// Longest share component of a TREE_CONNECT path (MS-SMB2 2.2.9).
 const max_share_name = 80;
 
+/// Current time as a Windows FILETIME (100 ns units since 1601).
+fn ntNow(c: *Conn) u64 {
+    const ns = std.Io.Clock.real.now(c.srv.io).nanoseconds;
+    return @intCast(@divTrunc(ns, 100) + proto.nt_epoch_delta);
+}
+
+// ---------------------------------------------------------------- NEGOTIATE
+
 pub const Outcome = struct {
     status: u32,
     /// Close the connection after the reply.
     disconnect: bool = false,
 };
 
-/// Current time as a Windows FILETIME (100 ns units since 1601).
-fn ntNow(c: *Conn) u64 {
-    const ns = std.Io.Clock.real.now(c.srv.io).nanoseconds;
-    return @intCast(@divTrunc(ns, 100) + 116444736000000000);
-}
-
-fn signingRequired(c: *Conn) bool {
-    c.srv.lock();
-    defer c.srv.unlock();
-    return c.srv.cfg.signing_required;
-}
-
-fn encryptRequired(c: *Conn) bool {
-    c.srv.lock();
-    defer c.srv.unlock();
-    return c.srv.cfg.encrypt;
-}
-
 /// The fixed NEGOTIATE response body and the SPNEGO NegTokenInit, after the
 /// 64-byte header already in `out`. Returns the position of
 /// NegotiateContextOffset, for the caller to patch.
-fn negotiateBody(c: *Conn, out: *Buf, dialect: u16, ctx_count: u16) !usize {
+fn negotiateBody(c: *Conn, out: *Buf, dialect: u16, ctx_count: u16, signing_required: bool) !usize {
     var mode: u16 = proto.SecurityMode.signing_enabled;
-    if (signingRequired(c)) mode |= proto.SecurityMode.signing_required;
+    if (signing_required) mode |= proto.SecurityMode.signing_required;
     try out.u16_(65);
     try out.u16_(mode);
     try out.u16_(dialect);
@@ -96,8 +88,8 @@ pub fn wildcardResponse(c: *Conn, out: *Buf) !void {
     try out.u16_(credits);
     try out.u32_(proto.Flags.server_to_redir);
     try out.zeros(4 + 8 + 4 + 4 + 8 + 16); // NextCommand through Signature
-    _ = try negotiateBody(c, out, proto.Dialect.wildcard, 0);
-    c.neg.dialect = proto.Dialect.wildcard;
+    _ = try negotiateBody(c, out, proto.Dialect.wildcard, 0, c.srv.signingRequired());
+    c.neg.dialect = .wildcard;
 }
 
 fn putContext(out: *Buf, ctx_type: u16, data: []const u8) !void {
@@ -108,79 +100,104 @@ fn putContext(out: *Buf, ctx_type: u16, data: []const u8) !void {
     try out.bytes(data);
 }
 
+/// A context listing the one algorithm `id` (ENCRYPTION, SIGNING).
+fn putIdContext(out: *Buf, ctx_type: u16, id: u16) !void {
+    var d: [4]u8 = undefined;
+    wire.put16(&d, 0, 1);
+    wire.put16(&d, 2, id);
+    try putContext(out, ctx_type, &d);
+}
+
 fn hasId(list: []const u8, id: u16) bool {
     var i: usize = 0;
     while (i + 2 <= list.len) : (i += 2) if (wire.get16(list, i) == id) return true;
     return false;
 }
 
-/// SMB2 NEGOTIATE (MS-SMB2 3.3.5.4) for a request that is a whole frame.
-/// On success the connection's dialect, cipher, and signing algorithm are
-/// set, and its preauthentication hash covers the request; the caller hashes
-/// the response with `hashResponse` once it is complete.
-pub fn negotiate(c: *Conn, msg: []const u8, out: *Buf) !Outcome {
-    const b = msg[hdr..];
-    if (b.len < 36 or wire.get16(b, 0) != 36) return .{ .status = Status.invalid_parameter };
-    const count = wire.get16(b, 2);
-    if (count == 0) return .{ .status = Status.invalid_parameter };
-    const dialects = wire.slice(b, 36, @as(usize, count) * 2) catch return .{ .status = Status.invalid_parameter };
-    if (!hasId(dialects, proto.Dialect.smb311)) return .{ .status = Status.not_supported, .disconnect = true };
+/// What a NEGOTIATE request's contexts offer (MS-SMB2 2.2.3.1).
+const Offer = struct {
+    /// Null without a PREAUTH_INTEGRITY context, else whether it lists
+    /// SHA-512.
+    sha512: ?bool = null,
+    /// An ENCRYPTION context came; `cipher` is the best it lists, if any.
+    encryption: bool = false,
+    cipher: ?Cipher = null,
+    /// A SIGNING context came (listing AES-CMAC).
+    signing: bool = false,
+};
 
-    var preauth_seen = false;
-    var preauth_ok = false;
-    var cipher: ?u16 = null;
-    var signing: ?u16 = null;
-    var compression_seen = false;
-    var rdma_seen = false;
-    var pos: usize = wire.get32(b, 28);
-    for (0..wire.get16(b, 32)) |_| {
+/// The `count` negotiate contexts of `msg` starting at `first`. Each kind
+/// may come once.
+fn parseContexts(msg: []const u8, first: usize, count: u16) error{ Invalid, NoSigningOverlap }!Offer {
+    var o: Offer = .{};
+    var compression = false;
+    var rdma = false;
+    var pos = first;
+    for (0..count) |_| {
         pos = std.mem.alignForward(usize, pos, 8);
-        const head = wire.slice(msg, pos, 8) catch return .{ .status = Status.invalid_parameter };
-        const d = wire.slice(msg, pos + 8, wire.get16(head, 2)) catch return .{ .status = Status.invalid_parameter };
+        const head = wire.slice(msg, pos, 8) catch return error.Invalid;
+        const d = wire.slice(msg, pos + 8, wire.get16(head, 2)) catch return error.Invalid;
         pos += 8 + d.len;
         switch (wire.get16(head, 0)) {
             proto.NegCtx.preauth_integrity => {
-                if (preauth_seen or d.len < 6) return .{ .status = Status.invalid_parameter };
-                preauth_seen = true;
-                const algs = wire.slice(d, 4, @as(usize, wire.get16(d, 0)) * 2) catch return .{ .status = Status.invalid_parameter };
-                _ = wire.slice(d, 4 + algs.len, wire.get16(d, 2)) catch return .{ .status = Status.invalid_parameter }; // Salt
-                preauth_ok = hasId(algs, sha512_id);
+                if (o.sha512 != null or d.len < 6) return error.Invalid;
+                const algs = wire.slice(d, 4, @as(usize, wire.get16(d, 0)) * 2) catch return error.Invalid;
+                _ = wire.slice(d, 4 + algs.len, wire.get16(d, 2)) catch return error.Invalid; // Salt
+                o.sha512 = hasId(algs, sha512_id);
             },
             proto.NegCtx.encryption => {
-                if (cipher != null or d.len < 4) return .{ .status = Status.invalid_parameter };
-                const ids = wire.slice(d, 2, @as(usize, wire.get16(d, 0)) * 2) catch return .{ .status = Status.invalid_parameter };
-                cipher = if (hasId(ids, proto.Cipher.aes128_gcm))
-                    proto.Cipher.aes128_gcm
-                else if (hasId(ids, proto.Cipher.aes128_ccm))
-                    proto.Cipher.aes128_ccm
-                else
-                    0;
+                if (o.encryption or d.len < 4) return error.Invalid;
+                const ids = try idList(d);
+                o.encryption = true;
+                o.cipher = if (hasId(ids, proto.Cipher.aes128_gcm)) .aes128_gcm else if (hasId(ids, proto.Cipher.aes128_ccm)) .aes128_ccm else null;
             },
             proto.NegCtx.signing => {
-                if (signing != null or d.len < 4 or wire.get16(d, 0) == 0) return .{ .status = Status.invalid_parameter };
-                const ids = wire.slice(d, 2, @as(usize, wire.get16(d, 0)) * 2) catch return .{ .status = Status.invalid_parameter };
+                if (o.signing or d.len < 4 or wire.get16(d, 0) == 0) return error.Invalid;
                 // AES-CMAC is the only algorithm.
-                if (!hasId(ids, proto.SigningAlg.aes_cmac)) return .{ .status = Status.no_signing_algorithm_overlap };
-                signing = proto.SigningAlg.aes_cmac;
+                if (!hasId(try idList(d), proto.SigningAlg.aes_cmac)) return error.NoSigningOverlap;
+                o.signing = true;
             },
             proto.NegCtx.compression => {
-                if (compression_seen) return .{ .status = Status.invalid_parameter };
-                compression_seen = true;
+                if (compression) return error.Invalid;
+                compression = true;
             },
             proto.NegCtx.rdma_transform => {
-                if (rdma_seen) return .{ .status = Status.invalid_parameter };
-                rdma_seen = true;
+                if (rdma) return error.Invalid;
+                rdma = true;
             },
             else => {},
         }
     }
-    if (!preauth_seen) return .{ .status = Status.invalid_parameter };
-    if (!preauth_ok) return .{ .status = Status.no_preauth_integrity_hash_overlap };
+    return o;
+}
 
-    var ctx_count: u16 = 1;
-    if (cipher != null) ctx_count += 1;
-    if (signing != null) ctx_count += 1;
-    const ctx_pos = try negotiateBody(c, out, proto.Dialect.smb311, ctx_count);
+/// The algorithm IDs of an ENCRYPTION or SIGNING context, after their count.
+fn idList(d: []const u8) error{Invalid}![]const u8 {
+    return wire.slice(d, 2, @as(usize, wire.get16(d, 0)) * 2) catch error.Invalid;
+}
+
+/// SMB2 NEGOTIATE (MS-SMB2 3.3.5.4) for a request that is a whole frame.
+/// On success the connection's dialect, cipher, and signing rule are set,
+/// and its preauthentication hash covers the request; the caller hashes the
+/// response once it is complete.
+pub fn negotiate(c: *Conn, msg: []const u8, out: *Buf) !Outcome {
+    const invalid: Outcome = .{ .status = Status.invalid_parameter };
+    const b = msg[hdr..];
+    if (b.len < 36 or wire.get16(b, 0) != 36) return invalid;
+    const count = wire.get16(b, 2);
+    if (count == 0) return invalid;
+    const dialects = wire.slice(b, 36, @as(usize, count) * 2) catch return invalid;
+    if (!hasId(dialects, proto.Dialect.smb311)) return .{ .status = Status.not_supported, .disconnect = true };
+    const offer = parseContexts(msg, wire.get32(b, 28), wire.get16(b, 32)) catch |e| return switch (e) {
+        error.Invalid => invalid,
+        error.NoSigningOverlap => .{ .status = Status.no_signing_algorithm_overlap },
+    };
+    const sha512 = offer.sha512 orelse return invalid;
+    if (!sha512) return .{ .status = Status.no_preauth_integrity_hash_overlap };
+
+    const signing_required = c.srv.signingRequired();
+    const ctx_count: u16 = 1 + @as(u16, @intFromBool(offer.encryption)) + @intFromBool(offer.signing);
+    const ctx_pos = try negotiateBody(c, out, proto.Dialect.smb311, ctx_count, signing_required);
     try out.alignTo(8);
     out.set32(ctx_pos, @intCast(out.len()));
     var pre: [4 + 2 + 32]u8 = undefined;
@@ -189,51 +206,23 @@ pub fn negotiate(c: *Conn, msg: []const u8, out: *Buf) !Outcome {
     wire.put16(&pre, 4, sha512_id);
     c.srv.io.random(pre[6..]);
     try putContext(out, proto.NegCtx.preauth_integrity, &pre);
-    if (cipher) |id| {
-        var e: [4]u8 = undefined;
-        wire.put16(&e, 0, 1);
-        wire.put16(&e, 2, id);
-        try putContext(out, proto.NegCtx.encryption, &e);
-    }
-    if (signing) |id| {
-        var s: [4]u8 = undefined;
-        wire.put16(&s, 0, 1);
-        wire.put16(&s, 2, id);
-        try putContext(out, proto.NegCtx.signing, &s);
-    }
+    // No common cipher is answered with ID 0: negotiated, without encryption.
+    if (offer.encryption) try putIdContext(out, proto.NegCtx.encryption, if (offer.cipher) |x| @backingInt(x) else 0);
+    if (offer.signing) try putIdContext(out, proto.NegCtx.signing, proto.SigningAlg.aes_cmac);
 
-    c.neg = .{
-        .dialect = proto.Dialect.smb311,
-        .cipher = cipher orelse 0,
-        .signing_alg = proto.SigningAlg.aes_cmac,
-        .signing_required = wire.get16(out.items(), hdr + 2) & proto.SecurityMode.signing_required != 0,
-        .client_guid = b[12..28].*,
-        .client_caps = wire.get32(b, 8),
-        .client_security_mode = wire.get16(b, 4),
-    };
+    c.neg = .{ .dialect = .smb311, .cipher = offer.cipher, .signing_required = signing_required };
     crypto.preauthExtend(&c.neg.preauth, msg);
     return .{ .status = Status.success };
 }
 
-/// Fold the finished NEGOTIATE response into the connection's
-/// preauthentication hash.
-pub fn hashResponse(c: *Conn, response: []const u8) void {
-    hashInto(&c.neg.preauth, response);
-}
-
-/// Extend a preauthentication hash with one message (MS-SMB2 3.3.5.4,
-/// 3.3.5.5).
-pub fn hashInto(hash: *[64]u8, msg: []const u8) void {
-    crypto.preauthExtend(hash, msg);
-}
+// ---------------------------------------------------------------- SESSION_SETUP
 
 pub const SetupOutcome = struct {
     status: u32,
-    session: ?*Session = null,
-    /// Sign the response with the new signing key (the final 3.1.1 response).
-    sign: bool = false,
-    /// Fold the finished response into the session's preauthentication hash.
-    hash: bool = false,
+    /// What signs the response: the new key, on the final 3.1.1 response.
+    signer: ?Signer = null,
+    /// The preauthentication hash that takes the finished response.
+    preauth: ?*[64]u8 = null,
 };
 
 /// SMB2 SESSION_SETUP (MS-SMB2 3.3.5.5): SPNEGO-wrapped or raw NTLMSSP,
@@ -255,7 +244,7 @@ pub fn sessionSetup(c: *Conn, msg: []const u8, alone: bool, out: *Buf) !SetupOut
         var id = c.srv.newId();
         while (c.sessions.contains(id)) id = c.srv.newId();
         s = try gpa.create(Session);
-        s.* = .{ .id = id, .created_ms = c.srv.nowMs(), .preauth = c.neg.preauth };
+        s.* = .{ .id = id, .preauth = c.neg.preauth };
         c.sessions.put(gpa, s.id, s) catch |e| {
             gpa.destroy(s);
             return e;
@@ -266,7 +255,7 @@ pub fn sessionSetup(c: *Conn, msg: []const u8, alone: bool, out: *Buf) !SetupOut
         // Reauthentication is not supported.
         if (s.state == .valid) return .{ .status = Status.request_not_accepted };
     }
-    hashInto(&s.preauth, msg);
+    crypto.preauthExtend(&s.preauth, msg);
     const r = setupStep(c, s, b[3], token, out) catch |e| {
         conn_mod.logoff(c, s);
         return e;
@@ -288,7 +277,7 @@ fn setupBody(out: *Buf, flags: u16, token: []const u8) !void {
 /// success or MORE_PROCESSING_REQUIRED.
 fn setupStep(c: *Conn, s: *Session, client_mode: u8, token: []const u8, out: *Buf) !SetupOutcome {
     const gpa = c.gpa;
-    const more: SetupOutcome = .{ .status = Status.more_processing_required, .session = s, .hash = true };
+    const more: SetupOutcome = .{ .status = Status.more_processing_required, .preauth = &s.preauth };
     if (token.len == 0) {
         // An empty token asks for the server's mechanism list.
         if (s.auth != null) return logonFailure(c, null);
@@ -348,12 +337,12 @@ fn setupStep(c: *Conn, s: *Session, client_mode: u8, token: []const u8, out: *Bu
     const check_mic = ct.mech_list_mic.len != 0 and !res.anonymous;
     if (check_mic) {
         if (ct.mech_list_mic.len != 16) return logonFailure(c, nm);
-        const want = res.mic(true, s.mech_types);
+        const want = res.mic(.client_to_server, s.mech_types);
         if (!std.crypto.timing_safe.eql([16]u8, want, ct.mech_list_mic[0..16].*)) return logonFailure(c, nm);
     }
-    const encrypt = encryptRequired(c);
-    if (encrypt and (res.anonymous or c.neg.cipher == 0)) {
-        c.srv.log(c.id, "auth", "refused {s}: encryption is required", .{if (res.anonymous) "anonymous logon" else res.user});
+    const encrypt = c.srv.encryptRequired();
+    if (encrypt and (res.anonymous or c.neg.cipher == null)) {
+        c.srv.log(c.id, .auth, "refused {s}: encryption is required", .{if (res.anonymous) "anonymous logon" else res.user});
         return .{ .status = Status.access_denied };
     }
 
@@ -362,15 +351,14 @@ fn setupStep(c: *Conn, s: *Session, client_mode: u8, token: []const u8, out: *Bu
     if (res.anonymous) {
         flags |= proto.SessionFlags.is_null;
     } else {
-        s.session_key = res.session_key;
-        s.signing_key = crypto.kdf(&s.session_key, "SMBSigningKey\x00", &s.preauth);
-        s.enc_key = crypto.kdf(&s.session_key, "SMBS2CCipherKey\x00", &s.preauth);
-        s.dec_key = crypto.kdf(&s.session_key, "SMBC2SCipherKey\x00", &s.preauth);
-        s.sign = c.neg.signing_required or client_mode & proto.SecurityMode.signing_required != 0;
-        s.encrypt = encrypt;
+        s.signing_key = crypto.kdf(&res.session_key, "SMBSigningKey\x00", &s.preauth);
+        s.enc_key = crypto.kdf(&res.session_key, "SMBS2CCipherKey\x00", &s.preauth);
+        s.dec_key = crypto.kdf(&res.session_key, "SMBC2SCipherKey\x00", &s.preauth);
+        const sign = c.neg.signing_required or client_mode & proto.SecurityMode.signing_required != 0;
+        s.protect = if (encrypt) .seal else if (sign) .sign else .none;
         if (encrypt) flags |= proto.SessionFlags.encrypt_data;
     }
-    const mic: ?[16]u8 = if (check_mic) res.mic(false, s.mech_types) else null;
+    const mic: ?[16]u8 = if (check_mic) res.mic(.server_to_client, s.mech_types) else null;
     const resp: []u8 = if (ct.spnego)
         try spnego.negTokenResp(gpa, .accept_completed, false, null, if (mic) |*m| m[0..] else null)
     else
@@ -379,17 +367,16 @@ fn setupStep(c: *Conn, s: *Session, client_mode: u8, token: []const u8, out: *Bu
     try setupBody(out, flags, resp);
 
     std.mem.swap([]u8, &s.user, &res.user);
-    std.mem.swap([]u8, &s.domain, &res.domain);
-    std.mem.swap([]u8, &s.workstation, &res.workstation);
     s.auth.?.deinit();
     s.auth = null;
     s.state = .valid;
-    c.srv.watchSession(c.id, s.id, if (s.anonymous) "" else s.user);
-    if (s.anonymous)
-        c.srv.log(c.id, "auth", "anonymous logon", .{})
-    else
-        c.srv.log(c.id, "auth", "{s} logged on from {s}", .{ s.user, s.workstation });
-    return .{ .status = Status.success, .session = s, .sign = !s.anonymous };
+    c.srv.watchSession(c.id, s.id, s.user);
+    if (s.anonymous) {
+        c.srv.log(c.id, .auth, "anonymous logon", .{});
+        return .{ .status = Status.success };
+    }
+    c.srv.log(c.id, .auth, "{s} logged on from {s}", .{ s.user, res.workstation });
+    return .{ .status = Status.success, .signer = .{ .key = s.signing_key, .always = true } };
 }
 
 /// Count and log a failed logon; the status never says which part was wrong.
@@ -397,23 +384,76 @@ fn logonFailure(c: *Conn, authenticate: ?[]const u8) SetupOutcome {
     _ = c.srv.stats.logon_failures.fetchAdd(1, .monotonic);
     const user = if (authenticate) |m| ntlm.userName(c.gpa, m) else null;
     defer if (user) |u| c.gpa.free(u);
-    c.srv.log(c.id, "auth", "logon failure for {s}", .{user orelse "(unknown user)"});
+    c.srv.log(c.id, .auth, "logon failure for {s}", .{user orelse "(unknown user)"});
     return .{ .status = Status.logon_failure };
 }
 
 /// NT hash for SMB logins; admins and unknown users look alike.
 fn lookupNtHash(c: *Conn, name: []const u8) ntlm.LookupError![16]u8 {
     const h = c.srv.host.ntHash(name) catch |e| {
-        c.srv.log(c.id, "auth", "user lookup failed: {s}", .{@errorName(e)});
+        c.srv.log(c.id, .auth, "user lookup failed: {s}", .{@errorName(e)});
         return error.NoSuchUser;
     };
     return h orelse error.NoSuchUser;
 }
 
+// ---------------------------------------------------------------- TREE_CONNECT
+
 pub const TreeOutcome = struct {
     status: u32,
     tree: ?*Tree = null,
 };
+
+/// What a TREE_CONNECT reaches, owned: the share's name, its resolved root
+/// and device, and its path as configured (for the activity view, and for
+/// noticing that the share has since changed).
+const Target = struct {
+    share: []u8,
+    root: [:0]u8,
+    configured: []u8 = &.{},
+    dev: u64 = 0,
+    read_only: bool = true,
+};
+
+fn ipcTarget(gpa: Allocator) !Target {
+    const share = try gpa.dupe(u8, "IPC$");
+    errdefer gpa.free(share);
+    return .{ .share = share, .root = try gpa.dupeSentinel(u8, "", 0) };
+}
+
+/// Share `name` as session `s` may reach it, or the status that refuses it.
+fn shareTarget(c: *Conn, s: *const Session, name: []const u8) !union(enum) { ok: Target, refused: u32 } {
+    const gpa = c.gpa;
+    // An anonymous session cannot sign, so with signing required it
+    // reaches only IPC$.
+    if (s.anonymous and c.neg.signing_required) return .{ .refused = Status.access_denied };
+    const shares = try c.srv.host.listShares(gpa);
+    defer host_mod.freeShares(gpa, shares);
+    const sh = for (shares) |sh| {
+        if (vfs.eqlFold(sh.name, name)) break sh;
+    } else return .{ .refused = Status.bad_network_name };
+    if (s.anonymous and !sh.guest_ok) return .{ .refused = Status.access_denied };
+    const path = try gpa.dupeSentinel(u8, sh.path, 0);
+    defer gpa.free(path);
+    const root = vfs.realpath(gpa, path) catch |e| {
+        c.srv.log(c.id, .tree, "share {s}: path {s} unavailable: {s}", .{ sh.name, sh.path, @errorName(e) });
+        return .{ .refused = Status.bad_network_name };
+    };
+    const dev = dirDevice(root) orelse {
+        gpa.free(root);
+        return .{ .refused = Status.bad_network_name };
+    };
+    errdefer gpa.free(root);
+    const share = try gpa.dupe(u8, sh.name);
+    errdefer gpa.free(share);
+    return .{ .ok = .{ .share = share, .root = root, .configured = try gpa.dupe(u8, sh.path), .dev = dev, .read_only = sh.read_only } };
+}
+
+/// The device of directory `path`, or null when it is no directory.
+fn dirDevice(path: [:0]const u8) ?u64 {
+    const info = vfs.statPath(path) catch return null;
+    return if (info.isDir()) info.dev else null;
+}
 
 /// SMB2 TREE_CONNECT (MS-SMB2 3.3.5.7) on a valid session. The response
 /// header's TreeId is patched to the new tree's.
@@ -429,74 +469,26 @@ pub fn treeConnect(c: *Conn, s: *Session, msg: []const u8, out: *Buf) !TreeOutco
     if (s.trees.count() >= max_trees) return .{ .status = Status.insufficient_resources };
 
     const ipc = vfs.eqlFold(name, "IPC$");
-    var share_name: []u8 = undefined;
-    var root: [:0]u8 = undefined;
-    var dev: u64 = 0;
-    var read_only = true;
-    // The share's configured path, kept for the activity view and for
-    // noticing that the share has since changed.
-    var configured: []u8 = &.{};
-    defer gpa.free(configured);
-    if (ipc) {
-        share_name = try gpa.dupe(u8, "IPC$");
-        errdefer gpa.free(share_name);
-        root = try gpa.dupeSentinel(u8, "", 0);
-    } else {
-        // An anonymous session cannot sign, so with signing required it
-        // reaches only IPC$.
-        if (s.anonymous and c.neg.signing_required) return .{ .status = Status.access_denied };
-        const shares = try c.srv.host.listShares(gpa);
-        defer host_mod.freeShares(gpa, shares);
-        const sh = for (shares) |sh| {
-            if (vfs.eqlFold(sh.name, name)) break sh;
-        } else return .{ .status = Status.bad_network_name };
-        if (s.anonymous and !sh.guest_ok) return .{ .status = Status.access_denied };
-        const host = try gpa.dupeSentinel(u8, sh.path, 0);
-        defer gpa.free(host);
-        root = vfs.realpath(gpa, host) catch |e| {
-            c.srv.log(c.id, "tree", "share {s}: path {s} unavailable: {s}", .{ sh.name, sh.path, @errorName(e) });
-            return .{ .status = Status.bad_network_name };
-        };
-        errdefer gpa.free(root);
-        // Plain returns, which the errdefer doesn't cover.
-        const info = vfs.statPath(root) catch {
-            gpa.free(root);
-            return .{ .status = Status.bad_network_name };
-        };
-        if (!info.isDir()) {
-            gpa.free(root);
-            return .{ .status = Status.bad_network_name };
-        }
-        dev = info.dev;
-        share_name = try gpa.dupe(u8, sh.name);
-        errdefer gpa.free(share_name);
-        configured = try gpa.dupe(u8, sh.path);
-        read_only = sh.read_only;
-    }
-    errdefer gpa.free(root);
-    errdefer gpa.free(share_name);
+    const target = if (ipc) try ipcTarget(gpa) else switch (try shareTarget(c, s, name)) {
+        .ok => |x| x,
+        .refused => |status| return .{ .status = status },
+    };
+    defer gpa.free(target.configured);
+    errdefer gpa.free(target.root);
+    errdefer gpa.free(target.share);
 
     const id = nextTreeId(s);
     const t = try gpa.create(Tree);
     errdefer gpa.destroy(t);
-    t.* = .{
-        .id = id,
-        .session_id = s.id,
-        .share = share_name,
-        .root = root,
-        .dev = dev,
-        .ipc = ipc,
-        .read_only = read_only,
-        .connected_ms = c.srv.nowMs(),
-    };
+    t.* = .{ .id = id, .share = target.share, .root = target.root, .dev = target.dev, .ipc = ipc, .read_only = target.read_only };
     try s.trees.put(gpa, id, t);
     // Once in the table, `t` must leave it before the errdefers above free it.
     errdefer _ = s.trees.remove(id);
-    c.srv.watchTree(c.id, s.id, id, share_name, configured, read_only);
+    c.srv.watchTree(c.id, s.id, id, target.share, target.configured, target.read_only);
     errdefer c.srv.unwatchTree(c.id, s.id, id);
 
     var flags: u32 = proto.ShareFlags.no_caching;
-    if (s.encrypt or encryptRequired(c)) flags |= proto.ShareFlags.encrypt_data;
+    if (s.protect == .seal or c.srv.encryptRequired()) flags |= proto.ShareFlags.encrypt_data;
     try out.u16_(16);
     try out.u8_(if (ipc) proto.ShareType.pipe else proto.ShareType.disk);
     try out.u8_(0);
@@ -504,7 +496,7 @@ pub fn treeConnect(c: *Conn, s: *Session, msg: []const u8, out: *Buf) !TreeOutco
     try out.u32_(0); // Capabilities
     try out.u32_(t.maxAccess());
     out.set32(36, id);
-    c.srv.log(c.id, "tree", "{s} connected to {s}", .{ s.user, share_name });
+    c.srv.log(c.id, .tree, "{s} connected to {s}", .{ s.user, target.share });
     return .{ .status = Status.success, .tree = t };
 }
 
@@ -615,9 +607,8 @@ test "NEGOTIATE settles 3.1.1, the cipher, and the preauth hash" {
     const ctx_off = wire.get32(r, hdr + 60);
     try testing.expectEqual(@as(u32, 0), ctx_off % 8);
     try testing.expectEqual(proto.NegCtx.preauth_integrity, wire.get16(r, ctx_off));
-    try testing.expectEqual(proto.Cipher.aes128_gcm, t.conn.neg.cipher);
-    try testing.expectEqual(proto.SigningAlg.aes_cmac, t.conn.neg.signing_alg);
-    try testing.expectEqualStrings("perihelion-guid!", &t.conn.neg.client_guid);
+    try testing.expectEqual(@as(?Cipher, .aes128_gcm), t.conn.neg.cipher);
+    try testing.expect(!t.conn.neg.signing_required); // as the settings say
 
     // The hash chains the request and then the response.
     var want: [64]u8 = @splat(0);
@@ -654,7 +645,7 @@ test "NEGOTIATE refusals" {
         defer gpa.free(req);
         try testing.expectEqual(cs.keep, try run(&t, req, &out));
         try testing.expectEqual(cs.status, conn_mod.statusAt(&out, 0));
-        try testing.expectEqual(@as(u16, 0), t.conn.neg.dialect);
+        try testing.expectEqual(.none, t.conn.neg.dialect);
     }
 
     // No common cipher: negotiated, but without encryption.
@@ -664,7 +655,7 @@ test "NEGOTIATE refusals" {
     defer gpa.free(req);
     _ = try run(&t, req, &out);
     try testing.expectEqual(Status.success, conn_mod.statusAt(&out, 0));
-    try testing.expectEqual(@as(u16, 0), t.conn.neg.cipher);
+    try testing.expect(t.conn.neg.cipher == null);
 
     // Other commands before NEGOTIATE end the connection.
     t.conn.neg = .{};
@@ -696,7 +687,7 @@ test "an SMB1 NEGOTIATE upgrades through the wildcard dialect" {
     defer gpa.free(req);
     _ = try run(&t, req, &out);
     try testing.expectEqual(Status.success, conn_mod.statusAt(&out, 0));
-    try testing.expectEqual(proto.Dialect.smb311, t.conn.neg.dialect);
+    try testing.expectEqual(.smb311, t.conn.neg.dialect);
 }
 
 fn treeRequest(gpa: Allocator, msg_id: u64, path: []const u8) ![]u8 {
@@ -872,7 +863,7 @@ fn logon(t: *TestConn, id: u64, user: []const u8, password: ?[]const u8, out: *B
     const auth = try ntlmAuthenticate(gpa, chal, user, password, &key);
     defer gpa.free(auth);
     const ar: ntlm.AuthResult = .{ .user = &.{}, .domain = &.{}, .workstation = &.{}, .anonymous = false, .session_key = key, .flags = client_flags };
-    const mic = ar.mic(true, mech_types);
+    const mic = ar.mic(.client_to_server, mech_types);
     const tok = try spnego.negTokenResp(gpa, .accept_incomplete, false, auth, &mic);
     defer gpa.free(tok);
     const r2 = try setupRequest(gpa, id + 1, sid, 0, tok);
@@ -905,8 +896,8 @@ test "SESSION_SETUP: NTLMv2 through SPNEGO, keys, MICs, and the signed response"
     const sid = wire.get64(out.items(), 40);
     try testing.expect(sid != 0);
     try testing.expect(wire.get32(out.items(), 16) & proto.Flags.signed == 0);
-    hashInto(&preauth, r1);
-    hashInto(&preauth, out.items());
+    crypto.preauthExtend(&preauth, r1);
+    crypto.preauthExtend(&preauth, out.items());
     const chal = try gpa.dupe(u8, (try spnego.parseClientToken(setupToken(out.items()))).mech_token);
     defer gpa.free(chal);
     try testing.expectEqual(@as(u32, 2), wire.get32(chal, 8));
@@ -916,14 +907,14 @@ test "SESSION_SETUP: NTLMv2 through SPNEGO, keys, MICs, and the signed response"
     const auth = try ntlmAuthenticate(gpa, chal, "hal", "daisy", &key);
     defer gpa.free(auth);
     const ar: ntlm.AuthResult = .{ .user = &.{}, .domain = &.{}, .workstation = &.{}, .anonymous = false, .session_key = key, .flags = client_flags };
-    const mic = ar.mic(true, mech_types);
+    const mic = ar.mic(.client_to_server, mech_types);
     const tok = try spnego.negTokenResp(gpa, .accept_incomplete, false, auth, &mic);
     defer gpa.free(tok);
     const r2 = try setupRequest(gpa, 1, sid, 0, tok);
     defer gpa.free(r2);
     _ = try run(&t, r2, &out);
     try testing.expectEqual(Status.success, conn_mod.statusAt(&out, 0));
-    hashInto(&preauth, r2);
+    crypto.preauthExtend(&preauth, r2);
 
     // The keys come from the session key and the preauth hash, and the final
     // response is signed and carries the server's MIC.
@@ -933,9 +924,9 @@ test "SESSION_SETUP: NTLMv2 through SPNEGO, keys, MICs, and the signed response"
     try testing.expect(wire.get32(o, 16) & proto.Flags.signed != 0);
     try testing.expectEqualSlices(u8, &crypto.cmacSigZeroed(&sk, o), o[48..64]);
     const fin = try spnego.parseClientToken(setupToken(o));
-    try testing.expectEqualSlices(u8, &ar.mic(false, mech_types), fin.mech_list_mic);
+    try testing.expectEqualSlices(u8, &ar.mic(.server_to_client, mech_types), fin.mech_list_mic);
     const s = t.conn.sessions.get(sid).?;
-    try testing.expect(s.state == .valid and s.sign and !s.encrypt and s.auth == null);
+    try testing.expect(s.state == .valid and s.protect == .sign and s.auth == null);
     try testing.expectEqualStrings("hal", s.user);
     try testing.expectEqualSlices(u8, &sk, &s.signing_key);
     try testing.expectEqualSlices(u8, &crypto.kdf(&key, "SMBC2SCipherKey\x00", &preauth), &s.dec_key);
@@ -966,7 +957,7 @@ test "a signed request gets a signed reply on a session that does not sign" {
     try testing.expectEqual(Status.success, try logon(&t, 0, "hal", "daisy", &out));
     const sid = wire.get64(out.items(), 40);
     const s = t.conn.sessions.get(sid).?;
-    try testing.expect(!s.sign);
+    try testing.expectEqual(.none, s.protect);
     const sk = s.signing_key;
 
     // Unsigned request, unsigned reply.
@@ -1022,10 +1013,10 @@ test "SESSION_SETUP: failures, anonymous logons, and policy" {
     try testing.expectEqual(Status.access_denied, try logon(&t, 6, "hal", "daisy", &out));
     try testing.expectEqual(@as(u32, 0), t.conn.sessions.count());
     // With a cipher, the session encrypts.
-    t.conn.neg.cipher = proto.Cipher.aes128_gcm;
+    t.conn.neg.cipher = .aes128_gcm;
     try testing.expectEqual(Status.success, try logon(&t, 8, "hal", "daisy", &out));
     try testing.expectEqual(proto.SessionFlags.encrypt_data, wire.get16(out.items(), hdr + 2));
-    try testing.expect(t.conn.sessions.get(wire.get64(out.items(), 40)).?.encrypt);
+    try testing.expect(t.conn.sessions.get(wire.get64(out.items(), 40)).?.protect == .seal);
     t.srv.cfg.encrypt = false;
 
     // Raw NTLMSSP, anonymous: a null session with an unsigned response.
@@ -1093,7 +1084,7 @@ test "TREE_CONNECT: shares, IPC$, read-only, and anonymous sessions" {
     var fbuf: [std.fs.max_path_bytes]u8 = undefined;
     const file = try std.fmt.bufPrint(&fbuf, "{s}/file", .{dir});
     try t.host.putShare(.{ .name = "file", .path = file });
-    const s = try t.addSession(false);
+    const s = try t.addSession();
     t.conn.credits.high = 64;
     var out = Buf.init(gpa);
     defer out.deinit();
@@ -1179,7 +1170,7 @@ test "fuzz: NEGOTIATE, SESSION_SETUP, and TREE_CONNECT" {
 
     try @import("../shared/fuzz.zig").run(&t, struct {
         fn one(tc: *TestConn, in: []const u8) !void {
-            _ = try tc.addSession(false);
+            _ = try tc.addSession();
             defer tc.dropSessions();
             const s = tc.conn.sessions.get(7).?;
             // Keep the tree table small: drop all but the original IPC$ tree.
@@ -1193,7 +1184,7 @@ test "fuzz: NEGOTIATE, SESSION_SETUP, and TREE_CONNECT" {
             var out = Buf.init(testing.allocator);
             defer out.deinit();
             // Once on a fresh connection (NEGOTIATE), once negotiated.
-            for ([_]u16{ 0, proto.Dialect.smb311 }) |d| {
+            for ([_]conn_mod.Negotiated.Dialect{ .none, .smb311 }) |d| {
                 tc.conn.neg = .{ .dialect = d };
                 tc.conn.credits = .{ .high = conn_mod.Credits.window };
                 out.clear();
