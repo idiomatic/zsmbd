@@ -82,12 +82,36 @@ pub fn build(b: *std.Build) void {
     const torture_step = b.step("torture", "Build zsmbt, the protocol test tool");
     torture_step.dependOn(&b.addInstallArtifact(zsmbt, .{}).step);
 
+    // zsmbw, the client workload (test/clients), for the guests it runs
+    // in, and for this host, where `zsmbw seed` makes its fixture.
+    const clients_step = b.step("clients", "Build zsmbw, the client workload, for macOS and Windows guests");
+    const client_targets = [_]std.Target.Query{
+        .{ .cpu_arch = .aarch64, .os_tag = .macos },
+        .{ .cpu_arch = .x86_64, .os_tag = .macos },
+        .{ .cpu_arch = .aarch64, .os_tag = .windows },
+        .{ .cpu_arch = .x86_64, .os_tag = .windows },
+    };
+    var client_exes: [client_targets.len]*std.Build.Step.Compile = undefined;
+    for (client_targets, &client_exes) |query, *exe_out| {
+        const zsmbw = addZsmbw(b, b.resolveTargetQuery(query), .ReleaseSafe, options);
+        exe_out.* = zsmbw;
+        const dir = b.fmt("clients/{s}-{s}", .{ @tagName(query.cpu_arch.?), @tagName(query.os_tag.?) });
+        clients_step.dependOn(&b.addInstallArtifact(zsmbw, .{
+            .dest_dir = .{ .override = .{ .custom = dir } },
+            .pdb_dir = .disabled,
+        }).step);
+    }
+    const zsmbw_host = addZsmbw(b, target, optimize, options);
+    clients_step.dependOn(&b.addInstallArtifact(zsmbw_host, .{}).step);
+
     const tests = b.addTest(.{ .root_module = mod });
     const smbd_tests = b.addTest(.{ .root_module = smbd });
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&b.addRunArtifact(tests).step);
     test_step.dependOn(&b.addRunArtifact(smbd_tests).step);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = torture_mod })).step);
+    const zsmbw_tests = b.addTest(.{ .root_module = zsmbw_host.root_module });
+    test_step.dependOn(&b.addRunArtifact(zsmbw_tests).step);
     test_step.dependOn(&b.addRunArtifact(c_test).step);
 
     // AGENTS.md's layering: src/'s imports, read from the build root, and
@@ -107,5 +131,21 @@ pub fn build(b: *std.Build) void {
     check_step.dependOn(&tests.step);
     check_step.dependOn(&smbd_tests.step);
     check_step.dependOn(&zsmbt.step);
+    check_step.dependOn(&zsmbw_host.step);
+    check_step.dependOn(&zsmbw_tests.step);
+    for (client_exes) |e| check_step.dependOn(&e.step);
     check_step.dependOn(&lib_static.step);
+}
+
+/// zsmbw for one target: std only (no libc on Windows; macOS's libc for
+/// copyfile, statfs, and xattrs), with zsmbd's version.
+fn addZsmbw(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, options: *std.Build.Step.Options) *std.Build.Step.Compile {
+    const mod = b.createModule(.{
+        .root_source_file = b.path("test/clients/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = target.result.os.tag == .macos,
+    });
+    mod.addOptions("build_options", options);
+    return b.addExecutable(.{ .name = "zsmbw", .root_module = mod });
 }

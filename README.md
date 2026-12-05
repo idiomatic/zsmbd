@@ -394,8 +394,9 @@ start (`zsmbd: --share NAME: a stored entry has that name`, exit 1).
 - [AGENTS.md](AGENTS.md): requirements and decisions.
 - [SECURITY.md](SECURITY.md): attack surface and secrets.
 - [src/smb/README.md](src/smb/README.md): libsmbd, the embeddable server.
-- [test/interop](test/interop/README.md) and [test/torture](test/torture/README.md):
-  interoperability and protocol tests.
+- [test/interop](test/interop/README.md), [test/clients](test/clients/README.md), and
+  [test/torture](test/torture/README.md): Linux, macOS, and Windows client
+  tests, and protocol tests.
 - [docs/specifications](docs/specifications/README.md): protocol specifications.
 - [CHANGELOG.md](CHANGELOG.md): changes by version.
 

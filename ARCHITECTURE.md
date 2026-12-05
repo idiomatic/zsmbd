@@ -151,6 +151,7 @@ src/
     index.html       the page, via @embedFile
 test/
   c/smoke.c          the C interface, end to end
+  clients/           zsmbw, the macOS and Windows workload
   interop/           Linux clients against a real zsmbd
   layering/          the module-dependency test
   torture/           zsmbt, the protocol test client
@@ -1475,8 +1476,13 @@ cover and why.
   `readwrite`, `dir`, `info`, `rename`, `lock`, `copychunk`, and `notify`.
 - **Interoperability.** Linux `smbclient` and the kernel's `mount -t cifs`
   (`vers=3.1.1`) are automated in [test/interop](test/interop/README.md),
-  which CI's Linux jobs run in a privileged container; Windows 11 and
-  macOS are tried by hand.
+  which CI's Linux jobs run in a privileged container. Windows 11 and
+  macOS are tried in VMs: `zsmbw` ([test/clients](test/clients/README.md)),
+  cross-compiled so the guest needs nothing installed, checks each OS's
+  own client through its file APIs (Win32 and libc calls where the exact
+  error matters), and `zsmbw client` also mounts the shares, checks the
+  dialect and signing or encryption, and runs the copy tools (`rsync`,
+  `ditto`, and `cp -c`; `robocopy`); Finder and Explorer are by hand.
 - **CI** ([.github/workflows/ci.yml](.github/workflows/ci.yml)) builds and
   tests on Fedora and Alpine (x86_64 and aarch64) and macOS, and runs
   `zsmbt` on every job. [.github/zig.sh](.github/zig.sh) downloads Zig
@@ -1521,7 +1527,7 @@ libsmbd, are in [DEVELOPMENT.md](DEVELOPMENT.md).
 
 | Check | Result |
 |---|---|
-| Unit tests | 204, passing on macOS: zsmbd's 78, libsmbd's 118, `zsmbt`'s 6, and the layering test's 2, plus the C test. On Linux (Fedora, aarch64), as root and as a non-root user, all pass: zsmbd's 78, and libsmbd's 117 with 1 skipped (the case-insensitive rename test). Every parser fuzzed. |
+| Unit tests | 211, passing on macOS: zsmbd's 78, libsmbd's 118, `zsmbt`'s 6, `zsmbw`'s 7, and the layering test's 2, plus the C test. On Linux (Fedora, aarch64), as root and as a non-root user, all pass: zsmbd's 78, and libsmbd's 117 with 1 skipped (the case-insensitive rename test). Every parser fuzzed. |
 | C interface | [smoke.c](test/c/smoke.c) passes against the static library, and once by hand against the shared one; the header compiles as C99 and C++17. |
 | `zsmbt` | 169 tests, passing on macOS, Fedora, and Alpine (aarch64). |
 | Linux interop | [run.sh](test/interop/run.sh): 38 tests, passing on Fedora (aarch64, locally, with hardware-AES build flags) and in CI on Fedora and Alpine; a Debug build without hardware AES, under heavy host load, times out on big transfers. |

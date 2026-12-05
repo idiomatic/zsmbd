@@ -19,7 +19,7 @@ accepted as a limit (noted where it applies, with why).
 | Security review | Untrusted SMB clients (before and after signing in), share confinement and symlink races, authentication and crypto, resource limits, the web console, the control socket, secrets at rest, and the CI and release supply chain | 2026-12-04 | `12a4687` |
 | Code review | libsmbd and zsmbd: correctness, clarity, and conformance to [AGENTS.md](AGENTS.md) and the [specifications](docs/specifications/README.md) | 2026-12-04 | `12a4687` |
 | Documentation audit | Every document against current behavior and [AGENTS.md](AGENTS.md) | 2026-12-04 | `12a4687` |
-| Interoperability | By hand from current macOS (Finder, `mount_smbfs`) and Windows (Explorer, `net use`) clients, with captures; [test/interop](test/interop/README.md) covers Linux in CI; `zsmbt` under `--profile samba` and `--profile windows` against those servers | 2026-12-05 (macOS 27.2, Windows 11) | `67e0070` |
+| Interoperability | Current macOS (`mount_smbfs`) and Windows (mapped drives) clients in VMs, running `zsmbw client` ([test/clients](test/clients/README.md)), and Finder and Explorer by hand, with captures; [test/interop](test/interop/README.md) covers Linux in CI; `zsmbt` under `--profile samba` and `--profile windows` against those servers | 2026-12-05 (macOS 27.2, Windows 11) | `67e0070` |
 | Performance baseline | Sequential read and write throughput (signed and encrypted), metadata-heavy work (Finder listings, `git status`, `rsync`), server-side copies, and latency by connection count, from Linux and macOS clients; profile the hot paths; record the numbers here | Never | |
 | Crash consistency | Kill `serve` at many points (mid-write, mid-rename, during a store or users-file rewrite, with delete-on-close pending); check the store, the text files, and the shares afterward, and that clients reconnect | Never | |
 | Fuzzing campaign | Long ReleaseSafe `--fuzz` runs of every target ([SECURITY.md](SECURITY.md#fuzzing)), on macOS and Linux, beyond CI's weekly 5 hours; triage and fix what's found | Never | |
@@ -139,7 +139,8 @@ Known gaps, the client's reaction unverified:
 
 #### Windows
 
-Tried by hand ([ARCHITECTURE.md](ARCHITECTURE.md) section 13).
+Tried in a VM, with [zsmbw](test/clients/README.md) and by hand
+([ARCHITECTURE.md](ARCHITECTURE.md) section 13).
 Untried: guests (refused by default as insecure guest logons), port
 445, and Office-style locking.
 
@@ -154,6 +155,11 @@ nothing on the wire; compare with Samba before acting:
   NFC.
 * `fcntl` byte-range locks fail with `ENOTSUP`; `flock` sends LOCK and
   works.
+* `flock` sends one LOCK (exclusive, fail-immediately, the whole file)
+  for the first lock; then a second descriptor of the same process is
+  granted locally, and another process is refused locally
+  (`EWOULDBLOCK`). [zsmbw](test/clients/README.md)'s `flock` step asks a
+  second process.
 * One Finder eject took 11 s; with the same windows open, two more took
   0.2 s.
 

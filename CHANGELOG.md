@@ -5,6 +5,9 @@ the version lives in [build.zig.zon](build.zig.zon), and each release is tagged 
 
 ## Unreleased
 
+### Added
+- `zsmbw`, the client workload ([test/clients](test/clients/README.md)): `zig build clients` cross-compiles it for macOS and Windows guests, where it checks the OS's own SMB client step by step through file APIs; `zsmbw client` also mounts the shares, checks the connection, and runs the OS's copy tools.
+
 ### Changed
 - zsmbd is simpler, and several features are gone; the list below says what to do instead. zsmbd now needs no library beyond libc, so a musl build is fully static.
 - The web console is its own process: `zsmbd --config FILE --users FILE web [ADDR:]PORT` runs it in the foreground until Ctrl-C, beside `serve`, which no longer contains it. It works as the CLI does, editing the files and telling `serve` through the control socket, from which it also gets `serve`'s shares, users, and activity (control socket: `kick ID` and `list activity`). It can't manage a part `serve` keeps in memory.
