@@ -29,8 +29,9 @@ pub fn run(c: *Cli) !void {
             return error.Usage;
     }
     if (c.db.users == null) {
-        const text = try readStdin(c);
-        defer cli.freeSecret(c, text);
+        const buf = try c.gpa.alloc(u8, max_stdin + 1);
+        defer cli.freeSecret(c, buf);
+        const text = try readStdin(c, buf);
         spec.addText("stdin", text) catch |e| return badSpec("--users -", e);
     }
     for (spec.shares.items) |x| c.db.addEphemeralShare(x) catch |e| return refused("--share", x.name, e);
@@ -132,14 +133,23 @@ fn badSpec(opt: []const u8, e: anyerror) error{Usage} {
     return error.Usage;
 }
 
+/// The most `--users -` reads: about 15,000 users-file lines.
 const max_stdin = 1024 * 1024;
 
-/// All of stdin (the users file of `--users -`); the caller frees it.
-fn readStdin(c: *Cli) ![]u8 {
-    return c.stdinReader().allocRemaining(c.gpa, .limited(max_stdin)) catch |e| switch (e) {
-        error.OutOfMemory => return e,
-        else => return error.Store,
+/// All of stdin (the users file of `--users -`), read into `buf` (at least
+/// `max_stdin + 1` bytes, allocated whole so no growth leaves a copy of
+/// the hashes behind); the reader's own buffer is wiped after.
+fn readStdin(c: *Cli, buf: []u8) ![]u8 {
+    defer c.wipeStdin();
+    const n = c.stdinReader().readSliceShort(buf) catch |e| {
+        std.debug.print("zsmbd: --users -: cannot read stdin: {s}\n", .{@errorName(e)});
+        return error.Reported;
     };
+    if (n > max_stdin) {
+        std.debug.print("zsmbd: --users -: more than {d} bytes on stdin\n", .{max_stdin});
+        return error.Reported;
+    }
+    return buf[0..n];
 }
 
 // ---------------------------------------------------------------- control hooks

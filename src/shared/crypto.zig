@@ -85,11 +85,16 @@ fn md4Block(h: *[4]u32, block: *const [64]u8) void {
 /// NT one-way function: MD4 of the UTF-16LE password.
 pub fn ntHash(gpa: std.mem.Allocator, password: []const u8) ![16]u8 {
     var list: std.ArrayList(u8) = .empty;
-    defer list.deinit(gpa);
+    defer {
+        std.crypto.secureZero(u8, list.allocatedSlice());
+        list.deinit(gpa);
+    }
+    // Room for the whole encoding up front, so no growth leaves a copy of
+    // the password behind: each UTF-8 byte is at most two UTF-16 bytes.
+    try list.ensureTotalCapacityPrecise(gpa, 2 * password.len);
     try @import("wire.zig").appendUtf16(gpa, &list, password);
     var out: [16]u8 = undefined;
     md4(&out, list.items);
-    std.crypto.secureZero(u8, list.items);
     return out;
 }
 
@@ -278,6 +283,15 @@ test "md4 vectors" {
     try std.testing.expectEqualSlices(u8, &hex("d79e1c308aa5bbcdeea8ed63df412da9"), &out);
     const nt = try ntHash(std.testing.allocator, "Password");
     try std.testing.expectEqualSlices(u8, &hex("a4f49c406510bdcab6824ee7c30fd852"), &nt);
+}
+
+test "ntHash encodes the password in one allocation, leaving no stray copy" {
+    // A second allocation or a resize would mean a grown buffer, its old
+    // copy of the password freed unwiped.
+    var fa: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = 1, .resize_fail_index = 0 });
+    const pw = "open the pod bay doors, hal: é ✓ 🙂; I am afraid I cannot do that, Dave: é ✓ 🙂";
+    const h = try ntHash(fa.allocator(), pw);
+    try std.testing.expectEqual(try ntHash(std.testing.allocator, pw), h);
 }
 
 test "cmac: RFC 4493 vector, and the zeroed-signature variant" {

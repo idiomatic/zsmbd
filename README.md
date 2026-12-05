@@ -168,8 +168,9 @@ socket owned by another user), nothing changes ("nothing was changed:
 permission on its socket, the change goes to the file. Commands that only
 read, such as `get`, don't ask.
 
-A mistyped command, or one missing its file, prints its synopsis and
-exits 2; other failures exit 1. Passwords come from stdin, one per line,
+A mistyped command (an unknown `share` or `user` verb, or a listen
+address that isn't an IP address), or one missing its file, prints its
+synopsis and exits 2; other failures exit 1. Passwords come from stdin, one per line,
 unechoed at a terminal; only empty ones are refused. A user has an SMB
 password (stored as its NT hash) or none, which signs in nowhere; `user
 list` prints each name with `password` or `no password`. `share comment
@@ -187,6 +188,9 @@ SHARE ""` clears a comment.
 ```bash
 zsmbd --config zsmbd.conf set encrypt yes
 ```
+
+Booleans are stored and printed as `yes` or `no`; `true`/`false`,
+`on`/`off`, and `1`/`0` are read too.
 
 Settings changed in the web console, or with `zsmbd set` while `serve`
 runs, apply at once; hand edits to them apply when `serve` restarts or
@@ -226,7 +230,9 @@ ones included, which it refuses to change), and its JSON API also gives
 the live activity and can disconnect a client; with no `serve` answering,
 it lists its files and has no activity. Like the CLI, it refuses a change
 a running `serve` wouldn't read (HTTP 409), or couldn't be asked about
-(502); every failure of its JSON API is `{"error": "…"}`.
+(502, as are its lists and activity then); every failure of its JSON API
+is `{"error": "…"}`. It holds at most 64 connections, 16 per host, and
+each request has 30 s to arrive.
 
 In the Shares panel, turning Read-only on or Allow guests off disconnects
 the share's connections, after a confirmation giving the count. The Set
@@ -252,8 +258,8 @@ beside the first of them (`zsmbd.conf.sock` for `--config zsmbd.conf`,
 else `users.sock` for `--users users`; mode 0600, same user or root only).
 Changes from the CLI and the web console reach the running server through
 it, so a tightening change (read-only on, guests off, a share moved or
-deleted, a user's SMB password removed, `signing_required` or `encrypt`
-turned on) drops the affected connections at once:
+deleted, a user's SMB password changed or removed, `signing_required` or
+`encrypt` turned on) drops the affected connections at once:
 
 ```
 $ zsmbd --config zsmbd.conf share readonly docs
@@ -261,7 +267,8 @@ zsmbd: docs: 1 connection dropped; each
 reconnects under the new rules
 ```
 
-A relaxing change drops no one, and applies to new connections: a client
+A changed password drops only the sessions that signed in with the old
+one. A relaxing change drops no one, and applies to new connections: a client
 keeps the read-only view, or its guest refusal, until it reconnects (for
 example, by unmounting and mounting the share again).
 
@@ -295,7 +302,12 @@ defaults.
 | `--users FILE` | memory | FILE |
 | `--config FILE --users FILE` | FILE | FILE |
 
-Every command takes the same flags. Hand edits apply without a restart
+Every command takes the same flags. A file's directory is created only by
+its first write, so commands that only read create nothing. A rewrite
+keeps a symlink (the file it names is replaced; a link to a missing file
+is refused), the owner (when run as root), and the mode, but no looser
+than 0600 for the users file; new files get 0600 (users) or 0644
+(config). Hand edits apply without a restart
 (settings excepted) and are checked by the rules the CLI applies (names,
 absolute share paths, no control characters); a file that breaks one is
 reported as `FILE:LINE: rule`, and changes are refused until it's fixed.
@@ -348,8 +360,8 @@ zsmbd --users - serve \
   relative to where `serve` starts (it is made absolute) and can't contain
   a colon.
 * `--users -` (`serve` only) reads users-file lines (`name:nt_hash`) from
-  stdin: the only users, in memory. No flag takes logins, since that would
-  put secrets in the argument list.
+  stdin (at most 1 MiB): the only users, in memory. No flag takes logins,
+  since that would put secrets in the argument list.
 
 Ephemeral entries can't change until `serve` exits. The web console shows
 an ephemeral share with its switches disabled and refuses changes to any
@@ -360,13 +372,18 @@ start (`zsmbd: --share NAME: a stored entry has that name`, exit 1).
 
 ## Security
 
-- NT hashes are password-equivalent. zsmbd writes the users file with mode
-  0600, and warns when others can read it.
+- NT hashes are password-equivalent. zsmbd keeps the users file at mode
+  0600 or tighter, and warns when others can read it.
+- Failed SMB logons are answered one per 500 ms per host (an IPv4 address
+  or IPv6 /64), however many connections it opens: about two guesses a
+  second. Limit: a host flooding failures delays its own later ones, a
+  real user's behind the same NAT too.
 - The web console listens on localhost by default and has no TLS; reach it
   remotely through an SSH tunnel (`ssh -L 8445:127.0.0.1:8445 HOST`) or a
   TLS proxy, since it carries SMB passwords (hashed on the server). Its
   sign-in link is as good as a password while `zsmbd web` runs; stopping
-  it revokes the link.
+  it revokes the link. Its page runs only its own script, named by hash
+  in its Content Security Policy.
 
 [SECURITY.md](SECURITY.md) maps untrusted input and secrets.
 

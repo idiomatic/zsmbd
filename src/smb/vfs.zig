@@ -210,7 +210,7 @@ pub fn statPath(path: [:0]const u8) Error!Info {
     return statAt(c.AT.FDCWD, path.ptr);
 }
 
-fn lstatPath(path: [:0]const u8) Error!Info {
+pub fn lstatPath(path: [:0]const u8) Error!Info {
     return lstatAt(c.AT.FDCWD, path.ptr);
 }
 
@@ -430,13 +430,18 @@ pub fn listDir(gpa: Allocator, dirfd: Fd) Error![][]u8 {
         for (out.items) |n| gpa.free(n);
         out.deinit(gpa);
     }
-    while (c.readdir(d)) |ent| {
+    while (true) {
+        // readdir(3) ends and fails alike with null; only errno tells.
+        c._errno().* = 0;
+        const ent = c.readdir(d) orelse break;
         const name = std.mem.sliceTo(@as([*:0]const u8, @ptrCast(&ent.name)), 0);
         if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
         // Room first, so a failed append can't strand the copy.
         try out.ensureUnusedCapacity(gpa, 1);
         out.appendAssumeCapacity(try gpa.dupe(u8, name));
     }
+    const e = c._errno().*;
+    if (e != 0) return mapErrno(@fromBackingInt(@intCast(e)));
     return out.toOwnedSlice(gpa);
 }
 
@@ -571,8 +576,12 @@ fn joinZ(gpa: Allocator, a: []const u8, b: []const u8) ![:0]u8 {
     return std.fmt.allocPrintSentinel(gpa, "{s}/{s}", .{ a, b }, 0);
 }
 
-/// Case-insensitive match of a single component within `dir`.
+/// Case-insensitive match of a single component within `dir`, which has
+/// no exact match. It lists the directory, so creating N names in one
+/// costs O(N²); a case-insensitive volume (APFS by default) has already
+/// answered, and is skipped.
 fn findCaseless(gpa: Allocator, dir: [:0]const u8, name: []const u8) Error!?[]u8 {
+    if (foldsCase(dir)) return null;
     const fd = openDir(dir) catch return null;
     defer closeFd(fd);
     const names = try listDir(gpa, fd);
@@ -582,6 +591,18 @@ fn findCaseless(gpa: Allocator, dir: [:0]const u8, name: []const u8) Error!?[]u8
     }
     return null;
 }
+
+/// Whether the volume holding `dir` is known to match names regardless of
+/// case, so a lookup that missed missed every spelling (its folding is
+/// wider than `eqlFold`'s ASCII). Only macOS says so (pathconf(2)); Linux
+/// casefolding, per directory, is listed.
+fn foldsCase(dir: [:0]const u8) bool {
+    if (!is_darwin) return false;
+    const _PC_CASE_SENSITIVE = 11;
+    return pathconf(dir.ptr, _PC_CASE_SENSITIVE) == 0;
+}
+
+extern "c" fn pathconf(path: [*:0]const u8, name: c_int) c_long;
 
 pub fn eqlFold(a: []const u8, b: []const u8) bool {
     return std.ascii.eqlIgnoreCase(a, b);
@@ -915,4 +936,25 @@ test "client offsets beyond off_t are refused, not trapped" {
     try std.testing.expectError(error.Invalid, pread(-1, &.{}, std.math.maxInt(u64)));
     try std.testing.expectError(error.Invalid, pwriteAll(-1, "x", std.math.maxInt(i64)));
     try std.testing.expectError(error.Invalid, truncate(-1, 1 << 63));
+}
+
+test "times NT can't hold saturate rather than trap" {
+    try std.testing.expectEqual(@as(u64, 0), ts(std.math.minInt(i64), 0));
+    try std.testing.expectEqual(@as(u64, std.math.maxInt(u64)), ts(std.math.maxInt(i64), 999_999_999));
+    try std.testing.expectEqual(proto.nt_epoch_delta, ts(0, 0));
+}
+
+test "a name in another case resolves to the file" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "Hal.txt", .data = "hal" });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(std.testing.io, &buf)];
+    const r = try resolve(gpa, root, "hal.TXT");
+    defer r.deinit(gpa);
+    try std.testing.expect(r.info != null);
+    const none = try resolve(gpa, root, "art.txt");
+    defer none.deinit(gpa);
+    try std.testing.expect(none.info == null);
 }

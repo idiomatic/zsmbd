@@ -21,6 +21,11 @@ its config and users files in a temporary directory.
 | control socket | CLI and web console against the mount | `readonly` denies writes, `readwrite` keeps the old view, a remount picks up the change, the console's activity shows the mount, the console's Read-only drops it, `nopasswd` drops the client |
 | encryption required | `smbclient` | traffic is encrypted, 20 parallel sessions |
 | signing off | `smbclient` | guests read a guest share, are refused elsewhere, and get no warning |
+| stopping | `kill` | each time the server is stopped (3 times), SIGTERM ends `serve` with status 0 and it removes its control socket; then `zsmbd web` exits 0 |
+
+38 tests in all (with the kernel group). Each server start waits for
+`serve`'s own control-socket line in its log, and the console is started
+as the `zsmbd` process itself, so its stop can be checked.
 
 Kernel tests need root, the host's `cifs` module, and a privileged
 container (`--privileged`, or `--cap-add ALL` for Apple's `container`).

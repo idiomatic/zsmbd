@@ -13,6 +13,7 @@ the version lives in [build.zig.zon](build.zig.zon), and each release is tagged 
 - The web console's SMB password form sends the password to the server, which hashes it.
 - `user list` prints `password` or `no password` for each user.
 - libsmbd (Zig, unstable before 1.0): `Server.log` and `Server.logAt` take an `EventKind` instead of a string, and `Server.deinitMonitor` is gone (`deinit` does its work). The C interface is unchanged.
+- Settings' booleans are written `yes` or `no` (`get` prints them so); `true`, `false`, `on`, `off`, `1`, and `0` are still read.
 - The code is reorganized: `serve` in its own file, CREATE and rename in named steps, enums for protection, dialect, and cipher in place of flags, and dead fields removed.
 
 ### Removed
@@ -33,6 +34,15 @@ the version lives in [build.zig.zon](build.zig.zon), and each release is tagged 
 - `zsmbd web` and the CLI could write files a running `serve` doesn't read and report success; they now ask `serve` for its files (`list sources` on the control socket) and refuse such a change.
 - Some console API failures closed the connection without a response; every failure now gets a JSON error, naming the file and line of a broken file.
 - Hand edits to the configuration and users files are checked by the same rules as the CLI, reported as `file:line`.
+- Changing a user's SMB password (CLI or console) now drops their sessions that signed in with the old one; sessions keep only a keyed digest of the NT hash.
+- Failed logons are paced per host (an IPv4 address or IPv6 /64), one answer per 500 ms across its connections, instead of per connection.
+- A frame's copy-chunk requests may move at most 16 MiB; large reply buffers are freed after use; the activity view is capped (new `truncated`, `sessions_omitted`, and `trees_omitted` fields); error replies on a signing session are signed; and more key material is wiped.
+- File handling: a failed CREATE leaves nothing behind and deletes nothing; a replacing rename checks its target under the lock it renames in; a case-only rename's temporary name is random and replaces nothing; MAXIMUM_ALLOWED on a read-only file keeps DELETE; DELETE no longer needs the host to open the file; a directory listing error is reported, not a shortened list; lock ranges past 2^64 − 1 get `STATUS_INVALID_LOCK_RANGE`; CREATE's overwrite notifies watchers; far-future timestamps no longer crash. Lookups on case-insensitive macOS volumes no longer list the directory.
+- The console fails closed: when `serve` can't be asked for its lists or activity, it answers 502 rather than acting as if no `serve` ran. Each request must arrive within 30 s, at most 16 console connections per host, and the page's CSP admits only its own script, by hash. `[::ffff:127.0.0.1]` counts as loopback. Stopping `zsmbd web` no longer waits on a blocked request, and accept errors no longer spin or stop a listener.
+- Each edit of the configuration or users file keeps a symlink, the file's owner, and its mode (the users file at most 0600); read-only commands no longer create directories.
+- An unknown `share` or `user` verb, and a listen address whose host isn't an IP address, are usage errors (exit 2).
+- Secrets are wiped in more places: stdin buffers, NT hash lists, an overlong password line, and `ntHash`'s buffer. A password prompt restores echo on SIGQUIT and SIGHUP too.
+- CI: documentation-only pushes skip the builds (tags never do), Zig is pinned by SHA-256 on macOS too, checkouts keep no credentials, and a release fails unless its tag is on `main`; a test enforces the layering rule.
 - Turning `signing_required` on now drops every connection that negotiated without it, and refuses guests on shares even on connections opened before the change. Turning `encrypt` on now refuses a session whose sign-in straddled the change.
 - The control socket no longer crashes a Debug build when a peer goes silent: its 2 s timeouts go through `std.Io`.
 - Web console sessions travel in an `Authorization: Bearer` header the page keeps in `sessionStorage` (per tab), not a cookie, which browsers would also send to other servers on `localhost`.

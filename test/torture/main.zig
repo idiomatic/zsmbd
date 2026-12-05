@@ -156,10 +156,14 @@ const Fixture = struct {
     addr: net.IpAddress,
 
     fn start(gpa: Allocator, io: Io, exe: []const u8) !Fixture {
-        var rnd: [8]u8 = undefined;
-        io.random(&rnd);
-        const id = std.fmt.bytesToHex(rnd[0..4].*, .lower);
-        const password = try std.fmt.allocPrint(gpa, "{x}", .{std.mem.readInt(u64, &rnd, .little)});
+        // Drawn separately: the run directory's name, which anyone may
+        // read, tells nothing of the password.
+        var id_rnd: [4]u8 = undefined;
+        io.random(&id_rnd);
+        const id = std.fmt.bytesToHex(id_rnd, .lower);
+        var pw_rnd: [8]u8 = undefined;
+        io.random(&pw_rnd);
+        const password = try std.fmt.allocPrint(gpa, "{x}", .{std.mem.readInt(u64, &pw_rnd, .little)});
         errdefer gpa.free(password);
         const dir = try std.fmt.allocPrint(gpa, "var/torture/{s}", .{id});
         errdefer gpa.free(dir);

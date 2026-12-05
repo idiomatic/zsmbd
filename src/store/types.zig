@@ -13,7 +13,32 @@ pub const Error = error{
     /// An ephemeral entry would hide a stored one of the same name.
     NameTaken,
     OutOfMemory,
+    /// The task was canceled (a stopping `serve` or `zsmbd web`).
+    Canceled,
 };
+
+/// Appends `x` to a list of records holding secrets (NT hashes): when the
+/// list grows, its old buffer is wiped before it's freed.
+pub fn appendSecret(comptime T: type, gpa: Allocator, list: *std.ArrayList(T), x: T) Allocator.Error!void {
+    if (list.items.len == list.capacity) {
+        var grown: std.ArrayList(T) = try .initCapacity(gpa, @max(8, 2 * list.capacity));
+        grown.appendSliceAssumeCapacity(list.items);
+        deinitSecret(T, gpa, list);
+        list.* = grown;
+    }
+    list.appendAssumeCapacity(x);
+}
+
+/// Frees a list of records holding secrets, wiped first (the spare
+/// capacity too, where removed records may linger).
+pub fn deinitSecret(comptime T: type, gpa: Allocator, list: *std.ArrayList(T)) void {
+    const bytes = std.mem.sliceAsBytes(list.allocatedSlice());
+    std.crypto.secureZero(u8, bytes);
+    // `rawFree`, as `free` would but without first filling the buffer
+    // with `undefined`, so a test's allocator can see it was wiped.
+    if (bytes.len > 0) gpa.rawFree(bytes, .of(T), @returnAddress());
+    list.* = .empty;
+}
 
 /// The names of the server settings, the vocabulary of every store; what
 /// each means is policy's (`auth.settings`).
@@ -96,6 +121,39 @@ pub fn freeShares(gpa: Allocator, shares: []Share) void {
 pub fn freeUsers(gpa: Allocator, users: []User) void {
     for (users) |u| gpa.free(u.name);
     gpa.free(users);
+}
+
+/// An allocator that notes any buffer freed with bytes still set, for
+/// tests of the code that wipes secrets. It never resizes in place, so
+/// growth shows as a free.
+const WipeCheck = struct {
+    child: Allocator,
+    dirty: bool = false,
+
+    pub fn allocator(w: *WipeCheck) Allocator {
+        return .{ .ptr = w, .vtable = &.{ .alloc = alloc, .resize = Allocator.noResize, .remap = Allocator.noRemap, .free = free } };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, a: std.mem.Alignment, ret: usize) ?[*]u8 {
+        const w: *WipeCheck = @ptrCast(@alignCast(ctx));
+        return w.child.rawAlloc(len, a, ret);
+    }
+
+    fn free(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, ret: usize) void {
+        const w: *WipeCheck = @ptrCast(@alignCast(ctx));
+        if (std.mem.indexOfNone(u8, m, &.{0}) != null) w.dirty = true;
+        w.child.rawFree(m, a, ret);
+    }
+};
+
+test "lists of secrets are wiped as they grow and when freed" {
+    var w: WipeCheck = .{ .child = std.testing.allocator };
+    const Rec = struct { nt_hash: [16]u8 };
+    var list: std.ArrayList(Rec) = .empty;
+    for (0..40) |i| try appendSecret(Rec, w.allocator(), &list, .{ .nt_hash = @splat(@intCast(i + 1)) });
+    _ = list.orderedRemove(0);
+    deinitSecret(Rec, w.allocator(), &list);
+    try std.testing.expect(!w.dirty);
 }
 
 /// `items` sorted by name, ignoring ASCII case.

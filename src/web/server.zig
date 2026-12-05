@@ -24,12 +24,42 @@ const db_mod = @import("../store/store.zig");
 const Db = db_mod.Db;
 const auth = @import("../policy/auth.zig");
 const timed = @import("../shared/timed.zig");
+const accept = @import("../shared/accept.zig");
+const crypto = @import("../shared/crypto.zig");
 const control = @import("../control/control.zig");
 
 const index_html = @embedFile("index.html");
 const session_ttl_ms: i64 = 12 * 60 * 60 * 1000;
 const max_body = 64 * 1024;
+/// Open console connections; a browser keeps about six per origin, so this
+/// leaves room for several tabs and `curl`.
 const max_conns = 64;
+/// Open console connections from one host (`HostKey`), so one can't hold
+/// all `max_conns`: room for a browser's six per origin, two or three
+/// times over.
+const max_host_conns = 16;
+
+/// The page's one inline script, as the CSP's hash source names it
+/// (`'sha256-BASE64'`), so the browser runs that script and no other: an
+/// injected `<script>` or `on…` attribute doesn't match. Computed from the
+/// embedded page, so it follows every edit.
+const script_hash = blk: {
+    @setEvalBranchQuota(10_000_000);
+    const open_tag = "<script>";
+    if (std.mem.count(u8, index_html, "<script") != 1) @compileError("index.html must have exactly one <script> element");
+    const start = (std.mem.indexOf(u8, index_html, open_tag) orelse @compileError("index.html's script must open with a bare <script>")) + open_tag.len;
+    const end = std.mem.indexOfPos(u8, index_html, start, "</script>").?;
+    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(index_html[start..end], &digest, .{});
+    var b64: [std.base64.standard.Encoder.calcSize(digest.len)]u8 = undefined;
+    _ = std.base64.standard.Encoder.encode(&b64, &digest);
+    const out = "'sha256-" ++ b64 ++ "'";
+    break :blk out;
+};
+
+/// The page's Content-Security-Policy: its own script (by hash) and inline
+/// styles, requests to this origin only, and no framing.
+const page_csp = "default-src 'none'; script-src " ++ script_hash ++ "; style-src 'unsafe-inline'; connect-src 'self'; img-src data:; frame-ancestors 'none'";
 
 /// What the activity view shows when no `serve` answers.
 const no_activity =
@@ -38,6 +68,23 @@ const no_activity =
 
 /// A sign-in or session token: 32 random bytes as hex.
 pub const Token = [64]u8;
+
+/// The host a console connection comes from, as `serve` counts SMB ones: an
+/// IPv4 address (in IPv4-mapped form) or an IPv6 /64, so one host's many
+/// addresses count once.
+const HostKey = [16]u8;
+
+fn hostKey(addr: net.IpAddress) HostKey {
+    return switch (addr) {
+        .ip4 => |x| (@as([10]u8, @splat(0)) ++ [2]u8{ 0xff, 0xff }) ++ x.bytes,
+        .ip6 => |x| if (isMapped(x.bytes)) x.bytes else x.bytes[0..8].* ++ @as([8]u8, @splat(0)),
+    };
+}
+
+/// An IPv4-mapped IPv6 address (`::ffff:a.b.c.d`, RFC 4291 2.5.5.2).
+fn isMapped(b: [16]u8) bool {
+    return std.mem.allEqual(u8, b[0..10], 0) and b[10] == 0xff and b[11] == 0xff;
+}
 
 /// A listening console: its socket, its sign-in token, its accept loop,
 /// and its connections' tasks.
@@ -73,12 +120,17 @@ pub const Admin = struct {
     running: ?*Running = null,
     /// The console listens on a loopback address, so requests must name it.
     loopback: std.atomic.Value(bool) = .init(false),
-    /// Every read and write on a console connection, including the wait for
-    /// the next request on a kept-alive one, gives up after this, so idle or
-    /// stalled clients can't hold the `max_conns` connections.
-    io_timeout: Io.Clock.Duration = .{ .raw = .fromSeconds(30), .clock = .awake },
-    /// Open HTTP connections, each a task; at most `max_conns`.
-    conns: std.atomic.Value(u32) = .init(0),
+    /// A console connection waits this long for a request (idle, on a
+    /// kept-alive one); the request's head and body, from its first byte,
+    /// must then all arrive within this, so a client trickling bytes can't
+    /// hold a connection (a request takes milliseconds); and each write of
+    /// the response gives up after this.
+    request_timeout: Io.Clock.Duration = .{ .raw = .fromSeconds(30), .clock = .awake },
+    /// Open HTTP connections, each a task; at most `max_conns` (guarded by
+    /// `mutex`, with `hosts`).
+    conns: u32 = 0,
+    /// Open HTTP connections by host; at most `max_host_conns` each.
+    hosts: std.AutoHashMapUnmanaged(HostKey, u32) = .empty,
 
     fn nowMs(a: *Admin) i64 {
         return Io.Clock.real.now(a.io).toMilliseconds();
@@ -97,11 +149,12 @@ pub const Admin = struct {
         // The bound address: port 0 becomes a real one.
         r.* = .{ .server = server, .addr = server.socket.address, .token = token };
         errdefer r.server.deinit(a.io);
+        // Before the first request can arrive.
+        a.loopback.store(isLoopback(r.addr), .release);
         r.accepting = try a.io.concurrent(acceptLoop, .{ a, r });
         a.running = r;
-        a.loopback.store(isLoopback(addr), .release);
-        std.log.info("zsmbd {s}: admin web UI on http://{f}/", .{ @import("build_options").version, addr });
-        if (!isLoopback(addr)) std.log.warn("the web console on {f} is plain HTTP: its sign-in token, session tokens, and passwords cross the network readable; put TLS in front of it or reach it through an SSH tunnel", .{addr});
+        std.log.info("zsmbd {s}: admin web UI on http://{f}/", .{ @import("build_options").version, r.addr });
+        if (!isLoopback(r.addr)) std.log.warn("the web console on {f} is plain HTTP: its sign-in token, session tokens, and passwords cross the network readable; put TLS in front of it or reach it through an SSH tunnel", .{r.addr});
     }
 
     /// The running console's sign-in link (`http://ADDR/#token=TOKEN`), in
@@ -141,39 +194,72 @@ pub const Admin = struct {
         _ = a.stop();
         a.clearSessionsLocked();
         a.sessions.deinit(a.gpa);
+        a.hosts.deinit(a.gpa);
     }
 
     fn acceptLoop(a: *Admin, r: *Running) void {
         while (true) {
             const stream = r.server.accept(a.io) catch |e| {
-                if (e == error.Canceled) return;
-                std.log.warn("admin accept: {s}", .{@errorName(e)});
-                continue;
+                if (accept.handle(a.io, "admin", e)) continue;
+                return;
             };
-            if (a.conns.fetchAdd(1, .acq_rel) >= max_conns) {
-                _ = a.conns.fetchSub(1, .acq_rel);
+            if (!a.admit(stream.socket.address)) {
                 stream.close(a.io);
                 continue;
             }
             r.conns.concurrent(a.io, connMain, .{ a, stream }) catch {
-                _ = a.conns.fetchSub(1, .acq_rel);
+                a.release(stream.socket.address);
                 stream.close(a.io);
             };
         }
     }
 
+    /// Counts a connection from `peer`; false, counting nothing, when the
+    /// console or that host is at its limit.
+    fn admit(a: *Admin, peer: net.IpAddress) bool {
+        a.mutex.lockUncancelable(a.io);
+        defer a.mutex.unlock(a.io);
+        if (a.conns >= max_conns) return false;
+        const got = a.hosts.getOrPut(a.gpa, hostKey(peer)) catch return false;
+        if (!got.found_existing) got.value_ptr.* = 0;
+        if (got.value_ptr.* >= max_host_conns) return false;
+        got.value_ptr.* += 1;
+        a.conns += 1;
+        return true;
+    }
+
+    /// Uncounts a connection `admit` counted.
+    fn release(a: *Admin, peer: net.IpAddress) void {
+        a.mutex.lockUncancelable(a.io);
+        defer a.mutex.unlock(a.io);
+        a.conns -= 1;
+        const key = hostKey(peer);
+        const n = a.hosts.getPtr(key).?;
+        n.* -= 1;
+        if (n.* == 0) _ = a.hosts.remove(key);
+    }
+
+    /// Serves one connection `admit` counted, and uncounts it.
     fn connMain(a: *Admin, stream: net.Stream) void {
-        defer _ = a.conns.fetchSub(1, .acq_rel);
+        defer a.release(stream.socket.address);
         defer stream.close(a.io);
         var rbuf: [16 * 1024]u8 = undefined;
         // Requests carry tokens and passwords.
         defer std.crypto.secureZero(u8, &rbuf);
         var wbuf: [16 * 1024]u8 = undefined;
         var r: timed.Reader = .init(stream, a.io, &rbuf);
-        r.timeout = .{ .duration = a.io_timeout };
-        var w: timed.Writer = .init(stream, a.io, &wbuf, .{ .duration = a.io_timeout });
+        var w: timed.Writer = .init(stream, a.io, &wbuf, .none);
         var hs = http.Server.init(&r.interface, &w.interface);
         while (true) {
+            // The wait for a request (idle, on a kept-alive connection).
+            r.timeout = .{ .duration = a.request_timeout };
+            _ = r.interface.peekByte() catch return;
+            // Then one deadline for its head and body, however they
+            // trickle in, and for each write of its response one of its
+            // own, so a request that came late in the idle wait still
+            // gets its answer.
+            r.timeout = (Io.Timeout{ .duration = a.request_timeout }).toDeadline(a.io);
+            w.timeout = .{ .duration = a.request_timeout };
             var req = hs.receiveHead() catch return;
             a.handle(&req) catch |e| {
                 if (e != error.Canceled) std.log.warn("admin request failed: {s}", .{@errorName(e)});
@@ -297,7 +383,7 @@ pub const Admin = struct {
                 .{ .name = "cache-control", .value = "no-store" },
                 .{ .name = "x-frame-options", .value = "DENY" },
                 .{ .name = "x-content-type-options", .value = "nosniff" },
-                .{ .name = "content-security-policy", .value = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src data:; frame-ancestors 'none'" },
+                .{ .name = "content-security-policy", .value = page_csp },
                 .{ .name = "referrer-policy", .value = "no-referrer" },
             } });
         }
@@ -364,12 +450,12 @@ pub const Admin = struct {
     /// Tells `serve` about a change (`share NAME`, `user NAME`, or
     /// `settings`) and returns how many connections it dropped; 0 when no
     /// `serve` answers, which then sees the change at its next connection.
-    fn tell(a: *Admin, comptime fmt: []const u8, args: anytype) usize {
+    fn tell(a: *Admin, comptime fmt: []const u8, args: anytype) error{Canceled}!usize {
         const path = a.control orelse return 0;
         var line: [control.max_line]u8 = undefined;
         const text = std.fmt.bufPrint(&line, fmt, args) catch return 0;
         var buf: [control.reply_max]u8 = undefined;
-        switch (control.notify(a.io, path, text, &buf)) {
+        switch (try control.notify(a.io, path, text, &buf)) {
             .done => |n| return n,
             .no_server => {},
             .refused => |why| std.log.warn("serve refused `{s}`: {s}", .{ text, why }),
@@ -379,54 +465,100 @@ pub const Admin = struct {
         return 0;
     }
 
-    /// The lines `serve` gives for `what`, in `arena`; null when none answers.
-    fn fromServe(a: *Admin, arena: Allocator, what: control.List) ?[]u8 {
-        const path = a.control orelse return null;
+    /// What `serve` gave for a `list`.
+    const FromServe = union(enum) {
+        /// Its lines, in the arena.
+        lines: []u8,
+        /// No `serve` answers (or this user may not ask it, as `reaches`
+        /// treats that): the files are all there is.
+        none,
+        /// A `serve` runs but couldn't be asked, with why (in the arena).
+        unavailable: []const u8,
+    };
+
+    /// The lines `serve` gives for `what`, in `arena`.
+    fn fromServe(a: *Admin, arena: Allocator, what: control.List) !FromServe {
+        const path = a.control orelse return .none;
         var buf: [control.reply_max]u8 = undefined;
-        return switch (control.fetchList(a.io, arena, path, what, &buf)) {
-            .lines => |l| l,
-            .no_server => null,
+        return switch (try control.fetchList(a.io, arena, path, what, &buf)) {
+            .lines => |l| .{ .lines = l },
+            .no_server => .none,
             .denied => blk: {
                 std.log.warn("serve was not asked for its {t}: permission denied on {s}", .{ what, path });
-                break :blk null;
+                break :blk .none;
             },
             .failed => |why| blk: {
                 std.log.warn("serve was not asked for its {t}: {s}", .{ what, why });
-                break :blk null;
+                break :blk .{ .unavailable = try arena.dupe(u8, why) };
             },
         };
     }
 
+    /// A list from the running `serve`, or from the files when none runs;
+    /// `unavailable` (why) when one runs but couldn't be asked, so nobody
+    /// takes the files' list, which lacks its ephemeral entries, for it.
+    fn Listed(comptime T: type) type {
+        return union(enum) { listed: []T, unavailable: []const u8 };
+    }
+
     /// The running `serve`'s shares, ephemeral ones included; else the
     /// configuration file's.
-    fn shares(a: *Admin, arena: Allocator) ![]db_mod.Share {
-        const lines = a.fromServe(arena, .shares) orelse return a.db.listShares(arena);
+    fn shares(a: *Admin, arena: Allocator) !Listed(db_mod.Share) {
+        const lines = switch (try a.fromServe(arena, .shares)) {
+            .lines => |l| l,
+            .none => return .{ .listed = try a.db.listShares(arena) },
+            .unavailable => |why| return .{ .unavailable = why },
+        };
         var out: std.ArrayList(db_mod.Share) = .empty;
         var it = std.mem.splitScalar(u8, lines, '\n');
         while (it.next()) |l| if (l.len > 0) try out.append(arena, control.parseShareLine(l) orelse return error.BadReply);
-        return out.items;
+        return .{ .listed = out.items };
     }
 
     /// The running `serve`'s users, ephemeral ones included; else the
     /// users file's.
-    fn users(a: *Admin, arena: Allocator) ![]db_mod.User {
-        const lines = a.fromServe(arena, .users) orelse return a.db.listUsers(arena);
+    fn users(a: *Admin, arena: Allocator) !Listed(db_mod.User) {
+        const lines = switch (try a.fromServe(arena, .users)) {
+            .lines => |l| l,
+            .none => return .{ .listed = try a.db.listUsers(arena) },
+            .unavailable => |why| return .{ .unavailable = why },
+        };
         var out: std.ArrayList(db_mod.User) = .empty;
         var it = std.mem.splitScalar(u8, lines, '\n');
         while (it.next()) |l| if (l.len > 0) try out.append(arena, control.parseUserLine(l) orelse return error.BadReply);
-        return out.items;
+        return .{ .listed = out.items };
     }
 
-    /// Whether `name` is one of the running `serve`'s ephemeral shares,
-    /// which can't change.
-    fn ephemeralShare(a: *Admin, arena: Allocator, name: []const u8) !bool {
-        for (try a.shares(arena)) |x| if (x.ephemeral and std.ascii.eqlIgnoreCase(x.name, name)) return true;
-        return false;
+    /// Whether share `name` may change; if not, answers 409 (it's one of
+    /// the running `serve`'s ephemeral shares) or 502 (that `serve`
+    /// couldn't be asked whether it is) and returns false.
+    fn shareChangeable(a: *Admin, req: *http.Server.Request, arena: Allocator, name: []const u8) !bool {
+        switch (try a.shares(arena)) {
+            .listed => |list| for (list) |x| if (x.ephemeral and std.ascii.eqlIgnoreCase(x.name, name)) {
+                try a.respondStoreError(req, error.Ephemeral);
+                return false;
+            },
+            .unavailable => |why| {
+                try respondUnchanged(req, arena, .shares, why);
+                return false;
+            },
+        }
+        return true;
     }
 
-    fn ephemeralUser(a: *Admin, arena: Allocator, name: []const u8) !bool {
-        for (try a.users(arena)) |x| if (x.ephemeral and std.ascii.eqlIgnoreCase(x.name, name)) return true;
-        return false;
+    /// As `shareChangeable`, for user `name`.
+    fn userChangeable(a: *Admin, req: *http.Server.Request, arena: Allocator, name: []const u8) !bool {
+        switch (try a.users(arena)) {
+            .listed => |list| for (list) |x| if (x.ephemeral and std.ascii.eqlIgnoreCase(x.name, name)) {
+                try a.respondStoreError(req, error.Ephemeral);
+                return false;
+            },
+            .unavailable => |why| {
+                try respondUnchanged(req, arena, .users, why);
+                return false;
+            },
+        }
+        return true;
     }
 
     /// Whether a change to `part` reaches the running `serve` (or none
@@ -436,7 +568,7 @@ pub const Admin = struct {
         const path = a.control orelse return true;
         const mine = try a.db.source(arena, part);
         var buf: [std.fs.max_path_bytes]u8 = undefined;
-        switch (control.reach(a.io, arena, path, part, mine, &buf)) {
+        switch (try control.reach(a.io, arena, path, part, mine, &buf)) {
             .same, .no_server, .denied => return true,
             .elsewhere => |theirs| {
                 var msg: [2 * std.fs.max_path_bytes + 256]u8 = undefined;
@@ -479,8 +611,18 @@ pub const Admin = struct {
 
     // ------------------------------------------------------------ API
 
+    /// The running `serve`'s activity; `no_activity` when none runs; 502
+    /// when one runs but its activity can't be read (which isn't "not
+    /// running": the page then can't count the connections a change drops).
     fn activity(a: *Admin, req: *http.Server.Request, arena: Allocator) !void {
-        const json = if (a.fromServe(arena, .activity)) |l| std.mem.trimEnd(u8, l, "\n") else no_activity;
+        const path = a.control orelse return req.respond(no_activity, .{ .extra_headers = &json_headers });
+        var buf: [control.reply_max]u8 = undefined;
+        const json = switch (try control.fetchList(a.io, arena, path, .activity, &buf)) {
+            .lines => |l| std.mem.trimEnd(u8, l, "\n"),
+            .no_server => no_activity,
+            .denied => return respondError(req, .bad_gateway, "serve's activity is unavailable: permission denied on its control socket"),
+            .failed => |why| return respondError(req, .bad_gateway, try std.fmt.allocPrint(arena, "serve's activity is unavailable ({s})", .{why})),
+        };
         return req.respond(json, .{ .extra_headers = &json_headers });
     }
 
@@ -491,7 +633,7 @@ pub const Admin = struct {
         const path = a.control orelse return respondError(req, .service_unavailable, "serve isn't running");
         var line: [control.max_line]u8 = undefined;
         var buf: [control.reply_max]u8 = undefined;
-        return switch (control.notify(a.io, path, try std.fmt.bufPrint(&line, "kick {d}", .{in.id}), &buf)) {
+        return switch (try control.notify(a.io, path, try std.fmt.bufPrint(&line, "kick {d}", .{in.id}), &buf)) {
             .done => respondJson(req, arena, .{ .ok = true }),
             .refused => respondError(req, .not_found, "no such connection"),
             .no_server => respondError(req, .service_unavailable, "serve isn't running"),
@@ -501,7 +643,10 @@ pub const Admin = struct {
     }
 
     fn listShares(a: *Admin, req: *http.Server.Request, arena: Allocator) !void {
-        return respondJson(req, arena, try a.shares(arena));
+        return switch (try a.shares(arena)) {
+            .listed => |l| respondJson(req, arena, l),
+            .unavailable => |why| respondUnlisted(req, arena, .shares, why),
+        };
     }
 
     fn putShare(a: *Admin, req: *http.Server.Request, arena: Allocator, body: []const u8) !void {
@@ -510,27 +655,30 @@ pub const Admin = struct {
         auth.validateShareName(in.name) catch |e| return respondError(req, .bad_request, auth.describe(e));
         auth.validateSharePath(arena, in.path) catch |e| return respondError(req, .bad_request, auth.describe(e));
         auth.validateComment(in.comment) catch |e| return respondError(req, .bad_request, auth.describe(e));
-        if (try a.ephemeralShare(arena, in.name)) return a.respondStoreError(req, error.Ephemeral);
+        if (!try a.shareChangeable(req, arena, in.name)) return;
         if (!try a.reaches(req, arena, .config)) return;
         a.db.putShare(.{ .name = in.name, .path = in.path, .comment = in.comment, .read_only = in.read_only, .guest_ok = in.guest_ok }) catch |e|
             return a.respondStoreError(req, e);
         // Tightening revokes access clients already have, so they reconnect
         // under the new rules; relaxing changes apply to new connections.
-        const disconnected = a.tell("share {s}", .{in.name});
+        const disconnected = try a.tell("share {s}", .{in.name});
         return respondJson(req, arena, .{ .ok = true, .disconnected = disconnected });
     }
 
     fn deleteShare(a: *Admin, req: *http.Server.Request, arena: Allocator, query: []const u8) !void {
         const name = try queryParam(arena, query, "name") orelse return respondError(req, .bad_request, "missing name");
-        if (try a.ephemeralShare(arena, name)) return a.respondStoreError(req, error.Ephemeral);
+        if (!try a.shareChangeable(req, arena, name)) return;
         if (!try a.reaches(req, arena, .config)) return;
         if (!(a.db.deleteShare(name) catch |e| return a.respondStoreError(req, e))) return respondError(req, .not_found, "no such share");
-        const disconnected = a.tell("share {s}", .{name});
+        const disconnected = try a.tell("share {s}", .{name});
         return respondJson(req, arena, .{ .ok = true, .disconnected = disconnected });
     }
 
     fn listUsers(a: *Admin, req: *http.Server.Request, arena: Allocator) !void {
-        return respondJson(req, arena, try a.users(arena));
+        return switch (try a.users(arena)) {
+            .listed => |l| respondJson(req, arena, l),
+            .unavailable => |why| respondUnlisted(req, arena, .users, why),
+        };
     }
 
     fn putUser(a: *Admin, req: *http.Server.Request, arena: Allocator, body: []const u8) !void {
@@ -543,29 +691,35 @@ pub const Admin = struct {
             return respondError(req, .bad_request, "expected {\"name\",\"password\",\"no_password\"}");
         const pw = if (in.password) |p| (if (p.len > 0) p else null) else null;
         if (in.no_password and pw != null) return respondError(req, .bad_request, "a password can't be both set and cleared");
-        // Everything that can be refused is, before the first change, so a
+        // Everything that can be refused is, before the one write, so a
         // refused request changes nothing.
-        if (try a.ephemeralUser(arena, in.name)) return a.respondStoreError(req, error.Ephemeral);
+        if (pw) |p| auth.validatePassword(p) catch |e| return respondError(req, .bad_request, auth.describe(e));
+        if (!try a.userChangeable(req, arena, in.name)) return;
         const existing = a.db.findUser(arena, in.name) catch |e| return a.respondStoreError(req, e);
         if (existing == null) auth.validateUserName(in.name) catch |e| return respondError(req, .bad_request, auth.describe(e));
         if (!try a.reaches(req, arena, .users)) return;
-        if (existing == null) auth.addUser(a.db, in.name) catch |e| return a.respondStoreError(req, e);
-        if (in.no_password) auth.clearPassword(a.gpa, a.db, in.name) catch |e| return a.respondStoreError(req, e);
-        if (pw) |p| auth.setPassword(a.gpa, a.db, in.name, p) catch |e| return a.respondStoreError(req, e);
-        // Losing the password ends the user's SMB connections.
-        if (in.no_password) _ = a.tell("user {s}", .{in.name});
-        return respondJson(req, arena, .{ .ok = true });
+        var change: db_mod.Change([16]u8) = if (in.no_password) .clear else if (pw) |p| .{ .set = try crypto.ntHash(a.gpa, p) } else .keep;
+        // The hash is password-equivalent.
+        defer if (change == .set) std.crypto.secureZero(u8, &change.set);
+        // A new user is created with the change; an existing one keeps the
+        // name as stored.
+        if (existing == null or change != .keep)
+            a.db.putUser(if (existing) |u| u.name else in.name, change) catch |e| return a.respondStoreError(req, e);
+        // A new or cleared password ends the user's SMB sessions: a new
+        // one, because whoever knew the old one may be among them.
+        const disconnected = if (change == .keep) 0 else try a.tell("user {s}", .{in.name});
+        return respondJson(req, arena, .{ .ok = true, .disconnected = disconnected });
     }
 
     fn deleteUser(a: *Admin, req: *http.Server.Request, arena: Allocator, query: []const u8) !void {
         const name = try queryParam(arena, query, "name") orelse return respondError(req, .bad_request, "missing name");
-        if (try a.ephemeralUser(arena, name)) return a.respondStoreError(req, error.Ephemeral);
+        if (!try a.userChangeable(req, arena, name)) return;
         if (!try a.reaches(req, arena, .users)) return;
         auth.deleteUser(a.db, name) catch |e| switch (e) {
             error.NotFound => return respondError(req, .not_found, "no such user"),
             else => return a.respondStoreError(req, e),
         };
-        _ = a.tell("user {s}", .{name});
+        _ = try a.tell("user {s}", .{name});
         return respondJson(req, arena, .{ .ok = true });
     }
 
@@ -583,7 +737,10 @@ pub const Admin = struct {
         const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{}) catch
             return respondError(req, .bad_request, "expected a JSON object");
         if (parsed != .object) return respondError(req, .bad_request, "expected a JSON object");
-        // Validate everything first so a bad value changes nothing.
+        // Every value is checked before the first write, so a bad one
+        // changes nothing; each key is written on its own, though, so a
+        // store failure partway keeps the keys written before it (the
+        // page sends one at a time).
         var values: std.ArrayList(struct { key: []const u8, value: []const u8 }) = .empty;
         var it = parsed.object.iterator();
         while (it.next()) |e| {
@@ -598,7 +755,7 @@ pub const Admin = struct {
         }
         if (!try a.reaches(req, arena, .config)) return;
         for (values.items) |kv| a.db.setSetting(kv.key, kv.value) catch |e| return a.respondStoreError(req, e);
-        _ = a.tell("settings", .{});
+        _ = try a.tell("settings", .{});
         return respondJson(req, arena, .{ .ok = true });
     }
 };
@@ -613,25 +770,39 @@ fn respondJson(req: *http.Server.Request, arena: Allocator, value: anytype) !voi
     return req.respond(json, .{ .extra_headers = &json_headers });
 }
 
+/// 502 for a list the running `serve` couldn't be asked for.
+fn respondUnlisted(req: *http.Server.Request, arena: Allocator, what: control.List, why: []const u8) !void {
+    return respondError(req, .bad_gateway, try std.fmt.allocPrint(arena, "the running serve couldn't be asked for its {t} ({s})", .{ what, why }));
+}
+
+/// 502 for a change refused because the running `serve` couldn't be asked
+/// whether the entry is one of its ephemeral ones.
+fn respondUnchanged(req: *http.Server.Request, arena: Allocator, what: control.List, why: []const u8) !void {
+    return respondError(req, .bad_gateway, try std.fmt.allocPrint(arena, "nothing was changed: the running serve couldn't be asked for its {t} ({s})", .{ what, why }));
+}
+
+/// 127.0.0.0/8, ::1, or 127.0.0.0/8 mapped into IPv6.
 fn isLoopback(addr: net.IpAddress) bool {
     return switch (addr) {
         .ip4 => |x| x.bytes[0] == 127,
-        .ip6 => |x| std.mem.eql(u8, &x.bytes, &(@as([15]u8, @splat(0)) ++ [_]u8{1})),
+        .ip6 => |x| std.mem.eql(u8, &x.bytes, &(@as([15]u8, @splat(0)) ++ [_]u8{1})) or (isMapped(x.bytes) and x.bytes[12] == 127),
     };
 }
 
 /// A Host header naming this machine by its loopback name or address,
 /// with or without a port.
 fn loopbackHost(host: []const u8) bool {
-    const name = if (std.mem.startsWith(u8, host, "[")) blk: {
+    if (std.mem.startsWith(u8, host, "[")) {
         const end = std.mem.indexOfScalar(u8, host, ']') orelse return false;
         const rest = host[end + 1 ..];
         if (rest.len > 0 and rest[0] != ':') return false;
-        break :blk host[0 .. end + 1];
-    } else host[0 .. std.mem.indexOfScalar(u8, host, ':') orelse host.len];
-    if (std.ascii.eqlIgnoreCase(name, "localhost") or std.mem.eql(u8, name, "[::1]")) return true;
+        const ip = net.Ip6Address.parse(host[1..end], 0) catch return false;
+        return isLoopback(.{ .ip6 = ip });
+    }
+    const name = host[0 .. std.mem.indexOfScalar(u8, host, ':') orelse host.len];
+    if (std.ascii.eqlIgnoreCase(name, "localhost")) return true;
     const ip = net.Ip4Address.parse(name, 0) catch return false;
-    return ip.bytes[0] == 127;
+    return isLoopback(.{ .ip4 = ip });
 }
 
 fn respondError(req: *http.Server.Request, status: http.Status, msg: []const u8) !void {
@@ -733,6 +904,42 @@ test "a loopback console answers only to loopback names" {
     try std.testing.expect(isLoopback(try net.IpAddress.parse("::1", 8445)));
     try std.testing.expect(!isLoopback(try net.IpAddress.parse("0.0.0.0", 8445)));
     try std.testing.expect(!isLoopback(try net.IpAddress.parse("192.168.64.1", 8445)));
+    // IPv4-mapped loopback is loopback, and browsers name it so.
+    try std.testing.expect(isLoopback(try net.IpAddress.parse("::ffff:127.0.0.1", 8445)));
+    try std.testing.expect(!isLoopback(try net.IpAddress.parse("::ffff:10.0.0.1", 8445)));
+    try std.testing.expect(!isLoopback(try net.IpAddress.parse("::127.0.0.1", 8445)));
+    for ([_][]const u8{ "[::ffff:127.0.0.1]:8445", "[::ffff:7f00:1]", "[0:0:0:0:0:0:0:1]:8445" }) |h|
+        try std.testing.expect(loopbackHost(h));
+    for ([_][]const u8{ "[::ffff:a00:1]:8445", "[::2]", "[skynet]", "[::1" }) |h|
+        try std.testing.expect(!loopbackHost(h));
+}
+
+test "one host can't take every console connection" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var db = try Db.memory(gpa, io);
+    defer db.close();
+    var a: Admin = .{ .gpa = gpa, .io = io, .db = &db };
+    defer a.deinit();
+    const hal = try net.IpAddress.parse("10.0.0.1", 50000);
+    for (0..max_host_conns) |_| try std.testing.expect(a.admit(hal));
+    // Another port of the same host, and the same host mapped into IPv6.
+    try std.testing.expect(!a.admit(try net.IpAddress.parse("10.0.0.1", 50001)));
+    try std.testing.expect(!a.admit(try net.IpAddress.parse("::ffff:10.0.0.1", 50001)));
+    try std.testing.expect(a.admit(try net.IpAddress.parse("10.0.0.2", 50000)));
+    // An IPv6 host is its /64.
+    for (0..max_host_conns) |i| try std.testing.expect(a.admit(try net.IpAddress.parse("2001:db8::1", @intCast(i))));
+    try std.testing.expect(!a.admit(try net.IpAddress.parse("2001:db8::2:3", 1)));
+    try std.testing.expect(a.admit(try net.IpAddress.parse("2001:db8:0:1::1", 1)));
+    a.release(hal);
+    try std.testing.expect(a.admit(hal));
+    // And the console as a whole.
+    while (a.conns < max_conns) {
+        var b: [4]u8 = .{ 10, 1, 0, 0 };
+        b[3] = @intCast(a.conns);
+        try std.testing.expect(a.admit(.{ .ip4 = .{ .bytes = b, .port = 1 } }));
+    }
+    try std.testing.expect(!a.admit(try net.IpAddress.parse("10.2.0.1", 1)));
 }
 
 test "only the running console's token signs in, and stopping ends sessions" {
@@ -763,15 +970,16 @@ test "a console connection that stalls is closed" {
     const io = std.testing.io;
     var db = try Db.memory(gpa, io);
     defer db.close();
-    var a: Admin = .{ .gpa = gpa, .io = io, .db = &db, .io_timeout = .{ .raw = .fromMilliseconds(100), .clock = .awake } };
+    var a: Admin = .{ .gpa = gpa, .io = io, .db = &db, .request_timeout = .{ .raw = .fromMilliseconds(100), .clock = .awake } };
     defer a.deinit();
     // One connection, as the accept loop starts it.
     var listener = try (try net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{});
     defer listener.deinit(io);
     const s = try listener.socket.address.connect(io, .{ .mode = .stream });
     defer s.close(io);
-    a.conns.store(1, .release);
-    var t = try io.concurrent(Admin.connMain, .{ &a, try listener.accept(io) });
+    const conn = try listener.accept(io);
+    try std.testing.expect(a.admit(conn.socket.address));
+    var t = try io.concurrent(Admin.connMain, .{ &a, conn });
     defer t.await(io);
     var wbuf: [64]u8 = undefined;
     var w = s.writer(io, &wbuf);
@@ -780,6 +988,46 @@ test "a console connection that stalls is closed" {
     var buf: [1]u8 = undefined;
     var r = s.reader(io, &buf);
     try std.testing.expectError(error.EndOfStream, r.interface.takeByte());
+}
+
+/// Sends a request head a byte at a time, 20 a second, until a write
+/// fails or it has sent `n`.
+fn trickle(io: Io, s: net.Stream, n: usize) void {
+    var buf: [1]u8 = undefined;
+    var w = s.writer(io, &buf);
+    w.interface.writeAll("GET / HTTP/1.1\r\nHost: localhost\r\nX-Slow: ") catch return;
+    w.interface.flush() catch return;
+    for (0..n) |_| {
+        io.sleep(.fromMilliseconds(50), .awake) catch return;
+        w.interface.writeAll("a") catch return;
+        w.interface.flush() catch return;
+    }
+}
+
+test "a console request must finish in time, however its bytes trickle in" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var db = try Db.memory(gpa, io);
+    defer db.close();
+    var a: Admin = .{ .gpa = gpa, .io = io, .db = &db, .request_timeout = .{ .raw = .fromMilliseconds(300), .clock = .awake } };
+    defer a.deinit();
+    var listener = try (try net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{});
+    defer listener.deinit(io);
+    const s = try listener.socket.address.connect(io, .{ .mode = .stream });
+    defer s.close(io);
+    const conn = try listener.accept(io);
+    try std.testing.expect(a.admit(conn.socket.address));
+    var t = try io.concurrent(Admin.connMain, .{ &a, conn });
+    defer t.await(io);
+    const start = Io.Clock.awake.now(io);
+    // A byte every 50 ms, each well within the 300 ms, for 5 s.
+    var slow = try io.concurrent(trickle, .{ io, s, 100 });
+    defer slow.cancel(io);
+    var buf: [1]u8 = undefined;
+    var r = s.reader(io, &buf);
+    try std.testing.expectError(error.EndOfStream, r.interface.takeByte());
+    const ms = start.durationTo(Io.Clock.awake.now(io)).toMilliseconds();
+    try std.testing.expect(ms < 2000);
 }
 
 test "the API answers over a socket: sign-in, then a share change by bearer token, not cookie" {
@@ -803,8 +1051,9 @@ test "the API answers over a socket: sign-in, then a share change by bearer toke
     defer listener.deinit(io);
     const s = try listener.socket.address.connect(io, .{ .mode = .stream });
     defer s.close(io);
-    a.conns.store(1, .release);
-    var t = try io.concurrent(Admin.connMain, .{ &a, try listener.accept(io) });
+    const conn = try listener.accept(io);
+    try std.testing.expect(a.admit(conn.socket.address));
+    var t = try io.concurrent(Admin.connMain, .{ &a, conn });
     defer t.await(io);
     var wbuf: [1024]u8 = undefined;
     var w = s.writer(io, &wbuf);
@@ -878,6 +1127,7 @@ fn readBody(r: *Io.Reader, head: []const u8) ![]const u8 {
 const TestConsole = struct {
     tmp: std.testing.TmpDir,
     db: Db,
+    serve: Serve,
     admin: Admin,
     sock_buf: [std.fs.max_path_bytes]u8,
     listener: *control.Listener,
@@ -890,35 +1140,62 @@ const TestConsole = struct {
     r: net.Stream.Reader,
     session: Token,
 
-    /// The stand-in `serve`: settings and shares from /etc/zsmbd.conf,
-    /// users from stdin, and one share whose name a hand edit gave a tab.
+    /// The stand-in `serve`: by default, settings and shares from
+    /// /etc/zsmbd.conf, users from stdin, and one share whose name a hand
+    /// edit gave a tab.
     const Serve = struct {
+        db: *Db,
+        /// It reads the console's own files.
+        same_files: bool = false,
+        /// Its lists of shares, users, and activity fail, as when it
+        /// couldn't answer in time; `list sources` still answers.
+        lists_fail: bool = false,
+        tabbed_share: bool = true,
+        /// `user NAME` requests, each dropping one connection.
+        user_calls: std.atomic.Value(usize) = .init(0),
+
+        fn from(ctx: ?*anyopaque) *Serve {
+            return @ptrCast(@alignCast(ctx.?));
+        }
         fn share(_: ?*anyopaque, _: []const u8) usize {
             return 0;
+        }
+        fn user(ctx: ?*anyopaque, _: []const u8) usize {
+            _ = from(ctx).user_calls.fetchAdd(1, .acq_rel);
+            return 1;
         }
         fn settings(_: ?*anyopaque) void {}
         fn kick(_: ?*anyopaque, _: u64) bool {
             return false;
         }
-        fn users(_: ?*anyopaque, gpa: Allocator) anyerror![]db_mod.User {
+        fn users(ctx: ?*anyopaque, gpa: Allocator) anyerror![]db_mod.User {
+            if (from(ctx).lists_fail) return error.Unavailable;
             return gpa.alloc(db_mod.User, 0);
         }
-        fn shares(_: ?*anyopaque, gpa: Allocator) anyerror![]db_mod.Share {
+        fn shares(ctx: ?*anyopaque, gpa: Allocator) anyerror![]db_mod.Share {
+            const sv = from(ctx);
+            if (sv.lists_fail) return error.Unavailable;
+            if (!sv.tabbed_share) return gpa.alloc(db_mod.Share, 0);
             const out = try gpa.alloc(db_mod.Share, 1);
             errdefer gpa.free(out);
             out[0] = try (db_mod.Share{ .name = "da\tta", .path = "/srv" }).dupe(gpa);
             return out;
         }
-        fn activity(_: ?*anyopaque, gpa: Allocator) anyerror![]u8 {
+        fn activity(ctx: ?*anyopaque, gpa: Allocator) anyerror![]u8 {
+            if (from(ctx).lists_fail) return error.Unavailable;
             return gpa.dupe(u8, "{}\n");
         }
-        fn source(_: ?*anyopaque, gpa: Allocator, part: db_mod.Part) anyerror!db_mod.Source {
+        fn source(ctx: ?*anyopaque, gpa: Allocator, part: db_mod.Part) anyerror!db_mod.Source {
+            const sv = from(ctx);
+            if (sv.same_files) return sv.db.source(gpa, part);
             return switch (part) {
                 .config => .{ .file = try gpa.dupe(u8, "/etc/zsmbd.conf") },
                 .users => .stdin,
             };
         }
-        const hooks: control.Hooks = .{ .share = share, .user = share, .settings = settings, .kick = kick, .users = users, .shares = shares, .activity = activity, .source = source };
+        fn hooks(sv: *Serve) control.Hooks {
+            return .{ .ctx = sv, .share = share, .user = user, .settings = settings, .kick = kick, .users = users, .shares = shares, .activity = activity, .source = source };
+        }
     };
 
     fn init(t: *TestConsole) !void {
@@ -937,7 +1214,8 @@ const TestConsole = struct {
         errdefer t.db.close();
         const sock = try std.fmt.bufPrint(&t.sock_buf, "{s}/c.sock", .{dir});
         if (sock.len > control.max_path) return error.SkipZigTest;
-        t.listener = try control.Listener.start(gpa, io, sock, Serve.hooks);
+        t.serve = .{ .db = &t.db };
+        t.listener = try control.Listener.start(gpa, io, sock, t.serve.hooks());
         errdefer t.listener.stop();
         t.admin = .{ .gpa = gpa, .io = io, .db = &t.db, .control = sock };
         errdefer t.admin.deinit();
@@ -950,8 +1228,9 @@ const TestConsole = struct {
         t.session = (try t.admin.signIn(sign_in)).?;
         t.http_listener = try (try net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{});
         t.client = try t.http_listener.socket.address.connect(io, .{ .mode = .stream });
-        t.admin.conns.store(1, .release);
-        t.task = try io.concurrent(Admin.connMain, .{ &t.admin, try t.http_listener.accept(io) });
+        const conn = try t.http_listener.accept(io);
+        if (!t.admin.admit(conn.socket.address)) return error.Unexpected;
+        t.task = try io.concurrent(Admin.connMain, .{ &t.admin, conn });
         t.w = t.client.writer(io, &t.wbuf);
         t.r = t.client.reader(io, &t.rbuf);
     }
@@ -1013,4 +1292,152 @@ test "the console refuses a change that wouldn't reach serve, and answers every 
     // And with no serve to ask, changes go to the files.
     const ok = try t.request("PUT", "/api/users", "{\"name\":\"hal\"}");
     try std.testing.expectEqualStrings("HTTP/1.1 200", &ok.status);
+}
+
+test "the console refuses changes when serve can't be asked for its lists" {
+    const saved = std.testing.log_level;
+    std.testing.log_level = .err;
+    defer std.testing.log_level = saved;
+    var t: TestConsole = undefined;
+    try t.init();
+    defer t.deinit();
+    // A serve reading the console's own files, whose lists fail: it could
+    // have ephemeral entries of any name.
+    t.serve.same_files = true;
+    t.serve.lists_fail = true;
+    const gpa = std.testing.allocator;
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = pbuf[0..try t.tmp.dir.realPath(std.testing.io, &pbuf)];
+    var bbuf: [std.fs.max_path_bytes + 64]u8 = undefined;
+    const share = try t.request("PUT", "/api/shares", try std.fmt.bufPrint(&bbuf, "{{\"name\":\"docs\",\"path\":\"{s}\"}}", .{dir}));
+    try std.testing.expectEqualStrings("HTTP/1.1 502", &share.status);
+    try std.testing.expect(std.mem.indexOf(u8, share.body, "nothing was changed") != null);
+    const stored = try t.db.listShares(gpa);
+    defer db_mod.freeShares(gpa, stored);
+    try std.testing.expectEqual(@as(usize, 0), stored.len);
+    const user = try t.request("PUT", "/api/users", "{\"name\":\"hal\",\"password\":\"perihelion\"}");
+    try std.testing.expectEqualStrings("HTTP/1.1 502", &user.status);
+    try std.testing.expectEqual(null, try t.db.findUser(gpa, "hal"));
+    try std.testing.expectEqualStrings("HTTP/1.1 502", &(try t.request("DELETE", "/api/users?name=hal", "")).status);
+    try std.testing.expectEqualStrings("HTTP/1.1 502", &(try t.request("DELETE", "/api/shares?name=docs", "")).status);
+    // Nor are the files' lists passed off as serve's.
+    try std.testing.expectEqualStrings("HTTP/1.1 502", &(try t.request("GET", "/api/shares", "")).status);
+    try std.testing.expectEqualStrings("HTTP/1.1 502", &(try t.request("GET", "/api/users", "")).status);
+    // And activity it can't read is unavailable, not "serve isn't running".
+    const act = try t.request("GET", "/api/activity", "");
+    try std.testing.expectEqualStrings("HTTP/1.1 502", &act.status);
+    try std.testing.expect(std.mem.indexOf(u8, act.body, "unavailable") != null);
+    try std.testing.expect(std.mem.indexOf(u8, act.body, "smb_running") == null);
+
+    // Once it answers, the change goes through.
+    t.serve.lists_fail = false;
+    t.serve.tabbed_share = false;
+    try std.testing.expectEqualStrings("HTTP/1.1 200", &(try t.request("PUT", "/api/users", "{\"name\":\"hal\",\"password\":\"perihelion\"}")).status);
+}
+
+test "a new password ends the user's SMB sessions" {
+    var t: TestConsole = undefined;
+    try t.init();
+    defer t.deinit();
+    t.serve.same_files = true;
+    t.serve.tabbed_share = false;
+    const first = try t.request("PUT", "/api/users", "{\"name\":\"hal\",\"password\":\"perihelion\"}");
+    try std.testing.expectEqualStrings("HTTP/1.1 200", &first.status);
+    try std.testing.expectEqual(@as(usize, 1), t.serve.user_calls.load(.acquire));
+    // Rotating it drops whoever signed in with the old one.
+    const rotated = try t.request("PUT", "/api/users", "{\"name\":\"HAL\",\"password\":\"aphelion\"}");
+    try std.testing.expectEqualStrings("HTTP/1.1 200", &rotated.status);
+    try std.testing.expect(std.mem.indexOf(u8, rotated.body, "\"disconnected\":1") != null);
+    try std.testing.expectEqual(@as(usize, 2), t.serve.user_calls.load(.acquire));
+    // The name keeps its stored spelling.
+    const u = (try t.db.findUser(std.testing.allocator, "hal")).?;
+    defer std.testing.allocator.free(u.name);
+    try std.testing.expectEqualStrings("hal", u.name);
+    try std.testing.expect(u.has_password);
+    // No password given changes nothing, and tells nothing.
+    try std.testing.expectEqualStrings("HTTP/1.1 200", &(try t.request("PUT", "/api/users", "{\"name\":\"hal\"}")).status);
+    try std.testing.expectEqual(@as(usize, 2), t.serve.user_calls.load(.acquire));
+    try std.testing.expectEqualStrings("HTTP/1.1 200", &(try t.request("PUT", "/api/users", "{\"name\":\"hal\",\"no_password\":true}")).status);
+    try std.testing.expectEqual(@as(usize, 3), t.serve.user_calls.load(.acquire));
+}
+
+test "the page runs only its own script, named by hash" {
+    // The policy's script-src is the hash alone.
+    var it = std.mem.splitSequence(u8, page_csp, "; ");
+    var script_src: ?[]const u8 = null;
+    while (it.next()) |d| if (std.mem.startsWith(u8, d, "script-src ")) {
+        script_src = d;
+    };
+    try std.testing.expectEqualStrings("script-src " ++ script_hash, script_src.?);
+    // The hash is of exactly the script element's text, as browsers take it
+    // (CSP 3, "does element match source list").
+    const start = std.mem.indexOf(u8, index_html, "<script>").? + "<script>".len;
+    const end = std.mem.indexOf(u8, index_html, "</script>").?;
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(index_html[start..end], &digest, .{});
+    var b64: [44]u8 = undefined;
+    try std.testing.expectEqualStrings(std.base64.standard.Encoder.encode(&b64, &digest), script_hash["'sha256-".len .. script_hash.len - 1]);
+    // Nothing else on the page is script the hash would have to allow: no
+    // event-handler attributes and no javascript: URLs.
+    const markup = index_html[0..start];
+    try std.testing.expect(std.ascii.findIgnoreCase(markup, "javascript:") == null);
+    var i: usize = 0;
+    while (std.mem.indexOfPos(u8, markup, i, " on")) |at| : (i = at + 1) {
+        var j = at + 3;
+        while (j < markup.len and std.ascii.isAlphabetic(markup[j])) j += 1;
+        try std.testing.expect(!(j > at + 3 and j < markup.len and markup[j] == '='));
+    }
+
+    // And the page is served with it.
+    var t: TestConsole = undefined;
+    try t.init();
+    defer t.deinit();
+    try t.w.interface.writeAll("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    try t.w.interface.flush();
+    const head = try readHead(&t.r.interface);
+    try std.testing.expect(std.mem.indexOf(u8, head, "content-security-policy: " ++ page_csp ++ "\r\n") != null);
+}
+
+test "stopping the console doesn't wait out a request blocked on serve" {
+    const saved = std.testing.log_level;
+    std.testing.log_level = .err;
+    defer std.testing.log_level = saved;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = dbuf[0..try tmp.dir.realPath(io, &dbuf)];
+    var sbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const sock = try std.fmt.bufPrint(&sbuf, "{s}/c.sock", .{dir});
+    if (sock.len > control.max_path) return error.SkipZigTest;
+    // A serve that takes requests and never answers.
+    var silent = try (try net.UnixAddress.init(sock)).listen(io, .{});
+    defer silent.deinit(io);
+    var db = try Db.memory(gpa, io);
+    defer db.close();
+    var a: Admin = .{ .gpa = gpa, .io = io, .db = &db, .control = sock };
+    defer a.deinit();
+    try a.start(try net.IpAddress.parse("127.0.0.1", 0));
+    var link_buf: [128]u8 = undefined;
+    const link = a.signInLink(&link_buf).?;
+    const session = (try a.signIn(link[std.mem.indexOf(u8, link, "#token=").? + 7 ..])).?;
+    var listener = try (try net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{});
+    defer listener.deinit(io);
+    const s = try listener.socket.address.connect(io, .{ .mode = .stream });
+    defer s.close(io);
+    const conn = try listener.accept(io);
+    try std.testing.expect(a.admit(conn.socket.address));
+    var task = try io.concurrent(Admin.connMain, .{ &a, conn });
+    var wbuf: [256]u8 = undefined;
+    var w = s.writer(io, &wbuf);
+    try w.interface.print("DELETE /api/shares?name=docs HTTP/1.1\r\nHost: localhost\r\nX-Zsmbd: 1\r\nAuthorization: Bearer {s}\r\n\r\n", .{&session});
+    try w.interface.flush();
+    // The console is asking serve.
+    const held = try silent.accept(io);
+    defer held.close(io);
+    const start = Io.Clock.awake.now(io);
+    task.cancel(io);
+    const ms = start.durationTo(Io.Clock.awake.now(io)).toMilliseconds();
+    try std.testing.expect(ms < 1000);
 }

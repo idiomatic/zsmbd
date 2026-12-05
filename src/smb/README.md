@@ -76,13 +76,23 @@ task in the server's `Io.Group`.
 - `reconcileShare(name, kick)` and `reconcileUser(name)`, called after a
   share or user changes, drop the clients whose access tightened and return
   how many. `kick` (`smbd.Kick`: `.none`, `.writable`, or `.guests`) also
-  drops those still on stricter rules after a relaxing change. Both fail
+  drops those still on stricter rules after a relaxing change.
+  `reconcileUser` drops the user's clients when `ntHash` returns null, and
+  otherwise those whose sessions signed in with another NT hash (a changed
+  password), logging "NAME changed password: N connection(s) dropped"; a
+  session keeps only a keyed SHA-256 of its hash, not the hash. Both fail
   with the host's error (`listShares` or `ntHash`) or `OutOfMemory`,
   dropping no one.
 - `kick(conn_id)` drops one client.
 - `writeActivity(gpa, writer)` writes the JSON activity view: connections,
   sessions, trees, the last 512 events, and counters; `stats` holds the
-  counters as atomics.
+  counters as atomics. Session and tree rows take at most 256 KiB
+  (`Server.max_activity_rows`; the whole view stays under about 720 KiB);
+  past that they are left out, counted by each connection's
+  `sessions_omitted` and each session's `trees_omitted` (always present, 0
+  when none), and the top-level `truncated` is true.
+- `smbd.Event`'s `kind` is an enum (`smb`, `auth`, `tree`, `share`,
+  `user`); the host's `log` gets its name.
 
 ## From C
 
@@ -157,6 +167,20 @@ Release archives name the CPUs above (`apple_m1` and
 - **Several names for one file** (hard links, shares that overlap, bind
   mounts) share its share modes, locks, and delete-pending, but each
   handle deletes and renames only its own name.
+- **Read-only files** (no write bits): `MAXIMUM_ALLOWED`, and the `MxAc`
+  answer, leave out write data, append data, and delete child, keeping
+  `DELETE` (MS-FSA 2.1.5.1.2.1).
+- **Failed CREATEs** delete nothing (delete-on-close takes effect only
+  once the CREATE succeeds), and remove a file or directory they made
+  unless another handle has it or it was replaced.
+- **Limit:** a file a failed CREATE made stays if its `stat` failed right
+  after creation, since it can't then be identified safely.
+- **Byte-range locks** ending past 2^64 − 1 get
+  `STATUS_INVALID_LOCK_RANGE`, checked for every element of a LOCK before
+  any applies (MS-FSA 2.1.5.8 and 2.1.5.9).
+- **Limit:** a lock check and the READ or WRITE it allows take the server
+  lock separately, so a lock taken in between doesn't stop that I/O;
+  accepted, as the locks are advisory to the host anyway.
 - **Limit:** a rename through a path no other handle shares (a bind mount,
   or another share whose root doesn't hold the new path) leaves those
   handles on the old path: reads and writes keep working, but a pending
@@ -168,8 +192,12 @@ Release archives name the CPUs above (`apple_m1` and
 ## Limits
 
 A client must sign in (or reach a guest share) within 60 s of connecting,
-or it is dropped. Past these limits a request gets
-`STATUS_INSUFFICIENT_RESOURCES`:
+or it is dropped. Failed logons are answered one per 500 ms per host (an
+IPv4 address or IPv6 /64), across all its connections, for at most 1,024
+hosts at once; successes never wait. **Limit:** a host flooding failures
+delays its own later ones, a real user's behind the same NAT too.
+
+Past these limits a request gets `STATUS_INSUFFICIENT_RESOURCES`:
 
 | What | Limit |
 |---|---|
@@ -179,6 +207,7 @@ or it is dropped. Past these limits a request gets
 | Lock elements per LOCK request | 64 |
 | Locks per open | 1,024 |
 | Locks per file | 4,096 |
+| Server-side copy bytes per frame (all its copy-chunk requests) | 16 MiB |
 
 libsmbd reads the soft RLIMIT_NOFILE at the first file open and never
 changes it, so a host raises it first (zsmbd's `serve` raises it to the

@@ -120,6 +120,11 @@ pub const Cli = struct {
         if (c.stdin == null) c.stdin = Io.File.stdin().reader(c.io, &c.stdin_buf);
         return &c.stdin.?.interface;
     }
+
+    /// Wipes stdin's buffer, which held passwords or NT hashes.
+    pub fn wipeStdin(c: *Cli) void {
+        std.crypto.secureZero(u8, &c.stdin_buf);
+    }
 };
 
 pub fn run(c: *Cli, cmd: Command) !void {
@@ -161,7 +166,11 @@ fn readPassword(c: *Cli) ![]u8 {
         std.posix.tcsetattr(stdin.handle, .FLUSH, t) catch {};
         EchoGuard.disarm();
     };
-    const line = (try c.stdinReader().takeDelimiter('\n')) orelse return error.EmptyPassword;
+    // A line too long for the buffer fills it with the password: wipe it.
+    const line = (c.stdinReader().takeDelimiter('\n') catch |e| {
+        c.wipeStdin();
+        return e;
+    }) orelse return error.EmptyPassword;
     // The line is in the reader's buffer; wipe it once copied.
     defer std.crypto.secureZero(u8, line);
     const pw = std.mem.trimEnd(u8, line, "\r");
@@ -169,25 +178,27 @@ fn readPassword(c: *Cli) ![]u8 {
     return c.gpa.dupe(u8, pw);
 }
 
-/// Turns echo back on if SIGINT or SIGTERM ends the process at a password
-/// prompt, then lets the signal do what it would have.
+/// Turns echo back on if a signal ends the process at a password prompt
+/// (Control-C, Control-\, a closed terminal, or a kill), then lets the
+/// signal do what it would have.
 const EchoGuard = struct {
+    /// The signals whose default action ends the process and that a
+    /// person at a prompt can send or cause.
+    const signals = [_]std.posix.SIG{ .INT, .TERM, .QUIT, .HUP };
+
     var fd: std.posix.fd_t = -1;
     var mode: std.posix.termios = undefined;
-    var old_int: std.posix.Sigaction = undefined;
-    var old_term: std.posix.Sigaction = undefined;
+    var old: [signals.len]std.posix.Sigaction = undefined;
 
     fn arm(tty: std.posix.fd_t, t: std.posix.termios) void {
         fd = tty;
         mode = t;
         const act: std.posix.Sigaction = .{ .handler = .{ .handler = handler }, .mask = std.posix.sigemptyset(), .flags = std.posix.SA.RESETHAND };
-        std.posix.sigaction(.INT, &act, &old_int);
-        std.posix.sigaction(.TERM, &act, &old_term);
+        for (signals, &old) |sig, *o| std.posix.sigaction(sig, &act, o);
     }
 
     fn disarm() void {
-        std.posix.sigaction(.INT, &old_int, null);
-        std.posix.sigaction(.TERM, &old_term, null);
+        for (signals, &old) |sig, *o| std.posix.sigaction(sig, o, null);
         fd = -1;
     }
 
@@ -207,8 +218,8 @@ pub fn freeSecret(c: *Cli, p: []const u8) void {
 }
 
 fn userCmd(c: *Cli) !void {
-    const sub = try c.need();
-    if (std.mem.eql(u8, sub, "list")) {
+    const sub = try parseVerb(UserVerb, c);
+    if (sub == .list) {
         if (c.next() != null) return error.Usage;
         if (try listFromServe(c, .users)) return;
         const users = try c.db.listUsers(c.gpa);
@@ -218,26 +229,27 @@ fn userCmd(c: *Cli) !void {
     }
     const login = try c.need();
     if (c.next() != null) return error.Usage;
-    if (std.mem.eql(u8, sub, "add")) {
-        try reaches(c, .users);
-        if (try c.db.findUser(c.gpa, login)) |u| {
-            c.gpa.free(u.name);
-            return error.UserExists;
-        }
-        try auth.addUser(c.db, login);
-    } else if (std.mem.eql(u8, sub, "nopasswd")) {
-        try reaches(c, .users);
-        try auth.clearPassword(c.gpa, c.db, login);
-    } else if (std.mem.eql(u8, sub, "passwd")) {
-        try reaches(c, .users);
-        c.gpa.free((try c.db.findUser(c.gpa, login) orelse return error.NotFound).name);
-        const pw = try readPassword(c);
-        defer freeSecret(c, pw);
-        try auth.setPassword(c.gpa, c.db, login, pw);
-    } else if (std.mem.eql(u8, sub, "del")) {
-        try reaches(c, .users);
-        try auth.deleteUser(c.db, login);
-    } else return error.Usage;
+    try reaches(c, .users);
+    switch (sub) {
+        .list => unreachable,
+        .add => {
+            if (try c.db.findUser(c.gpa, login)) |u| {
+                c.gpa.free(u.name);
+                return error.UserExists;
+            }
+            try auth.addUser(c.db, login);
+        },
+        .nopasswd => try auth.clearPassword(c.gpa, c.db, login),
+        .passwd => {
+            c.gpa.free((try c.db.findUser(c.gpa, login) orelse return error.NotFound).name);
+            const pw = try readPassword(c);
+            defer freeSecret(c, pw);
+            try auth.setPassword(c.gpa, c.db, login, pw);
+        },
+        .del => try auth.deleteUser(c.db, login),
+    }
+    // Every change, a new password included: `serve` drops the user's
+    // connections that the change shuts out.
     tell(c, "user", login);
 }
 
@@ -259,9 +271,20 @@ fn hashCmd(c: *Cli) !void {
     try c.out.print("{s}\n", .{std.fmt.bytesToHex(nt, .lower)});
 }
 
+/// `share`'s subcommands, parsed before anything is looked up, so an
+/// unknown one is a usage error whatever its arguments.
+const ShareVerb = enum { list, add, comment, readonly, readwrite, guest, noguest, del };
+
+/// `user`'s subcommands, likewise.
+const UserVerb = enum { list, add, passwd, nopasswd, del };
+
+fn parseVerb(comptime V: type, c: *Cli) !V {
+    return std.meta.stringToEnum(V, try c.need()) orelse error.Usage;
+}
+
 fn shareCmd(c: *Cli) !void {
-    const sub = try c.need();
-    if (std.mem.eql(u8, sub, "list")) {
+    const sub = try parseVerb(ShareVerb, c);
+    if (sub == .list) {
         if (c.next() != null) return error.Usage;
         if (try listFromServe(c, .shares)) return;
         const shares = try c.db.listShares(c.gpa);
@@ -270,40 +293,46 @@ fn shareCmd(c: *Cli) !void {
         return;
     }
     const name = try c.need();
-    if (std.mem.eql(u8, sub, "add")) {
-        const path = try c.need();
-        if (c.next() != null) return error.Usage;
-        try auth.validateShareName(name);
-        try auth.validateSharePath(c.gpa, path);
-        // Adding over an existing share would quietly reset its options.
-        const shares = try c.db.listShares(c.gpa);
-        defer db_mod.freeShares(c.gpa, shares);
-        for (shares) |s| if (std.ascii.eqlIgnoreCase(s.name, name)) return error.ShareExists;
-        try reaches(c, .config);
-        try c.db.putShare(.{ .name = name, .path = path });
-    } else if (std.mem.eql(u8, sub, "del")) {
-        if (c.next() != null) return error.Usage;
-        try reaches(c, .config);
-        if (!try c.db.deleteShare(name)) return error.NotFound;
-    } else {
-        // Changes to one option of an existing share.
-        const comment = if (std.mem.eql(u8, sub, "comment")) try c.need() else null;
-        if (c.next() != null) return error.Usage;
-        const shares = try c.db.listShares(c.gpa);
-        defer db_mod.freeShares(c.gpa, shares);
-        var share = for (shares) |s| {
-            if (std.ascii.eqlIgnoreCase(s.name, name)) break s;
-        } else return error.NotFound;
-        if (comment) |t| {
-            try auth.validateComment(t);
-            share.comment = t;
-        } else if (std.mem.eql(u8, sub, "readonly")) share.read_only = true //
-        else if (std.mem.eql(u8, sub, "readwrite")) share.read_only = false //
-        else if (std.mem.eql(u8, sub, "guest")) share.guest_ok = true //
-        else if (std.mem.eql(u8, sub, "noguest")) share.guest_ok = false //
-        else return error.Usage;
-        try reaches(c, .config);
-        try c.db.putShare(share);
+    switch (sub) {
+        .list => unreachable,
+        .add => {
+            const path = try c.need();
+            if (c.next() != null) return error.Usage;
+            try auth.validateShareName(name);
+            try auth.validateSharePath(c.gpa, path);
+            // Adding over an existing share would quietly reset its options.
+            const shares = try c.db.listShares(c.gpa);
+            defer db_mod.freeShares(c.gpa, shares);
+            for (shares) |s| if (std.ascii.eqlIgnoreCase(s.name, name)) return error.ShareExists;
+            try reaches(c, .config);
+            try c.db.putShare(.{ .name = name, .path = path });
+        },
+        .del => {
+            if (c.next() != null) return error.Usage;
+            try reaches(c, .config);
+            if (!try c.db.deleteShare(name)) return error.NotFound;
+        },
+        .comment, .readonly, .readwrite, .guest, .noguest => {
+            // Changes to one option of an existing share.
+            const comment = if (sub == .comment) try c.need() else null;
+            if (c.next() != null) return error.Usage;
+            if (comment) |t| try auth.validateComment(t);
+            const shares = try c.db.listShares(c.gpa);
+            defer db_mod.freeShares(c.gpa, shares);
+            var share = for (shares) |s| {
+                if (std.ascii.eqlIgnoreCase(s.name, name)) break s;
+            } else return error.NotFound;
+            switch (sub) {
+                .comment => share.comment = comment.?,
+                .readonly => share.read_only = true,
+                .readwrite => share.read_only = false,
+                .guest => share.guest_ok = true,
+                .noguest => share.guest_ok = false,
+                .list, .add, .del => unreachable,
+            }
+            try reaches(c, .config);
+            try c.db.putShare(share);
+        },
     }
     tell(c, "share", name);
 }
@@ -314,7 +343,7 @@ fn shareCmd(c: *Cli) !void {
 fn listFromServe(c: *Cli, what: control.List) !bool {
     const path = c.control orelse return false;
     var buf: [control.reply_max]u8 = undefined;
-    switch (control.fetchList(c.io, c.gpa, path, what, &buf)) {
+    switch (try control.fetchList(c.io, c.gpa, path, what, &buf)) {
         .lines => |l| {
             defer c.gpa.free(l);
             try c.out.writeAll(l);
@@ -336,7 +365,7 @@ fn reaches(c: *Cli, part: db_mod.Part) !void {
     const mine = try c.db.source(c.gpa, part);
     defer db_mod.freeSource(c.gpa, mine);
     var buf: [std.fs.max_path_bytes]u8 = undefined;
-    switch (control.reach(c.io, c.gpa, path, part, mine, &buf)) {
+    switch (try control.reach(c.io, c.gpa, path, part, mine, &buf)) {
         .same, .no_server, .denied => {},
         .elsewhere => |theirs| {
             var msg: [2 * std.fs.max_path_bytes + 256]u8 = undefined;
@@ -358,8 +387,9 @@ fn tell(c: *Cli, verb: []const u8, name: []const u8) void {
     var line: [control.max_line]u8 = undefined;
     const text = if (name.len == 0) verb else std.fmt.bufPrint(&line, "{s} {s}", .{ verb, name }) catch return;
     var reply: [control.reply_max]u8 = undefined;
-    switch (control.notify(c.io, path, text, &reply)) {
-        .done => |n| if (n > 0) std.debug.print("zsmbd: {s}: {d} connection{s} dropped; each reconnects under the new rules\n", .{ name, n, if (n == 1) "" else "s" }),
+    switch (control.notify(c.io, path, text, &reply) catch return) {
+        // `settings` has no name: the subject is the verb.
+        .done => |n| if (n > 0) std.debug.print("zsmbd: {s}: {d} connection{s} dropped; each reconnects under the new rules\n", .{ if (name.len == 0) verb else name, n, if (n == 1) "" else "s" }),
         .no_server => {},
         .refused => |why| std.debug.print("zsmbd: warning: a running server refused to be told: {s}\n", .{why}),
         .denied => std.debug.print("zsmbd: warning: a running server was not told (permission denied on {s}); the change reaches clients on their next connection\n", .{path}),
@@ -410,7 +440,8 @@ pub fn parseAddr(s: []const u8, default_host: []const u8) !Io.net.IpAddress {
     var host = if (colon) |i| s[0..i] else "";
     if (host.len == 0) host = default_host;
     if (host.len >= 2 and host[0] == '[' and host[host.len - 1] == ']') host = host[1 .. host.len - 1];
-    return Io.net.IpAddress.parse(host, port);
+    // A host that isn't an IP address is mistyped: a usage error.
+    return Io.net.IpAddress.parse(host, port) catch error.Usage;
 }
 
 test "the SMB port defaults to 445 only for root" {
@@ -426,6 +457,41 @@ test "listen addresses default their host" {
     try t.expectEqual(try Io.net.IpAddress.parse("::1", 8445), try parseAddr("[::1]:8445", "127.0.0.1"));
     try t.expectError(error.Usage, parseAddr("10.0.0.1", "0.0.0.0"));
     try t.expectError(error.Usage, parseAddr("", "0.0.0.0"));
+    try t.expectError(error.Usage, parseAddr("hal9000:445", "0.0.0.0"));
+    try t.expectError(error.Usage, parseAddr("[::1:8445", "0.0.0.0"));
+}
+
+test "an unknown share or user verb is a usage error before any lookup" {
+    const testing = std.testing;
+    var db = try Db.memory(testing.allocator, testing.io);
+    defer db.close();
+    var buf: [256]u8 = undefined;
+    var w: Io.Writer = .fixed(&buf);
+    var s: Cli = .{ .gpa = testing.allocator, .io = testing.io, .db = &db, .out = &w, .args = &.{ "bogus", "nosuch" } };
+    try testing.expectError(error.Usage, shareCmd(&s));
+    var u: Cli = .{ .gpa = testing.allocator, .io = testing.io, .db = &db, .out = &w, .args = &.{ "bogus", "nosuch" } };
+    try testing.expectError(error.Usage, userCmd(&u));
+    // A known verb on a missing share is still "not found".
+    var r: Cli = .{ .gpa = testing.allocator, .io = testing.io, .db = &db, .out = &w, .args = &.{ "readonly", "nosuch" } };
+    try testing.expectError(error.NotFound, shareCmd(&r));
+}
+
+test "the password prompt restores echo on every signal that ends it" {
+    var t: std.posix.termios = undefined;
+    @memset(std.mem.asBytes(&t), 0);
+    EchoGuard.arm(-1, t);
+    for (EchoGuard.signals) |sig| {
+        var cur: std.posix.Sigaction = undefined;
+        std.posix.sigaction(sig, null, &cur);
+        try std.testing.expect(cur.handler.handler == EchoGuard.handler);
+    }
+    EchoGuard.disarm();
+    for ([_]std.posix.SIG{ .QUIT, .HUP }) |sig| {
+        try std.testing.expect(std.mem.indexOfScalar(std.posix.SIG, &EchoGuard.signals, sig) != null);
+        var cur: std.posix.Sigaction = undefined;
+        std.posix.sigaction(sig, null, &cur);
+        try std.testing.expect(cur.handler.handler != EchoGuard.handler);
+    }
 }
 
 test "usage for one command" {

@@ -20,7 +20,8 @@ pub const Ephemeral = struct {
 
     pub fn deinit(e: *Ephemeral, gpa: Allocator) void {
         for (e.users.items) |u| gpa.free(u.name);
-        e.users.deinit(gpa);
+        // Their hashes are password-equivalent.
+        types.deinitSecret(User, gpa, &e.users);
         for (e.shares.items) |s| s.free(gpa);
         e.shares.deinit(gpa);
     }
@@ -40,7 +41,7 @@ pub const Ephemeral = struct {
         if (e.findUser(name) != null) return error.NameTaken;
         const n = try gpa.dupe(u8, name);
         errdefer gpa.free(n);
-        try e.users.append(gpa, .{ .name = n, .nt_hash = nt_hash });
+        try types.appendSecret(User, gpa, &e.users, .{ .name = n, .nt_hash = nt_hash });
     }
 
     /// Adds a copy marked ephemeral; a name already present is `error.NameTaken`.

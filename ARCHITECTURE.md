@@ -50,7 +50,9 @@ sharing its files and control socket](docs/images/process-overview.svg)
 defaults in [AGENTS.md](AGENTS.md)) and the control socket; the console is
 another process, `zsmbd web [ADDR:]PORT`. An address is `ADDR:PORT`, `PORT`,
 or `:PORT`, a missing address keeping the default, so `--smb 4450` listens
-on every interface and `web 8099` only on localhost.
+on every interface and `web 8099` only on localhost; an address that isn't
+an IP address is a usage error (exit 2), as is an unknown `share` or
+`user` verb.
 
 `serve` first raises its soft RLIMIT_NOFILE to the hard limit
 (`raiseDescriptorLimit`; on macOS no higher than `kern.maxfilesperproc`,
@@ -109,6 +111,8 @@ src/
     crypto.zig       MD4, NT hash, RC4, AES-CCM, AES-GCM,
                      KDF, signatures, preauth hash
     timed.zig        socket reader and writer with timeouts
+    accept.zig       accept-loop error handling (console,
+                     control socket)
     fuzz.zig         fuzz harness (zig build test --fuzz)
     wire_fuzz.zig    wire.zig's fuzz target (libsmbd's
                      test binary only)
@@ -148,6 +152,7 @@ src/
 test/
   c/smoke.c          the C interface, end to end
   interop/           Linux clients against a real zsmbd
+  layering/          the module-dependency test
   torture/           zsmbt, the protocol test client
 docs/
   specifications/    the specifications zsmbd follows
@@ -193,6 +198,12 @@ store ──► shared
 - Within `store/`, the backends import [types.zig](src/store/types.zig),
   never the [store.zig](src/store/store.zig) facade that imports them.
 
+[test/layering/layering.zig](test/layering/layering.zig), run by `zig
+build test`, scans the `@import`s under [src/](src/) against these
+arrows ([serve.zig](src/serve.zig), [shutdown.zig](src/shutdown.zig), and
+[cli.zig](src/cli.zig) count as `cli`; [smbd.zig](src/smbd.zig) and
+[smbd_c.zig](src/smbd_c.zig) as `smbd`).
+
 ---
 
 ## 4. Persistent data: `store/`
@@ -204,8 +215,8 @@ when none is given (`Conf.memory`, `Users.memory`) and ends with the run;
 only `serve` may run without files. `Db.Location` says where each comes
 from (users: memory, a file, or stdin), and `Db.source` reports it for the
 control socket's `list sources` (section 8): `memory`, `stdin`, or a file
-by its canonical path (its `realpath`, or its directory's plus its name
-when it doesn't exist yet). Every call holds one `Io.Mutex`, and returned
+by its canonical path (its `realpath`, or, while it doesn't exist yet,
+its nearest existing directory's plus the rest as given). Every call holds one `Io.Mutex`, and returned
 strings are copied to caller-owned memory before unlocking.
 Names match case-insensitively (ASCII), as Windows treats them.
 
@@ -222,8 +233,13 @@ client's NTLM HMAC-MD5 proof, so the hash is password-equivalent and the
 users file must be guarded like a password file (NTLMv2 never sends the
 password or its hash). `db.ntHash` returns nothing for a user without a
 password, so SMB fails as for an unknown user. Passwords are hashed on the
-server only (`crypto.ntHash`), from the CLI's stdin or the console's form;
-only an empty one is refused, and strength isn't rated.
+server only (`crypto.ntHash`, into one buffer it wipes), from the CLI's
+stdin or the console's form; only an empty one is refused, and strength
+isn't rated. At a terminal the CLI turns echo off for the prompt and
+back on if SIGINT, SIGTERM, SIGQUIT, or SIGHUP ends it (`EchoGuard`).
+NT hashes in memory are wiped as their lists grow and when freed
+(`appendSecret`, `deinitSecret` in [types.zig](src/store/types.zig)), as
+is an overlong password line.
 
 ### Ephemeral entries
 
@@ -246,7 +262,8 @@ current directory, and a name given twice is `DuplicateShare` or
   ephemeral name with `Ephemeral`.
 - With `--users -` (`serve` only; the last `--users` wins), `Db.users` is
   null: the users from stdin are the only ones, and adding or changing any
-  is `NoUserStore`.
+  is `NoUserStore`. `serve` reads at most 1 MiB of stdin (more exits 1)
+  into one buffer, wiped after parsing, as is the reader's.
 
 Only `serve` holds them; the console learns of them from `serve`
 (section 8).
@@ -254,20 +271,22 @@ Only `serve` holds them; the console learns of them from `serve`
 ### Plain-text files: [`textconf.zig`](src/store/textconf.zig), [`textusers.zig`](src/store/textusers.zig)
 
 Administrators can read, edit, diff, and version both. A missing file
-starts empty, and its directory is created. Keeping users apart lets
+starts empty; its directory is created only by the first write, so
+read-only commands create nothing. Keeping users apart lets
 password hashes have stricter permissions, ownership, or backups than a
 configuration kept in version control.
 
 - **Configuration** (`--config FILE`): the format is in
   [AGENTS.md](AGENTS.md); settings may also sit in an optional `[global]`
-  section, and `guest_ok` defaults to no. Booleans are yes, true, on, or 1,
-  or no, false, off, or 0 (`textconf.parseBool`, the only reader). An
+  section, and `guest_ok` defaults to no. Booleans are written `yes` or
+  `no`, and read as yes, true, on, or 1, or no, false, off, or 0
+  (`textconf.parseBool`, the only reader). An
   unknown setting, like every parse error, is reported with its line
   number. Edits go line by line, so comments, order, and layout survive.
 - **Users** (`--users FILE`): one `name:nt_hash` line per user, blank for
   no password; a third field (0.3's web hash) is read and dropped on the
-  next write. The file is rewritten whole, keeping comments and order, with
-  mode 0600, and zsmbd warns when others can read it. `zsmbd hash` opens no
+  next write. The file is rewritten whole, keeping comments and order, and
+  zsmbd warns when others can read it. `zsmbd hash` opens no
   store, so passwords can be hashed on another machine and only hashes
   copied; it shares `textusers.formatLine` with the writer.
 
@@ -276,7 +295,20 @@ Examples: [examples/zsmbd.conf](examples/zsmbd.conf) and
 
 Every lookup checks its file's inode, size, and modification time and
 rereads a changed file (settings follow section 2's reload rule). Writes go
-to a temporary file renamed over the old one. A file that doesn't parse is
+to a temporary file renamed over the old one
+([textfile.zig](src/store/textfile.zig)):
+
+- A symlink is followed: the file it names is replaced and the link
+  stays; a link to a missing file is refused.
+- An existing file keeps its owner (when running as root, the only user
+  who can give a file away) and its mode, less any bit outside a maximum:
+  0600 for the users file (a hand-loosened mode is brought back, a tighter
+  one kept), none for the config file.
+- A new file gets 0600 (users) or 0644 (config) exactly.
+- Text-file I/O passes `error.Canceled` through, so a stopping task isn't
+  held up as if a file had failed.
+
+A file that doesn't parse is
 reported once as `FILE:LINE: rule`; until fixed, lookups use its last good
 contents and changes are refused with that message and "fix it before
 making changes", so a save can't overwrite the hand edit. At startup a
@@ -310,7 +342,7 @@ errors with `auth.describe`.
 
 - **Settings.** `auth.settings` lists the four and their defaults
   ([AGENTS.md](AGENTS.md)). `normalizeSetting` rejects unknown keys and
-  canonicalizes booleans to `true`/`false`. Absent and empty text settings
+  canonicalizes booleans to `yes`/`no`. Absent and empty text settings
   mean the default, so the file holds only changes. `serverSettings` reads
   all four for `Server.setConfig`, each checked by `normalizeSetting` (a
   hand edit may hold anything): a bad one is logged and refused, so `serve`
@@ -327,9 +359,16 @@ errors with `auth.describe`.
   again (section 7.5).
 - **Login timing.** An unknown user still costs the NTLMv2 HMACs against a
   stand-in hash that never matches, so timing doesn't reveal which names
-  exist. A failed SMB logon is answered after 500 ms (`Server.logon_delay`),
-  on its own connection only. The console's 256-bit sign-in token needs no
-  such delay.
+  exist. Failed SMB logons are paced per host (an IPv4 address or an IPv6
+  /64), across all its connections: each waits until 500 ms
+  (`Server.logon_delay`) after that host's previous failure is answered
+  (`Server.logonWait`), so a host gets about two guesses a second however
+  many connections it opens. Successes never wait. The table holds at most
+  1,024 hosts; past that, a host's failure waits 500 ms on its own
+  connection. The console's 256-bit sign-in token needs no such delay.
+- **Limit:** a host flooding failures delays its own later failures,
+  those of a real user behind the same NAT too; accepted, since pacing
+  by host is what bounds guessing.
 
 ---
 
@@ -350,6 +389,8 @@ the control socket's hooks in [serve.zig](src/serve.zig)) can reach.
 | `watch` | One row per valid session or tree, for the activity view and reconciling (section 8). |
 | `events` | Ring buffer of the last 512 events (`EventKind`: smb, auth, tree, share, user), fixed-size records so logging never allocates under the lock. |
 | `stats` | Atomic counters: connections, bytes in and out, data read and written, requests, logon failures. |
+| `logon_slots` | When each host's latest failed logon is answered, for pacing (section 5). |
+| `digest_key` | A random per-server key for `hashDigest` (section 8). |
 
 ### Embedding: the host and the lifecycle
 
@@ -471,6 +512,9 @@ file, other clients' included. POSIX lacks them, so the server keeps a
   `STATUS_DELETE_PENDING`, and the last close removes that name
   (`removeName`: `unlink`, or `rmdir`, falling back to `unlink` on
   `ENOTDIR` for a link to a directory). A refused open changes nothing.
+  When a delete-on-close handle closes while others remain, it hands its
+  own path string to the node (`handOver`), so the delete survives without
+  an allocation.
 - **Byte-range locks.** Kept as `(offset, length, exclusive, owner)`. LOCK
   checks overlaps with other owners; READ and WRITE check conflicting locks
   of other opens. They bind SMB clients only; local processes don't see
@@ -545,7 +589,9 @@ The handler owns one TCP connection from accept to close. Its data:
   read-only flag, and whether it is `IPC$`.
 - `Open`: one handle, with its file descriptor, node, share-relative path,
   granted access, share access, create options, enumeration cursor,
-  optional RPC pipe, and bytes written (so its CLOSE reports a change).
+  optional RPC pipe, and `modified` (set by a write of at least one byte,
+  a truncation, a copy chunk that wrote, and CREATE's overwrite, so its
+  CLOSE reports a change).
 - `Notify`: a pending CHANGE_NOTIFY, with a copy of its session's
   `Protection` (plain, signing key, or sealing key), so another thread can
   complete it without touching the session.
@@ -607,6 +653,15 @@ down, ending the connection's own read).
 - A CANCEL is verified only when flagged signed, and finds its target by
   async or message ID on the connection, whatever session it names (MS-SMB2
   3.3.5.16), except that a plain CANCEL can't end a notify requested sealed.
+- Errors answered before a request's own session checks (a related first
+  request, an inherited failure, too small a credit charge, the chain's
+  size limit, the copy limit) are signed when the request verifies under
+  the session it names, or for a related request the chain's
+  (`earlySigner`, MS-SMB2 3.3.4.1.1).
+- **Limit:** since an unsigned CANCEL is accepted, an on-path attacker can
+  end a signing session's pending CHANGE_NOTIFY, which only makes the
+  client re-list; refusing unsigned ones left clients waiting forever
+  (`zsmbt`'s `notify.cancel-unsigned` and `notify.cancel-no-session`).
 
 Per frame: read the length and reject frames over `max_io_size + 64 KiB`
 (4 MiB + 64 KiB); unseal a transform frame, or answer an SMB1 NEGOTIATE
@@ -614,7 +669,16 @@ offering `SMB 2.???` (section 7.3; other SMB1 traffic closes the
 connection); walk the chain (`walkChain`), admitting each message
 (signature, credits), inheriting related state, and dispatching; then link
 and sign the responses (`linkAndSign`), seal the chain as one transform
-when needed, and write it.
+when needed, and write it. A request that fails midway answers with the
+error body alone, its partial response dropped. A reply buffer that grew
+past 64 KiB (`max_kept_reply`) is freed after its frame (`recycle`), so
+an idle client holds no more.
+
+**Copy budget**: one frame's copy-chunk requests may ask for at most 16
+MiB in all (`max_frame_copy`, one request's most; `copyBytes`), else
+`STATUS_INSUFFICIENT_RESOURCES`. Credits alone can't bound it: a copy
+chunk's charge counts only its IOCTL's input and output sizes (MS-SMB2
+3.3.5.2.5), as clients set it.
 
 **Credits** (`Credits`): each response grants what the request asked for
 (at least one), keeping at most 8192 message IDs outstanding. A request
@@ -722,7 +786,11 @@ NTLMv2 response, and derives the session key and the SMB keys.
   it is refused under required signing unless it touches only `IPC$`.
 - Every failure increments `logon_failures` and is logged with the
   connection and user name, but the response never says whether the user
-  or the password was wrong. A failed exchange removes its session.
+  or the password was wrong. It is answered after the host's pacing
+  delay (section 5). A failed exchange removes its session.
+- Key material is wiped after use: NTLM's exported session key copy, RC4
+  states, and MIC keys, and the copies of sealing and signing keys a
+  connection makes for each reply.
 - `handshake.sessionSetup` drives the exchange. Session ID 0 starts a
   session (at most 64 per connection, finished or not) whose preauth hash
   starts from the connection's; each request, and each
@@ -814,7 +882,7 @@ The contract with the handler:
   releases the node entry and locks, performs a pending delete on the last
   close, closes the descriptor, completes the handle's CHANGE_NOTIFYs with
   `STATUS_NOTIFY_CLEANUP`, and reports a change to the parent if the handle
-  wrote. `files.Opens` is an array map, so the last three close in one
+  is `modified`. `files.Opens` is an array map, so the last three close in one
   pass (`closeIf`).
 
 Limits, each refused with `STATUS_INSUFFICIENT_RESOURCES`, so no client
@@ -841,9 +909,12 @@ and an embedder raises it before the first file open.
   those opens on the old path: descriptor operations keep working, and
   path-based ones (a pending delete, attribute changes without a
   descriptor) fail with "not found" rather than reach another name.
-- **Limit:** if memory runs out when a delete-on-close handle closes while
-  others remain open, the pending delete is dropped; a last close needs no
-  allocation.
+- **Limit:** a lock check and the READ or WRITE it allows run under
+  separate holds of the server lock, so a lock another open takes
+  meanwhile doesn't stop an I/O already checked; accepted, as the locks
+  are advisory to the host anyway (`lockConflict`).
+- **Limit:** a file a failed CREATE made stays if its `stat` failed right
+  after creation, since it can't then be identified safely.
 - **Limit:** a directory can't be renamed while anything beneath it is
   open, in any spelling.
 - **Limit:** an attribute change (times, read-only) through a symlink's
@@ -855,13 +926,22 @@ Commands:
   resolves it inside the share, then decides (`plan`): the disposition
   (supersede, open, create, open-if, overwrite, overwrite-if) and directory
   versus non-directory options. `grant` computes access from the requested
-  mask, `MAXIMUM_ALLOWED`, the tree maximum, and the read-only attribute.
-  The handle is allocated (`newOpen`) before the host is touched, so a
-  failure leaves no stray file; `attachFile` opens the file (`openHost`)
+  mask, `MAXIMUM_ALLOWED`, the tree maximum, and the read-only attribute:
+  on a read-only file, `MAXIMUM_ALLOWED` and `MxAc` (one helper,
+  `maximumAccess`) leave out write data, append data (add subdirectory),
+  and delete child, keeping `DELETE` (MS-FSA 2.1.5.1.2.1).
+  The handle is allocated (`newOpen`) before the host is touched;
+  `attachFile` opens the file (`openHost`)
   and registers it on the node, checking share modes and delete-pending in
   the same locked step, so two racing opens can't both pass; overwrite and
-  supersede truncate only after that. An attribute-only open of a file the
-  server can't read keeps no descriptor and works from the open's own path. On
+  supersede truncate only after that. Delete-on-close is set only after the
+  last step that can fail, so a failed CREATE deletes nothing; one that
+  made a file or directory and then failed removes it (`unmake`), unless
+  it is no longer the same file or another handle has it. An open that asks for no read or write rights
+  (`fd_rights`; `DELETE` acts on the name) of a file the host won't open
+  keeps no descriptor and works from the open's own path; an
+  attribute-only OVERWRITE the host refuses is `STATUS_ACCESS_DENIED`. A
+  CREATE that overwrites reports a change at its close. On
   `IPC$`, CREATE opens the `srvsvc` pipe. The response carries times,
   sizes, and attributes from `vfs.Info`. Unimplemented create contexts
   (leases, durable handles, and so on) are ignored, which clients read as
@@ -877,6 +957,8 @@ Commands:
   `FILE_WRITE_DATA` on the handle, as Windows's I/O manager requires (else
   `STATUS_ACCESS_DENIED`, which MS-SMB2 3.3.5.14 lists). An unlock must
   match a lock of the same handle exactly (else `STATUS_RANGE_NOT_LOCKED`).
+  A range ending past 2^64 − 1 is `STATUS_INVALID_LOCK_RANGE`, checked for
+  every element before any applies (MS-FSA 2.1.5.8 and 2.1.5.9).
 - **QUERY_DIRECTORY** needs `FILE_LIST_DIRECTORY` on the handle (else
   `STATUS_ACCESS_DENIED`). It snapshots the directory's names on the first
   call (or on `restart_scans`), filters them with `vfs.wildcardMatch`
@@ -902,13 +984,18 @@ Commands:
   attribute, which maps to the owner write bit; security descriptor
   changes are accepted and ignored. Renames name the target from the share
   root (a nonzero `RootDirectory` is `STATUS_INVALID_PARAMETER`); they
-  refuse a target that is a directory or open, and a directory with
+  refuse a target that is a directory or open, checked under the same
+  lock hold as the host rename (`replaceRefusal`), so a target that
+  appeared since resolution is covered, and a directory with
   anything open beneath it in any spelling. A target that is the same file
   is a case-only rename only when the names fold equal; another name of it
   (a hard link, or a symlink to it) is `STATUS_OBJECT_NAME_COLLISION`, or
   `STATUS_ACCESS_DENIED` with replace-if-exists. A case-only rename goes
   through a temporary name, since on a case-insensitive file system Linux's
-  rename(2) between two spellings of one file does nothing. A rename
+  rename(2) between two spellings of one file does nothing: a random
+  64-bit number in hex after `.zsmbd-rename-`, each step with `vfs.renameNew`
+  (never replacing), up to 8 tries (`case_rename_tries`), then
+  `STATUS_OBJECT_NAME_COLLISION`. A rename
   updates every open of the file whose `path` or `link` is the old name in
   any spelling and whose tree holds the new path (`Moves`, its new paths
   allocated before the host rename): an exact match always moves; another
@@ -916,13 +1003,15 @@ Commands:
   rename, if the old spelling still answers), decided with `lstat`
   (`vfs.absent`), so it works on case-sensitive and case-insensitive file
   systems without guessing. Deleting a non-empty directory
-  fails with `STATUS_DIRECTORY_NOT_EMPTY`. The share root can be neither
+  fails with `STATUS_DIRECTORY_NOT_EMPTY`; a handle with no descriptor
+  lists it by path, and a directory the host won't list can't be marked
+  for delete (`STATUS_ACCESS_DENIED`). The share root can be neither
   renamed nor deleted.
 - **IOCTL** answers validate-negotiate-info, pipe transceive (for `IPC$`),
   server-side copy (`FSCTL_SRV_COPYCHUNK`, `FSCTL_SRV_COPYCHUNK_WRITE`,
   and `FSCTL_SRV_REQUEST_RESUME_KEY`, so copies within the server don't
-  cross the network; at most 256 chunks of 1 MiB and 16 MiB per request;
-  the source needs read access, the target write, and for
+  cross the network; at most 256 chunks of 1 MiB and 16 MiB per request,
+  and 16 MiB per frame (section 7.2); the source needs read access, the target write, and for
   `FSCTL_SRV_COPYCHUNK` read too), and set-sparse (a
   no-op). Everything else, network interface queries and DFS referrals
   included, gets `STATUS_NOT_SUPPORTED` or `STATUS_FS_DRIVER_REQUIRED` as
@@ -944,7 +1033,11 @@ share's canonical root:
 
 - Each component is `lstat`ed. If missing, a case-insensitive match is
   sought in the parent, giving Windows and macOS clients the
-  case-insensitivity they expect on case-sensitive file systems.
+  case-insensitivity they expect on case-sensitive file systems. On a
+  macOS volume that already ignores case (`pathconf`'s
+  `_PC_CASE_SENSITIVE`, `vfs.foldsCase`), the miss covered every spelling
+  and the directory isn't listed; Linux casefold directories are still
+  listed.
 - A symbolic link is followed only if its `realpath` stays under the share
   root; otherwise the lookup fails with access denied. Dangling or looping
   links are treated as absent.
@@ -961,8 +1054,10 @@ POSIX calls (`openFile`, `createFile`, `openDir`, `pread`, `pwrite`,
 `fstat`/`statx`, `mkdir`, `unlink`, `rmdir`, `rename`, `futimens`,
 `fchmod`, `fsync`, and `statvfs`/`statfs`), retrying on `EINTR`, plus
 `status`, which maps each error to the NTSTATUS clients expect.
+`listDir` reports a `readdir` error rather than a shortened list.
 [proto.zig](src/smb/proto.zig) converts file times between Unix and NT
-(100-nanosecond intervals since 1601). Attributes are derived: directory,
+(100-nanosecond intervals since 1601), saturating times NT can't hold
+(before 1601, or past about year 30828). Attributes are derived: directory,
 read-only (no owner write bit), hidden (a leading dot), and archive or
 normal for regular files. A 64-bit file ID is the inode number on the share
 root's device; on a file system mounted inside the share, it is a fixed
@@ -1001,19 +1096,35 @@ pipes clients probe (`lsarpc`, `samr`, `wkssvc`) are refused at CREATE with
 `zsmbd web [ADDR:]PORT` (`webCmd` in [cli.zig](src/cli.zig)) runs the
 console until SIGTERM or SIGINT (section 2). A bare port means
 `127.0.0.1`, and there is no default port; a failure to listen is logged
-and exits 1. `Admin.start` runs an accept loop as an `std.Io` task, and
-each HTTP connection is a task in an `Io.Group`, running `std.http.Server`
-with keep-alive; `Admin.stop` cancels the loop, then the group. At most 64
-connections are open at once; more are closed. Every read and write,
-including the wait for a kept-alive connection's next request, gives up
-after 30 s (`Admin.io_timeout`), through the timed reader and writer in
-[shared/timed.zig](src/shared/timed.zig) that SMB uses too. Each request
-gets an arena freed when it ends. Bodies are capped at 64 KiB (a refused
-or unreadable body closes the connection rather than being read), and
+and exits 1, and the log names the bound address. `Admin.start` decides
+whether the address is loopback, then runs an accept loop as an `std.Io`
+task, and each HTTP connection is a task in an `Io.Group`, running
+`std.http.Server` with keep-alive; `Admin.stop` cancels the loop, then
+the group. The accept loops of the console and the control socket share
+[shared/accept.zig](src/shared/accept.zig): they stop on `Canceled` or
+`SocketNotListening`, wait 100 ms after running out of descriptors or
+memory, and retry anything else.
+
+At most 64 connections are open at once (`max_conns`), and 16 from one
+host (`max_host_conns`: an IPv4 address, IPv4-mapped ones included, or an
+IPv6 /64); more are closed. Through the timed reader and writer in
+[shared/timed.zig](src/shared/timed.zig) that SMB uses too, each limit 30
+s (`Admin.request_timeout`): the wait for a request (on a kept-alive
+connection, the next one), then the request's head and body together
+from its first byte, and each write of the response. Each request gets an
+arena freed when it ends. Bodies are capped at 64 KiB (a refused or
+unreadable body closes the connection rather than being read), and
 `Expect: 100-continue` is refused. The page is one HTML file embedded with
-`@embedFile`, served with a strict Content Security Policy (inline script
-and style only, `data:` images, same-origin `fetch`, no framing) and
-`Referrer-Policy: no-referrer`.
+`@embedFile`, served with `Referrer-Policy: no-referrer` and a strict
+Content Security Policy: `script-src` names the page's one inline script
+by its SHA-256 (`script_hash`, computed at compile time, so it follows
+every edit; the build fails unless the page has exactly one `<script>`),
+with no `unsafe-inline` for scripts; inline styles, `data:` images,
+same-origin `fetch`, and no framing (`page_csp`).
+
+**Limit:** on a loopback address every local user is the same host
+(127/8), so the per-host cap does nothing there; a local user can still
+hold all 64 connections by reconnecting at least every 30 s.
 
 ### Security model
 
@@ -1040,8 +1151,10 @@ and style only, `data:` images, same-origin `fetch`, no framing) and
   preflight, which the server never grants; nor do they add the bearer
   header, so a hostile page can't forge changes.
 - **DNS rebinding**: on a loopback address the console answers only
-  requests whose `Host` is `localhost`, a `127.x.x.x` address, or `[::1]`
-  (any port), others getting 421, since a rebound page names its own site.
+  requests whose `Host` is `localhost`, a `127.x.x.x` address, `[::1]`,
+  or an IPv4-mapped 127/8 address such as `[::ffff:127.0.0.1]` (any port),
+  others getting 421, since a rebound page names its own site. The same
+  addresses count as loopback for the bind address.
   On any other address there is no check, since the names clients use
   aren't known.
 - **Transport**: plain HTTP, on localhost by default. Exposing it
@@ -1056,7 +1169,7 @@ and style only, `data:` images, same-origin `fetch`, no framing) and
 | `GET /api/activity` | Live connections, recent events, and counters, from `serve` (below). |
 | `POST /api/kick` | Drop a connection by ID (`{"id"}`): 404 if `serve` has none, 503 if no `serve` answers. |
 | `GET`, `PUT`, `DELETE /api/shares` | List, create or replace, and delete shares. |
-| `GET`, `PUT`, `DELETE /api/users` | List users (`name`, `has_password`, `ephemeral`); create a user if missing and set its SMB password (`password`, hashed on the server) or clear it (`no_password`); delete one. An empty or absent password is left unchanged, setting and clearing at once is refused, and so are unknown fields. |
+| `GET`, `PUT`, `DELETE /api/users` | List users (`name`, `has_password`, `ephemeral`); create a user if missing and set its SMB password (`password`, hashed on the server) or clear it (`no_password`), answering `{"ok":true,"disconnected":N}`; delete one. An empty or absent password is left unchanged, setting and clearing at once is refused, and so are unknown fields. |
 | `GET`, `PUT /api/settings` | Read all settings with defaults and help text; update any subset. |
 
 Every failure is JSON `{"error"}` with the CLI's messages: 400 for
@@ -1064,7 +1177,7 @@ validation; 404 for a name not found; 409 for an ephemeral entry, users
 from stdin, or a `serve` reading other files (below); 500 for a store
 error (its message, with file and line, from `Db.problem`) or running out
 of memory; and 502 when `serve` can't be asked or sends an unreadable
-list. A catch-all in `handle` answers anything else. The Set SMB password
+list, its activity included. A catch-all in `handle` answers anything else. The Set SMB password
 form prefixes errors with "Password not set: ".
 
 ### Reaching `serve`
@@ -1074,16 +1187,22 @@ The console works as the CLI does: it changes the files through its own
 imports `smb/`.
 
 - **Changes.** After a share change or deletion it sends `share NAME`;
-  after a user is deleted or loses their password, `user NAME`; after a
-  settings save, `settings`. The reply's `ok N` is the `disconnected` count
-  of `PUT` and `DELETE /api/shares`; with no `serve` answering it is 0, and
-  `serve` sees the change at its next lookup.
+  after a user's password is set or cleared, or the user deleted, `user
+  NAME`; after a settings save, `settings`. The reply's `ok N` is the
+  `disconnected` count of `PUT` and `DELETE /api/shares` and `PUT
+  /api/users`; with no `serve` answering it is 0, and `serve` sees the
+  change at its next lookup.
 - **Lists.** `GET /api/shares` and `GET /api/users` ask `serve` for
   `list shares` and `list users`, so its ephemeral entries show, marked,
   read back with `control.parseShareLine` and `parseUserLine`. With no
-  `serve` answering, they list the files.
+  `serve` answering (or permission denied on its socket), they list the
+  files; when one answers but its list can't be had, 502 ("the running
+  serve couldn't be asked for its shares (…)").
 - **Ephemeral entries.** Before a change, the console looks the name up in
-  those lists and answers 409 if `serve` marks it ephemeral.
+  those lists and answers 409 if `serve` marks it ephemeral. With a
+  control path set, it writes nothing unless the lists came back or no
+  `serve` answers: otherwise 502, "nothing was changed: the running serve
+  couldn't be asked for its shares (…)" (or users).
 - **Sources.** Before each change (PUT and DELETE of shares, users, and
   settings), the console asks `serve` for `list sources` (`control.reach`)
   and refuses a change it wouldn't read, since it keeps that part in
@@ -1096,9 +1215,15 @@ imports `smb/`.
   no `serve` answering, or permission denied on the socket, the change
   goes ahead.
 - **Activity.** `GET /api/activity` passes `list activity`'s line of JSON
-  to the page unread; with no `serve`, it answers
-  `{"connections":[],"events":[],"stats":{},"smb_running":false}`.
+  to the page unread; only with no `serve` running does it answer
+  `{"connections":[],"events":[],"stats":{},"smb_running":false}`. When
+  the list fails or permission is denied, it answers 502 ("serve's
+  activity is unavailable (…)"), and the page, unable to count a change's
+  connections, asks before it anyway.
 - **Kick.** `POST /api/kick` sends `kick ID`.
+- **Stopping.** The control client (`notify`, `fetchList`, `reach`)
+  passes `error.Canceled` through, so the console stops promptly
+  mid-request.
 - **No socket.** With none (`--socket none`, or a path too long), `zsmbd
   web` warns at start: its changes reach clients at their next connection,
   and it shows no activity.
@@ -1113,8 +1238,15 @@ logged and the old settings stay).
 The activity view is
 `{"smb_running","server":{name,port,start_ms,now_ms},"connections":[`
 `{id,peer,connected_ms,opens,sessions:[{id,user,anonymous,since_ms,`
-`trees:[{id,share,read_only,since_ms}]}]}],"events":[{time_ms,conn_id,`
-`kind,msg}],"stats":{…}}`, events oldest first (up to 512). A connection's
+`trees:[{id,share,read_only,since_ms}],trees_omitted}],`
+`sessions_omitted}],"truncated","events":[{time_ms,conn_id,kind,msg}],`
+`"stats":{…}}`, events oldest first (up to 512). Session and tree rows
+take at most 256 KiB (`max_activity_rows`), so the whole view stays under
+about 720 KiB, within the 1 MiB clients read; past that, rows are left
+out, each connection's `sessions_omitted` and each session's
+`trees_omitted` count them (always present, 0 when none), and
+`truncated` says whether any were. The page then counts "At least N
+connections". A connection's
 sessions and trees belong to its own task, so the view reads the
 `Server.watch` rows, kept under the server lock: added in
 [handshake.zig](src/smb/handshake.zig) (logon, TREE_CONNECT) and removed
@@ -1130,7 +1262,10 @@ rows (each tree's share, configured path, and read-only flag), and
 reconnects under the new rules: writable trees of a now read-only share,
 any tree of a moved or deleted share, and anonymous sessions on it once
 guests are off. `reconcileUser` drops a user's connections when they lost
-their password or were deleted. `setConfig` uses `staleOnSettings` alike.
+their password or were deleted, or signed in with another password than
+the user has now ("NAME changed password: N connection(s) dropped"): a
+session keeps only an HMAC-SHA-256 of its NT hash under a random
+per-server key (`hashDigest`), wiped when its row goes. `setConfig` uses `staleOnSettings` alike.
 Relaxing changes reach clients when they reconnect. libsmbd's
 `reconcileShare` also takes a kick (`writable` or `guests`) that drops
 connections on the old, stricter rules, for embedders; zsmbd passes
@@ -1155,9 +1290,10 @@ for what only it knows.
 - **Who.** `serve` binds with umask 0177 and accepts only the same user or
   root, checked on every connection (`SO_PEERCRED` on Linux, `getpeereid`
   elsewhere); clients check the socket's owner the same way first. A
-  leftover socket is replaced only when nothing answers; a live one keeps a
-  second server from listening (a warning, not a failure), and a regular file at
-  the path is never touched. A normal exit removes the file.
+  leftover socket is replaced only when connecting to it is refused; a
+  live one, one that can't be tried (another user's), and a file of any
+  other kind are left in place, and `serve` runs without a socket (a
+  warning, not a failure). A normal exit removes the file.
 - **What.** One request line per connection (at most 256 bytes), one reply
   line, and for `list` the lines it counts. Every read and write, at both
   ends, gives up after 2 s (`control.timeout`), through the timed reader
@@ -1316,7 +1452,8 @@ cover and why.
   (bearer sessions, and an answer for every failure); hand-edit checks
   naming file and line; and
   the lifecycle (a TCP client accepted by `start`, dropped by `stop`, and
-  refused afterward, and per-host counting). libsmbd's tests (all
+  refused afterward, and per-host counting). The layering test checks
+  section 3's dependencies. libsmbd's tests (all
   of `smb/` and `shared/`) build from [src/smbd.zig](src/smbd.zig) in a
   binary of their own, against an in-memory `TestHost`.
 - **The C test**, [test/c/smoke.c](test/c/smoke.c), linked against
@@ -1342,9 +1479,11 @@ cover and why.
   macOS are tried by hand.
 - **CI** ([.github/workflows/ci.yml](.github/workflows/ci.yml)) builds and
   tests on Fedora and Alpine (x86_64 and aarch64) and macOS, and runs
-  `zsmbt` on every job. `mlugg/setup-zig` checks Zig's minisign signature,
-  and [.github/zig.sh](.github/zig.sh) pins the Zig the Linux containers
-  download.
+  `zsmbt` on every job. [.github/zig.sh](.github/zig.sh) downloads Zig
+  pinned by SHA-256 on every runner, macOS included. No checkout keeps
+  the token (`persist-credentials: false`). A branch push that changes only
+  documentation (`**.md`, `docs/**`) builds nothing; tags and pull
+  requests always build.
 - **Releases.** A `vX.Y.Z` tag that passes those jobs is built
   (ReleaseSafe) on native runners: Fedora for x86_64 and aarch64 glibc,
   Alpine for musl, and Apple silicon and Intel macOS.
@@ -1357,7 +1496,8 @@ cover and why.
   the system C compiler against the packaged `libsmbd.a` (`zig cc` can't
   link the glibc-2.34 archive; `gcc` links it, static and shared). The
   release job checks the tag against [build.zig.zon](build.zig.zon),
-  attests provenance (`gh attestation verify FILE --repo
+  fails unless the tag's commit is on `main` (an ancestor of
+  `origin/main`), attests provenance (`gh attestation verify FILE --repo
   idiomatic/zsmbd`), and publishes with `SHA256SUMS` and the version's
   [CHANGELOG.md](CHANGELOG.md) section.
 - **Floors.** glibc builds target 2.34 (RHEL 9, Ubuntu 22.04, Debian 12,
@@ -1381,11 +1521,10 @@ libsmbd, are in [DEVELOPMENT.md](DEVELOPMENT.md).
 
 | Check | Result |
 |---|---|
-| Unit tests | 164, passing on macOS, across zsmbd's and libsmbd's binaries; libsmbd's also on Linux (96 passing, 1 skipped: the case-insensitive rename test); every parser fuzzed. |
-
+| Unit tests | 204, passing on macOS: zsmbd's 78, libsmbd's 118, `zsmbt`'s 6, and the layering test's 2, plus the C test. On Linux (Fedora, aarch64), as root and as a non-root user, all pass: zsmbd's 78, and libsmbd's 117 with 1 skipped (the case-insensitive rename test). Every parser fuzzed. |
 | C interface | [smoke.c](test/c/smoke.c) passes against the static library, and once by hand against the shared one; the header compiles as C99 and C++17. |
 | `zsmbt` | 169 tests, passing on macOS, Fedora, and Alpine (aarch64). |
-| Linux interop | [run.sh](test/interop/run.sh): 34 tests, passing on Fedora (aarch64, locally) and in CI on Fedora and Alpine. |
+| Linux interop | [run.sh](test/interop/run.sh): 38 tests, passing on Fedora (aarch64, locally, with hardware-AES build flags) and in CI on Fedora and Alpine; a Debug build without hardware AES, under heavy host load, times out on big transfers. |
 | macOS (by hand) | macOS 27.2 in a VM, port 4450, signing required, last at `b8c88e9`: `mount_smbfs` and Finder (file operations, `rsync -a`, `ditto`, `cp -c`, exclusive `flock`, delete while open, tags in `._` files, Finder duplicate, rename, and delete, large views and copies, a 2 s unmount) with no server errors. `chmod` sends nothing without Unix extensions, so the read-only attribute is Windows's to test. macOS 15: keys and signatures checked from a capture. |
 | Windows 11 (by hand) | Build 26300 (arm64) in a VM, port 4450, signing, then encryption; last at `b8c88e9`, signing: PowerShell file operations, server-side copy, robocopy, the read-only attribute (overwrite and delete refused), sharing violations, byte-range lock conflicts, delete while open, named streams refused, and Explorer (listing, Properties, new folder, rename, delete, and CHANGE_NOTIFY from another session) under the stricter access checks, with no server errors. Not yet tried: guests, port 445, and Office-style locking. |
 | Embedders | zsmbd, and Humboldt in its file system VMs. |

@@ -60,9 +60,11 @@ start_server() {
         --smb "127.0.0.1:$PORT" >"$W/server.log" 2>&1 &
     SP=$!
     n=0
-    until grep -q "control socket" "$W/server.log" 2>/dev/null; do
+    # Its control socket's own line, not the warning that it has none.
+    until grep -qF "zsmbd: control socket $W/zsmbd.conf.sock" "$W/server.log" 2>/dev/null; do
         n=$((n + 1))
-        if [ $n -gt 100 ] || ! kill -0 "$SP" 2>/dev/null; then
+        if [ $n -gt 100 ] || ! kill -0 "$SP" 2>/dev/null ||
+            grep -q "no control socket" "$W/server.log"; then
             echo "zsmbd did not start:"
             cat "$W/server.log"
             exit 1
@@ -73,7 +75,9 @@ start_server() {
 
 # The web console, a process of its own beside serve.
 start_web() {
-    Z web 127.0.0.1:8445 >"$W/web.log" 2>&1 &
+    # Not through Z, as for serve: $! must be zsmbd itself.
+    "$BIN" --config "$W/zsmbd.conf" --users "$W/users" web 127.0.0.1:8445 \
+        >"$W/web.log" 2>&1 &
     WP=$!
     n=0
     until grep -q "sign in at" "$W/web.log" 2>/dev/null; do
@@ -87,11 +91,28 @@ start_web() {
     done
 }
 
-stop_server() {
-    kill "$SP" 2>/dev/null
-    wait "$SP" 2>/dev/null
+# SIGTERM ends serve with status 0, and serve removes its own control
+# socket; run through t, so either failing is a failed test.
+serve_stops_cleanly() {
+    kill "$SP"
+    wait "$SP"
+    st=$?
     SP=
-    rm -f "$W/zsmbd.conf.sock"
+    [ "$st" -eq 0 ] || { echo "serve exited with status $st"; return 1; }
+    [ ! -e "$W/zsmbd.conf.sock" ] || { echo "serve left its control socket"; return 1; }
+}
+
+stop_server() {
+    t serve-stops-cleanly serve_stops_cleanly
+}
+
+# SIGTERM ends zsmbd web with status 0.
+web_stops_cleanly() {
+    kill "$WP"
+    wait "$WP"
+    st=$?
+    WP=
+    [ "$st" -eq 0 ] || { echo "zsmbd web exited with status $st"; return 1; }
 }
 
 # ---------------------------------------------------------------- tests
@@ -457,6 +478,10 @@ start_server
 t guest-reads-when-signing-off guest_reads_when_signing_off
 t guest-refused-on-other-shares guest_refused_on_other_shares
 t no-guest-warning-when-signing-off no_guest_warning_when_signing_off
+
+echo "== stopping"
+stop_server
+t web-stops-cleanly web_stops_cleanly
 
 echo
 echo "$npass passed, $nfail failed, $nskip skipped"

@@ -145,16 +145,19 @@ function toggle(text, checked, onchange) {
 }
 
 // How many connections use share `name` now (with `guestsOnly`, through an
-// anonymous session), from the activity view; 0 when it can't be read.
+// anonymous session), from the activity view, and whether that is only a
+// lower bound (`partial`): a busy serve leaves rows out of its list
+// (`truncated`, and each connection's `sessions_omitted` and session's
+// `trees_omitted`). Throws when serve runs but its activity can't be read.
 async function connectionsUsing(name, guestsOnly) {
-  try {
-    const view = await api("GET", "/api/activity");
-    const want = name.toLowerCase();
-    return (view.connections || []).filter((c) => (c.sessions || []).some((s) =>
-      (!guestsOnly || s.anonymous) && (s.trees || []).some((t) => t.share.toLowerCase() === want))).length;
-  } catch (e) {
-    return 0;
-  }
+  const view = await api("GET", "/api/activity");
+  const want = name.toLowerCase();
+  const conns = view.connections || [];
+  const n = conns.filter((c) => (c.sessions || []).some((s) =>
+    (!guestsOnly || s.anonymous) && (s.trees || []).some((t) => t.share.toLowerCase() === want))).length;
+  const partial = view.truncated === true || conns.some((c) => c.sessions_omitted > 0 ||
+    (c.sessions || []).some((s) => s.trees_omitted > 0));
+  return { n, partial };
 }
 
 // Saves `share` with one flag changed, then redraws from the server's list.
@@ -163,10 +166,20 @@ async function connectionsUsing(name, guestsOnly) {
 async function saveShare(share, field, box) {
   const guests = field === "guest_ok";
   if (guests ? !box.checked : box.checked) {
-    const n = await connectionsUsing(share.name, guests);
-    const who = n === 1 ? "1 connection" : n + " connections";
-    if (n > 0 && !confirm(who + (guests ? " using guest access to " : " using ") + '"' + share.name +
-        '" will be disconnected, so each reconnects under the new rules. Continue?')) {
+    let ask = "";
+    try {
+      const { n, partial } = await connectionsUsing(share.name, guests);
+      const who = (partial ? "At least " : "") + (n === 1 ? "1 connection" : n + " connections");
+      if (n > 0) ask = who + (guests ? " using guest access to " : " using ") + '"' + share.name +
+        '" will be disconnected, so each reconnects under the new rules. Continue?';
+      else if (partial) ask = "Serve's activity list is cut short, so it can't tell which connections use \"" +
+        share.name + "\"; any that do will be disconnected, so each reconnects under the new rules. Continue?";
+    } catch (e) {
+      // Unknown isn't none: ask anyway.
+      ask = "Can't tell which connections use \"" + share.name + "\" (" + e.message +
+        "); any that do will be disconnected, so each reconnects under the new rules. Continue?";
+    }
+    if (ask && !confirm(ask)) {
       box.checked = !box.checked;
       return;
     }
@@ -286,9 +299,12 @@ $("smb-form").addEventListener("submit", async (ev) => {
   const pw = $("smb-pw").value;
   if (pw !== $("smb-pw2").value) return show(msg, "The passwords don't match.", "err");
   try {
-    await api("PUT", "/api/users", { name: $("smb-user").value, password: pw });
+    const r = await api("PUT", "/api/users", { name: $("smb-user").value, password: pw });
     $("smb-pw").value = $("smb-pw2").value = "";
-    show(msg, "SMB password set.", "ok");
+    // A new password ends the sessions signed in with the old one.
+    const n = r.disconnected || 0;
+    show(msg, "SMB password set." + (n ? " " + n + " connection" + (n === 1 ? "" : "s") +
+      " signed in as this user disconnected; each signs in again with the new password." : ""), "ok");
   } catch (e) {
     show(msg, "Password not set: " + e.message, "err");
   }

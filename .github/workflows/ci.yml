@@ -8,14 +8,23 @@
 name: CI
 
 on:
+  # A push to a branch that changes only documentation builds nothing.
+  # Tags are named too, so they still trigger (naming only branches would
+  # drop them), and GitHub doesn't apply path filters to tag pushes, so a
+  # tag always builds; pull requests aren't filtered.
   push:
+    branches: ["**"]
+    tags: ["**"]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
   pull_request:
   schedule:
     - cron: "17 4 * * 1" # weekly, for a longer fuzz run
 
 # Third-party code runs pinned: actions by commit (the comment names the
-# tag), Zig by SHA-256 (.github/zig.sh; mlugg/setup-zig checks Zig's
-# minisign signature itself), and the release images by digest.
+# tag), Zig by SHA-256 (.github/zig.sh, on every runner), and the release
+# images by digest. No checkout keeps the token in .git/config.
 permissions:
   contents: read
 
@@ -31,6 +40,8 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Load the CIFS kernel module on the host
         run: sudo modprobe cifs || { sudo apt-get install -y "linux-modules-extra-$(uname -r)" && sudo modprobe cifs; }
       # A privileged container shares the host's kernel, so the interop tests
@@ -55,6 +66,8 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Load the CIFS kernel module on the host
         run: sudo modprobe cifs || { sudo apt-get install -y "linux-modules-extra-$(uname -r)" && sudo modprobe cifs; }
       # JavaScript actions can't run in Alpine containers, so run it directly.
@@ -74,9 +87,10 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
-          version: ${{ env.ZIG_VERSION }}
+          persist-credentials: false
+      - name: Install Zig
+        run: ZIG_PREFIX="$RUNNER_TEMP" . .github/zig.sh
       - run: zig build test --summary all
       - run: zig build
       - run: zig build lib
@@ -92,11 +106,12 @@ jobs:
     runs-on: ubuntu-latest
     container: fedora:latest
     steps:
-      - run: dnf install -y --setopt=install_weak_deps=False tar xz git
+      - run: dnf install -y --setopt=install_weak_deps=False curl tar xz git
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
-          version: ${{ env.ZIG_VERSION }}
+          persist-credentials: false
+      - name: Install Zig
+        run: ZIG_PREFIX="$RUNNER_TEMP" . .github/zig.sh
       # The fuzzer needs .zig-cache/tmp, which the plain test run creates.
       - run: zig build test
       - name: Coverage-guided fuzzing
@@ -140,6 +155,8 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Build the archive
         run: |
           docker run --rm -v "$PWD:/src" -w /src -e ZIG_VERSION -e LIBC=${{ matrix.libc }} -e CPU=${{ matrix.cpu }} ${{ matrix.image }} sh -euc '
@@ -172,9 +189,10 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
-          version: ${{ env.ZIG_VERSION }}
+          persist-credentials: false
+      - name: Install Zig
+        run: ZIG_PREFIX="$RUNNER_TEMP" . .github/zig.sh
       # Runs on macOS 13 or later.
       - name: Build the archive
         run: |
@@ -195,6 +213,13 @@ jobs:
       attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # All of history, so the tag can be checked against main.
+          fetch-depth: 0
+      - name: Check that the tag is on main
+        run: |
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || { echo "tag $GITHUB_REF_NAME ($GITHUB_SHA) is not on main"; exit 1; }
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: dist-*

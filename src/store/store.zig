@@ -35,6 +35,7 @@ pub const userLine = textusers.formatLine;
 pub const parseUsers = textusers.parseUsers;
 pub const UserRec = textusers.UserRec;
 pub const freeUserRecs = textusers.freeUsers;
+pub const appendUserRec = textusers.appendUser;
 
 pub const Db = struct {
     gpa: Allocator,

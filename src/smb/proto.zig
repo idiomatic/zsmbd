@@ -332,6 +332,7 @@ pub const Status = struct {
     pub const cannot_delete: u32 = 0xC0000121;
     pub const file_closed: u32 = 0xC0000128;
     pub const fs_driver_required: u32 = 0xC000019C;
+    pub const invalid_lock_range: u32 = 0xC00001A1;
     pub const user_session_deleted: u32 = 0xC0000203;
     pub const not_found: u32 = 0xC0000225;
     pub const not_a_reparse_point: u32 = 0xC0000275;
@@ -388,9 +389,12 @@ pub const Status = struct {
 /// Windows epoch (1601-01-01) offset in 100ns intervals from the Unix epoch.
 pub const nt_epoch_delta: u64 = 116444736000000000;
 
+/// A Unix time as an NT time, saturated at both ends: a host may store
+/// times before 1601 or past about year 30828, which NT can't hold.
 pub fn unixToNt(sec: i64, nsec: i64) u64 {
     const t: i128 = @as(i128, sec) * 10_000_000 + @divTrunc(@as(i128, nsec), 100) + nt_epoch_delta;
     if (t < 0) return 0;
+    if (t > ~@as(u64, 0)) return ~@as(u64, 0);
     return @intCast(t);
 }
 

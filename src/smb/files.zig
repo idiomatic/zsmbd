@@ -290,7 +290,24 @@ fn mapGeneric(a: u32) u32 {
 
 const read_rights = Access.read_data | Access.execute;
 const write_rights = Access.write_data | Access.append_data;
+/// The rights share modes govern.
 const data_rights = read_rights | write_rights | Access.delete;
+/// The rights that need a host descriptor: DELETE acts on the name, so an
+/// open for it alone works on a file the host won't open.
+const fd_rights = read_rights | write_rights;
+
+/// What MAXIMUM_ALLOWED grants on the tree, and what MxAc reports: on a
+/// file with the read-only attribute, less the rights MS-FSA 2.1.5.1.2.1
+/// clears (FILE_ADD_SUBDIRECTORY is FILE_APPEND_DATA's bit), DELETE kept.
+fn maximumAccess(tree: *const Tree, read_only_file: bool) u32 {
+    const max = tree.maxAccess();
+    return if (read_only_file) max & ~(write_rights | Access.delete_child) else max;
+}
+
+/// Whether `i` is a file with the read-only attribute (no write bits).
+fn readOnlyFile(i: vfs.Info) bool {
+    return !i.isDir() and i.mode & 0o222 == 0;
+}
 
 /// True when an open with `access`/`share` conflicts with the node's opens.
 fn shareConflict(n: *const Node, access: u32, share: u32) bool {
@@ -311,7 +328,9 @@ const Transfer = enum { read, write };
 
 /// True when a read or write of the range conflicts with byte-range locks.
 /// Exclusive locks of other opens block both; shared locks block writes,
-/// including the owner's.
+/// including the owner's. Limit: the I/O runs after this hold ends, so a
+/// lock another open takes meanwhile doesn't stop an I/O already checked;
+/// accepted, as the locks are advisory to the host anyway.
 fn lockConflict(srv: *Server, o: *Open, off: u64, len: u64, transfer: Transfer) bool {
     if (len == 0) return false;
     srv.lock();
@@ -417,11 +436,11 @@ fn plan(req: CreateRequest, old: ?vfs.Info) Checked(Plan) {
 /// The access an open gets.
 fn grant(tree: *const Tree, req: CreateRequest, p: Plan, old: ?vfs.Info, rel: []const u8) Checked(u32) {
     const max = tree.maxAccess();
-    const ro_attr = if (old) |i| !i.isDir() and i.mode & 0o222 == 0 else false;
+    const ro_attr = if (old) |i| readOnlyFile(i) else false;
     var access = mapGeneric(req.desired);
     if (access & Access.maximum_allowed != 0) {
-        access = (access & ~Access.maximum_allowed) | max;
-        if (ro_attr) access &= ~(write_rights | Access.delete);
+        // Rights asked for besides are checked as they are, below.
+        access = (access & ~Access.maximum_allowed) | maximumAccess(tree, ro_attr);
     }
     const denied: Checked(u32) = .{ .fail = Status.access_denied };
     if (access & ~max != 0) return denied;
@@ -477,7 +496,6 @@ fn create(ctx: *Ctx, msg: []const u8, b: []const u8, out: *Buf) !Reply {
         discardOpen(gpa, o);
         return e;
     } else null;
-    o.delete_on_close = req.has(CreateOptions.delete_on_close);
     var info = switch (attachFile(ctx, o, res.path, p) catch |e| {
         discardOpen(gpa, o);
         return e;
@@ -489,27 +507,33 @@ fn create(ctx: *Ctx, msg: []const u8, b: []const u8, out: *Buf) !Reply {
         },
     };
     counted = false;
-    errdefer closeOpen(ctx.conn, o);
-
-    if (p.trunc) vfs.truncate(o.fd, 0) catch |e| {
+    errdefer {
         closeOpen(ctx.conn, o);
-        return st(vfs.status(e));
-    };
+        if (p.make) unmake(ctx.srv(), res.path, info);
+    }
+
+    if (p.trunc) {
+        vfs.truncate(o.fd, 0) catch |e| {
+            closeOpen(ctx.conn, o);
+            return st(vfs.status(e));
+        };
+        o.modified = true;
+    }
     if (p.make or p.trunc) {
         if (req.attrs & proto.Attr.readonly != 0 and !p.is_dir and o.fd >= 0) {
             vfs.chmod(o.fd, info.mode & ~@as(u32, 0o222)) catch {};
         }
         info = statOpen(ctx.srv(), gpa, o) catch info;
     }
-    if (p.make) parentChanged(ctx, res.path);
 
     const fid: FileId = .of(o);
     try createResponse(out, p.action, info, attrsOf(ctx.srv(), info, o), fid);
     if (ctxs.mxac or ctxs.qfid) {
-        const max = ctx.tree.maxAccess();
-        const max_access = if (info.isDir() or info.mode & 0o222 != 0) max else max & ~(write_rights | Access.delete);
-        try createContexts(out, ctxs, max_access, info, ctx.tree.dev);
+        try createContexts(out, ctxs, maximumAccess(ctx.tree, readOnlyFile(info)), info, ctx.tree.dev);
     }
+    // Last, once nothing can fail: a failed CREATE's close deletes nothing.
+    o.delete_on_close = req.has(CreateOptions.delete_on_close);
+    if (p.make) parentChanged(ctx, res.path);
     return .{ .status = Status.success, .fid = fid };
 }
 
@@ -521,7 +545,7 @@ fn newOpen(ctx: *Ctx, kind: conn_mod.OpenKind, rel: []const u8, path: []const u8
     errdefer gpa.destroy(o);
     const rel_copy = try gpa.dupe(u8, rel);
     errdefer gpa.free(rel_copy);
-    const path_copy = try gpa.dupeSentinel(u8, path, 0);
+    const path_copy = if (path.len == 0) no_path else try gpa.dupeSentinel(u8, path, 0);
     const id = ctx.srv().newId();
     o.* = .{
         .volatile_id = id,
@@ -541,27 +565,52 @@ fn newOpen(ctx: *Ctx, kind: conn_mod.OpenKind, rel: []const u8, path: []const u8
 
 /// Open (or make) the file or directory at `path` for `o`, and register
 /// `o`. Returns the file's metadata, or the status refusing it.
+/// What it made is removed again when this fails.
 fn attachFile(ctx: *Ctx, o: *Open, path: [:0]const u8, p: Plan) !Checked(vfs.Info) {
+    const srv = ctx.srv();
+    // What was made, once known: a directory is made before it's opened,
+    // so its open can fail after.
+    var made: ?vfs.Info = if (p.make and p.is_dir) made: {
+        try vfs.mkdir(path);
+        break :made vfs.lstatPath(path) catch null;
+    } else null;
+    errdefer if (made) |m| unmake(srv, path, m);
     o.fd = try openHost(path, p, o.access);
+    // Limit: a file made here whose stat fails stays, unidentified.
     const info = if (o.fd >= 0) try vfs.statFd(o.fd) else try vfs.statPath(path);
-    if (try register(ctx, o, info)) |s| return .{ .fail = s };
+    if (p.make) made = info;
+    if (try register(ctx, o, info)) |s| {
+        if (made) |m| unmake(srv, path, m);
+        return .{ .fail = s };
+    }
     return .{ .ok = info };
 }
 
-/// The host file or directory, opened (or made) as `p` says; -1 when the
-/// host refuses an open that asked for no data access.
+/// The host file or directory (made already, if it is one to make),
+/// opened as `p` says; -1 when the host refuses an open that needs no
+/// descriptor.
 fn openHost(path: [:0]const u8, p: Plan, access: u32) !vfs.Fd {
-    const fd = if (p.is_dir) dir: {
-        if (p.make) try vfs.mkdir(path);
-        break :dir vfs.openDir(path);
-    } else file: {
+    const fd = if (p.is_dir) vfs.openDir(path) else file: {
         const mode: vfs.OpenMode = if (access & write_rights != 0 or p.trunc) .read_write else .read;
         break :file if (p.make) vfs.createFile(path, mode) else vfs.openFile(path, mode);
     };
     return fd catch |e| switch (e) {
-        error.AccessDenied => if (access & data_rights == 0 and !p.make) -1 else e,
+        // Overwriting truncates through the descriptor, so it needs one.
+        error.AccessDenied => if (access & fd_rights == 0 and !p.make and !p.trunc) -1 else e,
         else => e,
     };
+}
+
+/// Remove what a failed CREATE made at `path`, under the server lock, as
+/// `releaseNode` deletes: unless it is no longer what was made (`made`),
+/// or another open has it now.
+fn unmake(srv: *Server, path: [:0]const u8, made: vfs.Info) void {
+    srv.lock();
+    defer srv.unlock();
+    const now = vfs.lstatPath(path) catch return;
+    if (now.dev != made.dev or now.ino != made.ino) return;
+    if (srv.nodes.contains(.{ .dev = made.dev, .ino = made.ino })) return;
+    removeName(path, made.isDir());
 }
 
 /// Add `o` to its node and the connection's table. Returns a failure status
@@ -711,15 +760,37 @@ fn releaseNode(srv: *Server, gpa: Allocator, n: *Node, o: *Open) ?[:0]u8 {
         if (n.locks.items[i].owner == o) _ = n.locks.swapRemove(i) else i += 1;
     }
     const last = n.opens.items.len == 0;
-    // Pending until the last close; this open's name is the one to go.
-    if (o.delete_on_close and !last) markNode(srv, n, o) catch {};
     const doomed: ?[:0]const u8 = if (!last) null else if (o.delete_on_close) o.namePath() else n.delete_path;
     // Under the lock, so no CREATE finds the file between the node's end
     // and the unlink (a syscall, not socket I/O).
     if (doomed) |p| removeName(p, n.is_dir);
-    const changed = doomed orelse if (o.bytes_written != 0) o.path else return null;
-    return gpa.dupeSentinel(u8, changed, 0) catch null;
+    const changed: ?[:0]const u8 = doomed orelse if (o.modified) o.path else null;
+    const copy = if (changed) |p| gpa.dupeSentinel(u8, p, 0) catch null else null;
+    // Pending until the last close; this open's name is the one to go.
+    if (o.delete_on_close and !last) handOver(srv, n, o);
+    return copy;
 }
+
+/// Make `o`'s name the node's pending delete as `o` closes, without
+/// allocating, so running out of memory can't lose the delete: the open,
+/// about to be freed, gives the node its own string.
+fn handOver(srv: *Server, n: *Node, o: *Open) void {
+    // The node frees it with the server's allocator, which a connection's is.
+    std.debug.assert(o.conn.gpa.ptr == srv.gpa.ptr and o.conn.gpa.vtable == srv.gpa.vtable);
+    const name = if (o.link) |l| link: {
+        o.link = null;
+        break :link l;
+    } else path: {
+        const p = o.path;
+        o.path = no_path;
+        break :path p;
+    };
+    if (n.delete_path) |old| srv.gpa.free(old);
+    n.delete_path = name;
+}
+
+/// An open's path that owns no memory: a pipe's, or one handed over.
+const no_path: [:0]u8 = @constCast(@as([:0]const u8, ""));
 
 /// Remove the directory entry at `path`: a directory, or a file or a
 /// symlink (to a directory too: rmdir(2) won't follow a final link).
@@ -748,7 +819,7 @@ fn discardOpen(gpa: Allocator, o: *Open) void {
     if (o.dir_names) |names| vfs.freeList(gpa, names);
     gpa.free(o.dir_pattern);
     gpa.free(o.rel_path);
-    gpa.free(o.path);
+    if (o.path.len > 0) gpa.free(o.path);
     if (o.link) |l| gpa.free(l);
     gpa.destroy(o);
 }
@@ -897,7 +968,7 @@ fn write(ctx: *Ctx, msg: []const u8, b: []const u8, out: *Buf) !Reply {
             try vfs.pwriteAll(o.fd, data, off);
             if (flags & 1 != 0 or o.create_options & CreateOptions.write_through != 0) try vfs.sync(o.fd);
             o.position = off + len;
-            o.bytes_written += len;
+            if (len > 0) o.modified = true;
             _ = ctx.srv().stats.data_written.fetchAdd(len, .monotonic);
         },
     }
@@ -927,6 +998,12 @@ fn lock(ctx: *Ctx, b: []const u8, out: *Buf) !Reply {
     // MS-FSA 2.1.5.8 leaves the check to the I/O manager). Unlocking needs
     // only the lock.
     if (!unlocking and o.access & (Access.read_data | Access.write_data) == 0) return st(Status.access_denied);
+    // MS-FSA 2.1.5.8 and 2.1.5.9: no range may reach past byte 2^64 - 1.
+    for (0..count) |k| {
+        const off = wire.get64(elems, k * 24);
+        const len = wire.get64(elems, k * 24 + 8);
+        if (len != 0 and off +% (len - 1) < off) return st(Status.invalid_lock_range);
+    }
 
     srv.lock();
     defer srv.unlock();
@@ -1416,7 +1493,7 @@ fn setFile(ctx: *Ctx, o: *Open, class: u8, data: []const u8) !?u32 {
             const v = wire.get64(data, 0);
             if (class == FileInfo.allocation and v >= (try vfs.statFd(o.fd)).size) return null;
             try vfs.truncate(o.fd, v);
-            o.bytes_written += 1; // notify the directory on close
+            o.modified = true;
         },
         FileInfo.disposition => {
             if (data.len < 1) return Status.info_length_mismatch;
@@ -1497,8 +1574,16 @@ fn markDelete(ctx: *Ctx, o: *Open) !?u32 {
     if (!is_link) {
         const i = try statOpen(srv, gpa, o);
         if (!i.isDir() and i.mode & 0o222 == 0) return Status.cannot_delete;
-        if (i.isDir() and o.fd >= 0) {
-            const names = try vfs.listDir(gpa, o.fd);
+        if (i.isDir()) {
+            // An open for DELETE alone may have no descriptor: list by
+            // path, which fails as the host refused it (ACCESS_DENIED).
+            const fd = if (o.fd >= 0) o.fd else fd: {
+                const p = try openPath(srv, gpa, o);
+                defer gpa.free(p);
+                break :fd try vfs.openDir(p);
+            };
+            defer if (fd != o.fd) vfs.closeFd(fd);
+            const names = try vfs.listDir(gpa, fd);
             defer vfs.freeList(gpa, names);
             if (names.len > 0) return Status.directory_not_empty;
         }
@@ -1547,7 +1632,7 @@ fn rename(ctx: *Ctx, o: *Open, data: []const u8) !?u32 {
         break :old try gpa.dupeSentinel(u8, o.namePath(), 0);
     };
     defer gpa.free(old_path);
-    const target = switch (try renameTarget(srv, gpa, o, res, new_rel, old_path, replace)) {
+    const target = switch (try renameTarget(gpa, o, res, new_rel, old_path, replace)) {
         .ok => |t| t orelse return null,
         .fail => |s| return s,
     };
@@ -1577,7 +1662,7 @@ const RenameTarget = struct {
 
 /// Where `o`'s file goes, given the resolved new name: null when it's the
 /// name it has, or the status refusing the rename.
-fn renameTarget(srv: *Server, gpa: Allocator, o: *Open, res: vfs.Resolved, new_rel: []const u8, old_path: []const u8, replace: bool) !Checked(?RenameTarget) {
+fn renameTarget(gpa: Allocator, o: *Open, res: vfs.Resolved, new_rel: []const u8, old_path: []const u8, replace: bool) !Checked(?RenameTarget) {
     // A symlink there is replaced itself, not its target.
     const ti = res.info orelse return .{ .ok = .{
         .path = try gpa.dupeSentinel(u8, res.entry(), 0),
@@ -1599,14 +1684,21 @@ fn renameTarget(srv: *Server, gpa: Allocator, o: *Open, res: vfs.Resolved, new_r
         return .{ .ok = .{ .path = path, .how = .case_only } };
     }
     if (!replace) return .{ .fail = Status.object_name_collision };
-    if (ti.isDir()) return .{ .fail = Status.access_denied };
-    const busy = busy: {
-        srv.lock();
-        defer srv.unlock();
-        break :busy srv.nodes.contains(.{ .dev = ti.dev, .ino = ti.ino });
-    };
-    if (busy) return .{ .fail = Status.access_denied };
+    // `moveFile` checks what it replaces, under the lock it renames in.
     return .{ .ok = .{ .path = try gpa.dupeSentinel(u8, res.entry(), 0), .how = .replace } };
+}
+
+/// The status refusing a replacing rename onto `path` as it is now, or
+/// null: never a directory, nor a file that is open (its opens' paths
+/// would then name the renamed file). The caller holds the server lock,
+/// so nothing opens it before the rename.
+fn replaceRefusal(srv: *Server, path: [:0]const u8) !?u32 {
+    const i = vfs.statPath(path) catch |e| switch (e) {
+        error.NotFound => return null,
+        else => |x| return x,
+    };
+    if (i.isDir() or srv.nodes.contains(.{ .dev = i.dev, .ino = i.ino })) return Status.access_denied;
+    return null;
 }
 
 /// Rename `o`'s name on the host, and every open of its file that the
@@ -1630,12 +1722,15 @@ fn moveFile(ctx: *Ctx, o: *Open, old_path: [:0]const u8, target: RenameTarget, n
     defer moves.deinit();
     try moves.plan(srv, o.node.?, ctx.tree, old_path, target.path, new_rel);
     switch (target.how) {
-        .case_only => try renameCase(gpa, old_path, target.path, o.volatile_id),
+        .case_only => try renameCase(srv.io, gpa, old_path, target.path),
         .no_replace => vfs.renameNew(old_path, target.path) catch |e| switch (e) {
             error.Exists => return Status.object_name_collision,
             else => |x| return x,
         },
-        .replace => try vfs.rename(old_path, target.path),
+        .replace => {
+            if (try replaceRefusal(srv, target.path)) |s| return s;
+            try vfs.rename(old_path, target.path);
+        },
     }
     moves.apply(o.node.?, old_path, target.how == .case_only, moved);
     return null;
@@ -1747,25 +1842,38 @@ fn relUnder(root: []const u8, p: []const u8) ?[]const u8 {
     return if (std.mem.eql(u8, root, "/")) p[1..] else p[root.len + 1 ..];
 }
 
-/// Renames `old` to `new`, which differ only in case, through a temporary
-/// name beside them. Where both spellings reach the same file (a
-/// case-insensitive file system on Linux), rename(2) of one to the other
-/// succeeds without doing anything.
-fn renameCase(gpa: Allocator, old: [:0]const u8, new: [:0]const u8, id: u64) !void {
-    const tmp = try std.fmt.allocPrintSentinel(gpa, "{s}/.zsmbd-rename-{x}", .{ vfs.dirname(new), id }, 0);
-    defer gpa.free(tmp);
-    try vfs.rename(old, tmp);
-    vfs.rename(tmp, new) catch |e| {
-        vfs.rename(tmp, old) catch {};
-        return e;
-    };
+/// Random temporary names a case-only rename tries before giving up: only
+/// chance, or a name planted beside it, takes one.
+const case_rename_tries = 8;
+
+/// Renames `old` to `new`, which differ only in case, through a random
+/// temporary name beside them, never replacing anything there. Where both
+/// spellings reach the same file (a case-insensitive file system on
+/// Linux), rename(2) of one to the other succeeds without doing anything.
+fn renameCase(io: std.Io, gpa: Allocator, old: [:0]const u8, new: [:0]const u8) !void {
+    var tries: usize = 0;
+    while (true) : (tries += 1) {
+        var r: [8]u8 = undefined;
+        io.random(&r);
+        const tmp = try std.fmt.allocPrintSentinel(gpa, "{s}/.zsmbd-rename-{x}", .{ vfs.dirname(new), std.mem.readInt(u64, &r, .little) }, 0);
+        defer gpa.free(tmp);
+        vfs.renameNew(old, tmp) catch |e| switch (e) {
+            error.Exists => if (tries + 1 < case_rename_tries) continue else return e,
+            else => return e,
+        };
+        vfs.renameNew(tmp, new) catch |e| {
+            vfs.renameNew(tmp, old) catch {};
+            return e;
+        };
+        return;
+    }
 }
 
 // ---------------------------------------------------------------- IOCTL
 
 const max_chunks = 256;
 const max_chunk_size = 1024 * 1024;
-const max_copy_total = 16 * 1024 * 1024;
+pub const max_copy_total = 16 * 1024 * 1024;
 
 fn ioctl(ctx: *Ctx, msg: []const u8, b: []const u8, out: *Buf) !Reply {
     try need(b, 56);
@@ -1854,7 +1962,7 @@ fn copyChunk(ctx: *Ctx, dst: *Open, dst_rights: u32, input: []const u8, out: *Bu
         done += 1;
         if (got < len) break;
     }
-    dst.bytes_written += written;
+    if (written > 0) dst.modified = true;
     _ = srv.stats.data_written.fetchAdd(written, .monotonic);
     try out.u32_(done);
     try out.u32_(0);
@@ -2102,6 +2210,33 @@ const Fixture = struct {
         const p = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/{s}", .{ f.tree.root, name }, 0);
         defer testing.allocator.free(p);
         return !vfs.absent(p);
+    }
+
+    fn chmod(f: *Fixture, name: []const u8, mode: u32) !void {
+        const p = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/{s}", .{ f.tree.root, name }, 0);
+        defer testing.allocator.free(p);
+        try vfs.chmodPath(p, mode);
+    }
+
+    /// Queue a CHANGE_NOTIFY on the share root, held as if its interim
+    /// response were unsent, so a change marks it done and nothing is
+    /// written; the caller frees `conn.notifies`' paths and removes the
+    /// connection from `srv.conns`.
+    fn watchRoot(f: *Fixture) !void {
+        const d = try f.create("", Access.read_data, share_all, Disposition.open, CreateOptions.directory_file);
+        try testing.expectEqual(Status.success, d.status);
+        var msg: [hdr + 32]u8 = @splat(0);
+        wire.put16(&msg, hdr, 32);
+        wire.put32(&msg, hdr + 4, 4096);
+        wire.put32(&msg, hdr + 24, 0x17);
+        wire.put64(&msg, hdr + 8, d.fid.persistent);
+        wire.put64(&msg, hdr + 16, d.fid.volatile_);
+        f.out.clear();
+        try f.out.zeros(hdr);
+        const r = dispatch(&f.ctx, .change_notify, &msg, &f.out);
+        try testing.expectEqual(Status.pending, r.status);
+        _ = try f.conn.queueNotify(r.notify.?);
+        try f.srv.conns.append(testing.allocator, f.conn);
     }
 
     fn rename(f: *Fixture, fid: FileId, name: []const u8, replace: bool) !u32 {
@@ -3156,4 +3291,247 @@ test "QUERY_DIRECTORY survives running out of memory at every allocation" {
         }
         try testing.expectEqual(Status.insufficient_resources, try s);
     }
+}
+
+/// Whether tests run as root, which the host's permission checks don't
+/// stop.
+fn runningAsRoot() bool {
+    return std.c.geteuid() == 0;
+}
+
+test "a CREATE with delete-on-close that fails deletes nothing" {
+    var i: usize = 0;
+    while (true) : (i += 1) {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "keep.txt", .data = "hal" });
+        try f.out.list.ensureTotalCapacityPrecise(testing.allocator, hdr);
+        var fa: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = i });
+        f.conn.gpa = fa.allocator();
+        f.srv.gpa = fa.allocator();
+        f.out.gpa = fa.allocator();
+        const c = try f.create("keep.txt", Access.read_data | Access.delete, share_all, Disposition.open, CreateOptions.delete_on_close);
+        f.conn.gpa = testing.allocator;
+        f.srv.gpa = testing.allocator;
+        f.out.gpa = testing.allocator;
+        if (!fa.has_induced_failure) {
+            try testing.expectEqual(Status.success, c.status);
+            try testing.expectEqual(Status.success, try f.close(c.fid));
+            try testing.expect(!f.exists("keep.txt"));
+            break;
+        }
+        try testing.expectEqual(Status.insufficient_resources, c.status);
+        try testing.expect(f.exists("keep.txt"));
+    }
+}
+
+test "a CREATE that makes a file or directory and then fails leaves nothing" {
+    for ([_]u32{ 0, CreateOptions.directory_file }) |opts| {
+        var i: usize = 0;
+        while (true) : (i += 1) {
+            var f: Fixture = undefined;
+            try f.init();
+            defer f.deinit();
+            try f.out.list.ensureTotalCapacityPrecise(testing.allocator, hdr);
+            var fa: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = i });
+            f.conn.gpa = fa.allocator();
+            f.srv.gpa = fa.allocator();
+            f.out.gpa = fa.allocator();
+            const c = try f.create("perihelion", Access.read_data, share_all, Disposition.create, opts);
+            f.conn.gpa = testing.allocator;
+            f.srv.gpa = testing.allocator;
+            f.out.gpa = testing.allocator;
+            if (!fa.has_induced_failure) {
+                try testing.expectEqual(Status.success, c.status);
+                try testing.expect(f.exists("perihelion"));
+                break;
+            }
+            try testing.expectEqual(Status.insufficient_resources, c.status);
+            try testing.expect(!try f.hasEntry("perihelion"));
+        }
+    }
+}
+
+test "running out of memory as a delete-on-close handle closes keeps the delete" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const a = try f.create("skynet", Access.read_data | Access.delete, share_all, Disposition.create, CreateOptions.delete_on_close);
+    try testing.expectEqual(Status.success, a.status);
+    const b = try f.create("skynet", Access.read_data, share_all, Disposition.open, 0);
+    try testing.expectEqual(Status.success, b.status);
+    var fa: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 0 });
+    f.conn.gpa = fa.allocator();
+    f.srv.gpa = fa.allocator();
+    const s = f.close(a.fid);
+    f.conn.gpa = testing.allocator;
+    f.srv.gpa = testing.allocator;
+    try testing.expectEqual(Status.success, try s);
+    try testing.expectEqual(Status.delete_pending, (try f.create("skynet", Access.read_data, share_all, Disposition.open, 0)).status);
+    try testing.expectEqual(Status.success, try f.close(b.fid));
+    try testing.expect(!f.exists("skynet"));
+}
+
+test "a replacing rename checks the target under the lock it renames in" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const gpa = testing.allocator;
+    const a = try f.create("a.txt", rw | Access.delete, share_all, Disposition.create, 0);
+    const o = f.conn.opens.map.get(a.fid.volatile_).?;
+    // The target is resolved while nothing is there...
+    const res = try vfs.resolve(gpa, f.tree.root, "b.txt");
+    defer res.deinit(gpa);
+    const old_path = try gpa.dupeSentinel(u8, o.namePath(), 0);
+    defer gpa.free(old_path);
+    const target = (try renameTarget(gpa, o, res, "b.txt", old_path, true)).ok.?;
+    defer gpa.free(target.path);
+    // ...then another client opens a file there before the rename.
+    const b = try f.create("b.txt", rw, share_all, Disposition.create, 0);
+    try testing.expectEqual(Status.success, try f.write(b.fid, 0, "art"));
+    var moved: std.ArrayList(u64) = .empty;
+    defer moved.deinit(gpa);
+    try testing.expectEqual(@as(?u32, Status.access_denied), try moveFile(&f.ctx, o, old_path, target, "b.txt", &moved));
+    try testing.expect(f.exists("a.txt"));
+    try testing.expectEqual(Status.success, try f.read(b.fid, 0, 10));
+    try testing.expectEqualStrings("art", f.body()[16..]);
+}
+
+test "a case-only rename replaces nothing beside it" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const gpa = testing.allocator;
+    const a = try f.create("a.txt", rw | Access.delete, share_all, Disposition.create, 0);
+    try testing.expectEqual(Status.success, try f.write(a.fid, 0, "hal"));
+    // A name like the temporary one, which once followed the file ID.
+    const planted = try std.fmt.allocPrint(gpa, ".zsmbd-rename-{x}", .{a.fid.volatile_});
+    defer gpa.free(planted);
+    try f.tmp.dir.writeFile(testing.io, .{ .sub_path = planted, .data = "skynet" });
+    try testing.expectEqual(Status.success, try f.rename(a.fid, "A.TXT", false));
+    try f.expectName(a.fid, "A.TXT");
+    const p = try f.create(planted, Access.read_data, share_all, Disposition.open, 0);
+    try testing.expectEqual(Status.success, p.status);
+    try testing.expectEqual(Status.success, try f.read(p.fid, 0, 10));
+    try testing.expectEqualStrings("skynet", f.body()[16..]);
+    try testing.expectEqual(Status.success, try f.read(a.fid, 0, 10));
+    try testing.expectEqualStrings("hal", f.body()[16..]);
+}
+
+test "MAXIMUM_ALLOWED and MxAc on a read-only file keep DELETE" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "ro.txt", .data = "hal" });
+    try f.chmod("ro.txt", 0o444);
+    const gpa = testing.allocator;
+    var b = Buf.init(gpa);
+    defer b.deinit();
+    const name = "ro.txt";
+    try b.u16_(57);
+    try b.zeros(22);
+    try b.u32_(Access.maximum_allowed);
+    try b.u32_(0);
+    try b.u32_(share_all);
+    try b.u32_(Disposition.open);
+    try b.u32_(0);
+    try b.u16_(hdr + 56);
+    try b.u16_(@intCast(wire.utf16Len(name)));
+    try b.u32_(hdr + 72); // CreateContextsOffset
+    try b.u32_(24);
+    _ = try b.utf16(name);
+    while (b.len() < 72) try b.u8_(0);
+    try b.u32_(0); // Next
+    try b.u16_(16); // NameOffset
+    try b.u16_(4);
+    try b.u16_(0);
+    try b.u16_(0); // DataOffset
+    try b.u32_(0);
+    try b.bytes("MxAc");
+    try b.zeros(4);
+    try testing.expectEqual(Status.success, try f.call(.create, b.items()));
+    const fid = FileId.get(f.body(), 64);
+    const c = f.body()[wire.get32(f.body(), 80) - hdr ..];
+    try testing.expectEqualStrings("MxAc", c[16..20]);
+    const mxac = wire.get32(c[wire.get16(c, 10)..], 4);
+    try testing.expect(mxac & Access.delete != 0);
+    try testing.expect(mxac & write_rights == 0);
+    try testing.expectEqual(Status.success, try f.queryInfo(fid, proto.InfoType.file, FileInfo.access, 4));
+    const granted = wire.get32(f.body(), 8);
+    try testing.expectEqual(mxac, granted);
+    // MAXIMUM_ALLOWED with an explicit write is still refused.
+    try testing.expectEqual(Status.access_denied, (try f.create("ro.txt", Access.maximum_allowed | Access.write_data, share_all, Disposition.open, 0)).status);
+}
+
+test "an attribute-only OVERWRITE the host refuses is ACCESS_DENIED" {
+    if (runningAsRoot()) return error.SkipZigTest;
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "art.txt", .data = "hal" });
+    // Not read-only to SMB (a write bit), but the owner may neither read nor write.
+    try f.chmod("art.txt", 0o020);
+    defer f.chmod("art.txt", 0o644) catch {};
+    try testing.expectEqual(Status.access_denied, (try f.create("art.txt", Access.read_attributes, share_all, Disposition.overwrite, 0)).status);
+}
+
+test "an OVERWRITE in CREATE notifies the directory on close" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const gpa = testing.allocator;
+    try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "art.txt", .data = "hal" });
+    try f.watchRoot();
+    defer {
+        _ = f.srv.conns.pop();
+        for (f.conn.notifies.items) |x| gpa.free(x.dir_path);
+        f.conn.notifies.clearRetainingCapacity();
+    }
+    const c = try f.create("art.txt", rw, share_all, Disposition.overwrite, 0);
+    try testing.expectEqual(Status.success, c.status);
+    try testing.expect(f.conn.notifies.items[0].done == null);
+    try testing.expectEqual(Status.success, try f.close(c.fid));
+    try testing.expect(f.conn.notifies.items[0].done != null);
+}
+
+test "DELETE needs no host descriptor" {
+    if (runningAsRoot()) return error.SkipZigTest;
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "art.txt", .data = "hal" });
+    // Writable to SMB, but the host won't open it.
+    try f.chmod("art.txt", 0o200);
+    const d = try f.create("art.txt", Access.delete, share_all, Disposition.open, 0);
+    try testing.expectEqual(Status.success, d.status);
+    try testing.expectEqual(Status.success, try f.setInfo(d.fid, FileInfo.disposition, &.{1}));
+    try testing.expectEqual(Status.success, try f.close(d.fid));
+    try testing.expect(!f.exists("art.txt"));
+
+    // A directory the host won't list can't be checked for emptiness.
+    try f.tmp.dir.createDir(testing.io, "dir", .default_dir);
+    try f.chmod("dir", 0o300);
+    defer f.chmod("dir", 0o755) catch {};
+    const e = try f.create("dir", Access.delete, share_all, Disposition.open, CreateOptions.directory_file);
+    try testing.expectEqual(Status.success, e.status);
+    try testing.expectEqual(Status.access_denied, try f.setInfo(e.fid, FileInfo.disposition, &.{1}));
+    try testing.expectEqual(Status.success, try f.close(e.fid));
+}
+
+test "lock ranges past 2^64 - 1 are invalid" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const a = try f.create("locked", rw, share_all, Disposition.create, 0);
+    const ex = proto.LockFlags.exclusive | proto.LockFlags.fail_immediately;
+    const max = std.math.maxInt(u64);
+    try testing.expectEqual(Status.invalid_lock_range, try f.lockRange(a.fid, max, 2, ex));
+    try testing.expectEqual(Status.invalid_lock_range, try f.lockRange(a.fid, 2, max, proto.LockFlags.shared));
+    try testing.expectEqual(Status.invalid_lock_range, try f.lockRange(a.fid, max, 2, proto.LockFlags.unlock));
+    // The last byte, and an empty range anywhere, are fine.
+    try testing.expectEqual(Status.success, try f.lockRange(a.fid, max, 1, ex));
+    try testing.expectEqual(Status.success, try f.lockRange(a.fid, max, 0, ex));
+    try testing.expectEqual(Status.success, try f.lockRange(a.fid, max, 1, proto.LockFlags.unlock));
+    try testing.expectEqual(Status.success, try f.lockRange(a.fid, 1, max, proto.LockFlags.shared | proto.LockFlags.fail_immediately));
 }

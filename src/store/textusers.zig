@@ -66,8 +66,7 @@ pub const Users = struct {
     }
 
     fn clear(u: *Users) void {
-        for (u.users.items) |x| u.gpa.free(x.name);
-        u.users.deinit(u.gpa);
+        freeUsers(u.gpa, &u.users);
     }
 
     fn refresh(u: *Users) Error!void {
@@ -124,11 +123,15 @@ pub const Users = struct {
             try appendLine(gpa, &out, u.users.items[i]);
         }
         for (u.users.items, written) |x, w| if (!w) try appendLine(gpa, &out, x);
-        try f.write(out.items, 0o600);
+        try f.write(out.items, file_mode);
         const copy = try gpa.dupe(u8, out.items);
         freeSecret(gpa, u.text);
         u.text = copy;
     }
+
+    /// NT hashes are password-equivalent: the owner's alone, and a rewrite
+    /// may keep a tighter mode but never a looser one.
+    const file_mode: tf.Mode = .{ .create = 0o600, .max = 0o600 };
 
     fn find(u: *Users, name: []const u8) ?usize {
         for (u.users.items, 0..) |x, i| if (std.ascii.eqlIgnoreCase(x.name, name)) return i;
@@ -159,7 +162,7 @@ pub const Users = struct {
         const i = u.find(name) orelse blk: {
             const n = try u.gpa.dupe(u8, name);
             errdefer u.gpa.free(n);
-            try u.users.append(u.gpa, .{ .name = n, .nt_hash = null });
+            try db.appendSecret(UserRec, u.gpa, &u.users, .{ .name = n, .nt_hash = null });
             break :blk u.users.items.len - 1;
         };
         const x = &u.users.items[i];
@@ -211,9 +214,15 @@ fn freeSecret(gpa: Allocator, b: []u8) void {
     gpa.free(b);
 }
 
+/// Frees parsed users, their hashes wiped.
 pub fn freeUsers(gpa: Allocator, users: *std.ArrayList(UserRec)) void {
     for (users.items) |u| gpa.free(u.name);
-    users.deinit(gpa);
+    db.deinitSecret(UserRec, gpa, users);
+}
+
+/// Appends a user, wiping the list's old buffer if it grows.
+pub fn appendUser(gpa: Allocator, users: *std.ArrayList(UserRec), x: UserRec) Allocator.Error!void {
+    return db.appendSecret(UserRec, gpa, users, x);
 }
 
 /// Parses users-file text; `file` names it in error messages, which go to
@@ -248,7 +257,7 @@ pub fn parseUsers(gpa: Allocator, p: ?*Problem, file: []const u8, text: []const 
         for (users.items) |u| if (std.ascii.eqlIgnoreCase(u.name, f[0])) return fail(p, "{s}:{d}: user {s} appears twice", .{ file, n, f[0] });
         const name = try gpa.dupe(u8, f[0]);
         errdefer gpa.free(name);
-        try users.append(gpa, .{ .name = name, .nt_hash = nt });
+        try appendUser(gpa, &users, .{ .name = name, .nt_hash = nt });
     }
     return users;
 }

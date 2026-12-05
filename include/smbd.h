@@ -29,10 +29,19 @@
  * 16,384), and in all at the larger of a quarter and what
  * 1,024 connections and 64 others leave; past that, and past
  * 16 pipe opens per connection, 64 locks per request, 1,024
- * per open, or 4,096 per file, requests are refused.
+ * per open, or 4,096 per file, requests are refused. So is
+ * a frame whose copy-chunk requests ask for over 16 MiB in
+ * all.
  *
  * Clients have 60 s from connecting to sign in (or reach a
- * guest share), or are dropped.
+ * guest share), or are dropped. Failed logons are answered
+ * one per 500 ms per host (an IPv4 address or an IPv6 /64),
+ * across its connections; successes never wait.
+ *
+ * Files: on a read-only file, MAXIMUM_ALLOWED (and MxAc)
+ * leaves out write data, append data, and delete child, but
+ * keeps DELETE. A lock range past 2^64 - 1 is
+ * STATUS_INVALID_LOCK_RANGE.
  */
 #ifndef SMBD_H
 #define SMBD_H
@@ -179,8 +188,10 @@ int smbd_share_changed(smbd_server *server, const char *name,
                        int kick);
 
 /* After changing user `name`: drops their clients if they no
-   longer have an NT hash. Returns how many, or SMBD_EFAIL
-   (nt_hash failed) or SMBD_ENOMEM, having dropped no one. */
+   longer have an NT hash, else those that signed in with
+   another one (a changed password). Returns how many, or
+   SMBD_EFAIL (nt_hash failed) or SMBD_ENOMEM, having dropped
+   no one. */
 int smbd_user_changed(smbd_server *server, const char *name);
 
 /* Drops one client (IDs are in the activity JSON). */
@@ -189,8 +200,11 @@ bool smbd_kick(smbd_server *server, uint64_t conn_id);
 int smbd_get_stats(smbd_server *server, smbd_stats *out);
 
 /* Connections, sessions, trees, the last 512 events, and the
-   counters, as JSON. Free with smbd_free_string; NULL on no
-   memory. */
+   counters, as JSON (under about 720 KiB). Session and tree
+   rows past 256 KiB are left out: each connection's
+   "sessions_omitted" and each session's "trees_omitted"
+   count them (0 when none), and "truncated" is true. Free
+   with smbd_free_string; NULL on no memory. */
 char *smbd_activity_json(smbd_server *server);
 void smbd_free_string(char *s);
 

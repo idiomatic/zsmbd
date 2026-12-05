@@ -30,6 +30,7 @@ const net = Io.net;
 const Allocator = std.mem.Allocator;
 const store = @import("../store/store.zig");
 const timed = @import("../shared/timed.zig");
+const accept = @import("../shared/accept.zig");
 const Share = store.Share;
 const User = store.User;
 const Source = store.Source;
@@ -321,9 +322,10 @@ pub const Listener = struct {
     accepting: Io.Future(void) = undefined,
 
     /// Binds `path` (mode 0600) and serves requests on a thread. A socket
-    /// left by a dead server is replaced; one that answers is
-    /// `error.AddressInUse`; any other kind of file is left alone and an
-    /// error.
+    /// left by a dead server (one that refuses connections) is replaced;
+    /// one that answers is `error.AddressInUse`; one that can't be tried
+    /// (another user's, say) and any other kind of file are left alone and
+    /// an error.
     pub fn start(gpa: Allocator, io: Io, path: []const u8, hooks: Hooks) !*Listener {
         const ua = try net.UnixAddress.init(path);
         const z = try gpa.dupeSentinel(u8, path, 0);
@@ -333,8 +335,12 @@ pub const Listener = struct {
             if (ua.connect(io)) |live| {
                 live.close(io);
                 return error.AddressInUse;
-            } else |_| {}
-            _ = std.c.unlink(z);
+            } else |e| switch (e) {
+                error.ConnectionRefused => _ = std.c.unlink(z),
+                // Gone since the stat: nothing to replace.
+                error.FileNotFound => {},
+                else => return e,
+            }
         } else |_| {}
         // The socket file is created with the umask's permissions. The umask
         // is the process's, so this runs at `serve`'s start, before the SMB
@@ -364,7 +370,7 @@ pub const Listener = struct {
 fn acceptLoop(l: *Listener) void {
     while (true) {
         const stream = l.server.accept(l.io) catch |e| {
-            if (e != error.Canceled) std.log.warn("control accept: {s}", .{@errorName(e)});
+            if (accept.handle(l.io, "control", e)) continue;
             return;
         };
         // Only `accept` may see `stop`'s cancel: one landing in serveOne
@@ -423,9 +429,10 @@ const Dial = union(enum) {
 };
 
 /// Connects to the server at `path`, if it's this user's (or root's).
-fn dial(io: Io, path: []const u8) Dial {
+fn dial(io: Io, path: []const u8) error{Canceled}!Dial {
     const ua = net.UnixAddress.init(path) catch return .{ .failed = "the control path is too long" };
     const stream = ua.connect(io) catch |e| return switch (e) {
+        error.Canceled => error.Canceled,
         error.FileNotFound, error.ConnectionRefused, error.NotDir => .no_server,
         error.AccessDenied, error.PermissionDenied => .denied,
         else => .{ .failed = @errorName(e) },
@@ -445,17 +452,29 @@ fn dial(io: Io, path: []const u8) Dial {
 }
 
 /// Sends one request line.
-fn send(io: Io, stream: net.Stream, line: []const u8) error{WriteFailed}!void {
+fn send(io: Io, stream: net.Stream, line: []const u8) error{ WriteFailed, Canceled }!void {
     var wbuf: [max_line + 2]u8 = undefined;
     var w: timed.Writer = .init(stream, io, &wbuf, timeout);
-    try w.interface.print("{s}\n", .{line});
-    try w.interface.flush();
+    w.interface.print("{s}\n", .{line}) catch return if (isCancel(w.err)) error.Canceled else error.WriteFailed;
+    w.interface.flush() catch return if (isCancel(w.err)) error.Canceled else error.WriteFailed;
+}
+
+/// `error.Canceled` when that is why a timed read failed (so the caller's
+/// task stops, as asked), else `other`.
+fn canceledOr(cause: ?anyerror, other: anytype) error{Canceled}!@TypeOf(other) {
+    return if (isCancel(cause)) error.Canceled else other;
+}
+
+fn isCancel(cause: ?anyerror) bool {
+    const e = cause orelse return false;
+    return e == error.Canceled;
 }
 
 /// Sends `line` to the server at `path` and waits (briefly) for its reply.
 /// Text in the result lives in `buf`, which should hold `reply_max` bytes.
-pub fn notify(io: Io, path: []const u8, line: []const u8, buf: []u8) Result {
-    const stream = switch (dial(io, path)) {
+/// Only a cancel of the calling task is an error.
+pub fn notify(io: Io, path: []const u8, line: []const u8, buf: []u8) error{Canceled}!Result {
+    const stream = switch (try dial(io, path)) {
         .stream => |s| s,
         .no_server => return .no_server,
         .denied => return .denied,
@@ -463,11 +482,11 @@ pub fn notify(io: Io, path: []const u8, line: []const u8, buf: []u8) Result {
         .failed => |why| return .{ .failed = why },
     };
     defer stream.close(io);
-    send(io, stream, line) catch return .{ .failed = "could not send" };
+    send(io, stream, line) catch |e| return if (e == error.Canceled) error.Canceled else .{ .failed = "could not send" };
     var rbuf: [reply_max + 8]u8 = undefined;
     var r: timed.Reader = .init(stream, io, &rbuf);
     r.timeout = timeout;
-    const got = r.interface.takeDelimiter('\n') catch return .{ .failed = "no reply (timed out?)" };
+    const got = r.interface.takeDelimiter('\n') catch return canceledOr(r.err, Result{ .failed = "no reply (timed out?)" });
     const reply = parseReply(got orelse return .{ .failed = "no reply" }) orelse return .{ .failed = "unreadable reply" };
     return switch (reply) {
         .ok => |n| .{ .done = n },
@@ -486,9 +505,10 @@ pub const ListResult = union(enum) {
     failed: []const u8,
 };
 
-/// Asks the server at `path` for its users, shares, or activity.
-pub fn fetchList(io: Io, gpa: Allocator, path: []const u8, what: List, buf: []u8) ListResult {
-    const stream = switch (dial(io, path)) {
+/// Asks the server at `path` for its users, shares, or activity. Only a
+/// cancel of the calling task is an error.
+pub fn fetchList(io: Io, gpa: Allocator, path: []const u8, what: List, buf: []u8) error{Canceled}!ListResult {
+    const stream = switch (try dial(io, path)) {
         .stream => |s| s,
         .no_server => return .no_server,
         .denied => return .denied,
@@ -497,22 +517,23 @@ pub fn fetchList(io: Io, gpa: Allocator, path: []const u8, what: List, buf: []u8
     };
     defer stream.close(io);
     var req: [32]u8 = undefined;
-    send(io, stream, std.fmt.bufPrint(&req, "list {t}", .{what}) catch unreachable) catch return .{ .failed = "could not send" };
+    send(io, stream, std.fmt.bufPrint(&req, "list {t}", .{what}) catch unreachable) catch |e|
+        return if (e == error.Canceled) error.Canceled else .{ .failed = "could not send" };
     var rbuf: [reply_max + 8]u8 = undefined;
     var r: timed.Reader = .init(stream, io, &rbuf);
     r.timeout = timeout;
-    const head = (r.interface.takeDelimiter('\n') catch return .{ .failed = "no reply (timed out?)" }) orelse return .{ .failed = "no reply" };
+    const head = (r.interface.takeDelimiter('\n') catch return canceledOr(r.err, ListResult{ .failed = "no reply (timed out?)" })) orelse return .{ .failed = "no reply" };
     const count = parseListHead(head) orelse {
         if (parseReply(head)) |reply| if (reply == .err) return .{ .failed = keep(buf, reply.err) };
         return .{ .failed = "unreadable reply" };
     };
     // The rest is the lines, whatever their length (activity is one long
     // line), up to `max_list` bytes; the server closes after them.
-    const lines = r.interface.allocRemaining(gpa, .limited(max_list)) catch |e| return .{ .failed = switch (e) {
+    const lines = r.interface.allocRemaining(gpa, .limited(max_list)) catch |e| return canceledOr(r.err, ListResult{ .failed = switch (e) {
         error.StreamTooLong => "reply too long",
         error.OutOfMemory => "out of memory",
         else => "reply cut short",
-    } };
+    } });
     if (std.mem.count(u8, lines, "\n") != count or (lines.len > 0 and lines[lines.len - 1] != '\n')) {
         gpa.free(lines);
         return .{ .failed = "reply cut short" };
@@ -540,9 +561,10 @@ pub const Reach = union(enum) {
 /// Asks the `serve` at `path` where it reads `part`, and compares that with
 /// `mine`, this process's own source of it (canonical, as `Db.source` gives
 /// it). Text in the result lives in `buf`, which should hold a path
-/// (`std.fs.max_path_bytes`).
-pub fn reach(io: Io, gpa: Allocator, path: []const u8, part: Part, mine: Source, buf: []u8) Reach {
-    const lines = switch (fetchList(io, gpa, path, .sources, buf)) {
+/// (`std.fs.max_path_bytes`). Only a cancel of the calling task is an
+/// error.
+pub fn reach(io: Io, gpa: Allocator, path: []const u8, part: Part, mine: Source, buf: []u8) error{Canceled}!Reach {
+    const lines = switch (try fetchList(io, gpa, path, .sources, buf)) {
         .lines => |l| l,
         .no_server => return .no_server,
         .denied => return .denied,
@@ -734,7 +756,7 @@ test "a client reaches a listening server; stale sockets are replaced" {
 
     var nb: [reply_max]u8 = undefined;
     // Nobody listening.
-    try testing.expect(notify(testing.io, path, "settings", &nb) == .no_server);
+    try testing.expect((try notify(testing.io, path, "settings", &nb)) == .no_server);
 
     var c: Count = .{};
     const l = try Listener.start(testing.allocator, testing.io, path, c.hooks());
@@ -742,31 +764,31 @@ test "a client reaches a listening server; stale sockets are replaced" {
     const st = try tmp.dir.statFile(testing.io, "c.sock", .{});
     try testing.expectEqual(@as(std.posix.mode_t, 0o600), st.permissions.toMode() & 0o777);
 
-    try testing.expectEqual(@as(usize, 2), notify(testing.io, path, "share docs", &nb).done);
+    try testing.expectEqual(@as(usize, 2), (try notify(testing.io, path, "share docs", &nb)).done);
     try testing.expectEqualStrings("docs", c.last[0..c.last_len]);
-    try testing.expectEqual(@as(usize, 1), notify(testing.io, path, "user art", &nb).done);
-    try testing.expectEqual(@as(usize, 0), notify(testing.io, path, "settings", &nb).done);
-    try testing.expect(notify(testing.io, path, "reboot", &nb) == .refused);
-    try testing.expectEqual(@as(usize, 1), notify(testing.io, path, "kick 7", &nb).done);
-    const users = fetchList(testing.io, testing.allocator, path, .users, &nb).lines;
+    try testing.expectEqual(@as(usize, 1), (try notify(testing.io, path, "user art", &nb)).done);
+    try testing.expectEqual(@as(usize, 0), (try notify(testing.io, path, "settings", &nb)).done);
+    try testing.expect((try notify(testing.io, path, "reboot", &nb)) == .refused);
+    try testing.expectEqual(@as(usize, 1), (try notify(testing.io, path, "kick 7", &nb)).done);
+    const users = (try fetchList(testing.io, testing.allocator, path, .users, &nb)).lines;
     defer testing.allocator.free(users);
     try testing.expectEqualStrings("hal\tpassword\nart\tno password\tephemeral\n", users);
-    const shares = fetchList(testing.io, testing.allocator, path, .shares, &nb).lines;
+    const shares = (try fetchList(testing.io, testing.allocator, path, .shares, &nb)).lines;
     defer testing.allocator.free(shares);
     try testing.expectEqualStrings("", shares);
-    const activity = fetchList(testing.io, testing.allocator, path, .activity, &nb).lines;
+    const activity = (try fetchList(testing.io, testing.allocator, path, .activity, &nb)).lines;
     defer testing.allocator.free(activity);
     try testing.expect(activity.len > 4000 and std.mem.startsWith(u8, activity, "{\"connections\""));
     try testing.expectEqual(@as(usize, 1), c.reloads);
 
     // Where it reads each part, compared with this process's own.
-    const sources = fetchList(testing.io, testing.allocator, path, .sources, &nb).lines;
+    const sources = (try fetchList(testing.io, testing.allocator, path, .sources, &nb)).lines;
     defer testing.allocator.free(sources);
     try testing.expectEqualStrings("config\t/etc/zsmbd.conf\nusers\tstdin\n", sources);
     var pb: [std.fs.max_path_bytes]u8 = undefined;
-    try testing.expect(reach(testing.io, testing.allocator, path, .config, .{ .file = "/etc/zsmbd.conf" }, &pb) == .same);
-    try testing.expectEqualStrings("/etc/zsmbd.conf", reach(testing.io, testing.allocator, path, .config, .{ .file = "/home/hal/zsmbd.conf" }, &pb).elsewhere.file);
-    const theirs = reach(testing.io, testing.allocator, path, .users, .{ .file = "/home/hal/users" }, &pb).elsewhere;
+    try testing.expect((try reach(testing.io, testing.allocator, path, .config, .{ .file = "/etc/zsmbd.conf" }, &pb)) == .same);
+    try testing.expectEqualStrings("/etc/zsmbd.conf", (try reach(testing.io, testing.allocator, path, .config, .{ .file = "/home/hal/zsmbd.conf" }, &pb)).elsewhere.file);
+    const theirs = (try reach(testing.io, testing.allocator, path, .users, .{ .file = "/home/hal/users" }, &pb)).elsewhere;
     try testing.expect(theirs == .stdin);
     var mb: [512]u8 = undefined;
     try testing.expectEqualStrings("the running serve took its users from stdin (--users -), not /home/hal/users, so this change wouldn't reach it; use the --users file it was given, or stop it first", elsewhereMessage(&mb, .users, theirs, .{ .file = "/home/hal/users" }));
@@ -795,7 +817,7 @@ test "a silent client times out, and the server goes on serving" {
     try testing.expectEqualStrings("err bad request\n", got);
 
     var nb: [reply_max]u8 = undefined;
-    try testing.expectEqual(@as(usize, 0), notify(testing.io, path, "settings", &nb).done);
+    try testing.expectEqual(@as(usize, 0), (try notify(testing.io, path, "settings", &nb)).done);
     try testing.expectEqual(@as(usize, 1), c.reloads);
 }
 
@@ -813,12 +835,71 @@ test "a client gives up on a server that never answers" {
     var told = try testing.io.concurrent(notify, .{ testing.io, path, "settings", &nb });
     const held = try server.accept(testing.io);
     defer held.close(testing.io);
-    try testing.expectEqualStrings("no reply (timed out?)", told.await(testing.io).failed);
+    try testing.expectEqualStrings("no reply (timed out?)", (try told.await(testing.io)).failed);
 
     var asked = try testing.io.concurrent(fetchList, .{ testing.io, testing.allocator, path, List.users, &nb });
     const held2 = try server.accept(testing.io);
     defer held2.close(testing.io);
-    try testing.expectEqualStrings("no reply (timed out?)", asked.await(testing.io).failed);
+    try testing.expectEqualStrings("no reply (timed out?)", (try asked.await(testing.io)).failed);
+}
+
+test "a canceled client stops at once rather than report a failure" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try tmpSocket(&tmp, &pbuf);
+    if (path.len > max_path) return error.SkipZigTest;
+    // A server of this user's that accepts and stays silent, so each client
+    // waits in its read when the cancel comes.
+    var server = try (try net.UnixAddress.init(path)).listen(testing.io, .{});
+    defer server.deinit(testing.io);
+
+    var nb: [reply_max]u8 = undefined;
+    var told = try testing.io.concurrent(notify, .{ testing.io, path, "settings", &nb });
+    const held = try server.accept(testing.io);
+    defer held.close(testing.io);
+    try testing.expectError(error.Canceled, told.cancel(testing.io));
+
+    var asked = try testing.io.concurrent(fetchList, .{ testing.io, testing.allocator, path, List.users, &nb });
+    const held2 = try server.accept(testing.io);
+    defer held2.close(testing.io);
+    try testing.expectError(error.Canceled, asked.cancel(testing.io));
+
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    var reached = try testing.io.concurrent(reach, .{ testing.io, testing.allocator, path, Part.users, Source.stdin, &pb });
+    const held3 = try server.accept(testing.io);
+    defer held3.close(testing.io);
+    try testing.expectError(error.Canceled, reached.cancel(testing.io));
+}
+
+test "a socket that can't be tried is left alone" {
+    if (std.c.geteuid() == 0) return error.SkipZigTest; // root connects anyway
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try tmpSocket(&tmp, &pbuf);
+    if (path.len > max_path) return error.SkipZigTest;
+    // A live server whose socket this user may not connect to, as another
+    // user's would be.
+    var server = try (try net.UnixAddress.init(path)).listen(testing.io, .{});
+    defer server.deinit(testing.io);
+    var zbuf: [std.fs.max_path_bytes:0]u8 = undefined;
+    @memcpy(zbuf[0..path.len], path);
+    zbuf[path.len] = 0;
+    try testing.expectEqual(@as(c_int, 0), std.c.chmod(zbuf[0..path.len :0], 0));
+    var c: Count = .{};
+    if (Listener.start(testing.allocator, testing.io, path, c.hooks())) |l| {
+        l.stop();
+        return error.TestUnexpectedResult;
+    } else |e| try testing.expectEqual(error.AccessDenied, e);
+    // Still there, and still the live server's.
+    const st = try tmp.dir.statFile(testing.io, "c.sock", .{});
+    try testing.expectEqual(Io.File.Kind.unix_domain_socket, st.kind);
+    _ = std.c.chmod(zbuf[0..path.len :0], 0o600);
+}
+
+test {
+    _ = accept;
 }
 
 test "share and user lines round trip" {

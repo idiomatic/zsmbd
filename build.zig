@@ -90,6 +90,16 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = torture_mod })).step);
     test_step.dependOn(&b.addRunArtifact(c_test).step);
 
+    // AGENTS.md's layering: src/'s imports, read from the build root, and
+    // read every run (the files aren't inputs the cache would see).
+    const layering = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("test/layering/layering.zig"),
+        .target = b.graph.host,
+    }) }));
+    layering.setCwd(b.path("."));
+    layering.has_side_effects = true;
+    test_step.dependOn(&layering.step);
+
     // Compile-only check for other targets (no linking):
     //   zig build check -Dtarget=x86_64-linux-gnu
     const check_step = b.step("check", "Type-check without linking");

@@ -68,13 +68,12 @@ pub const Node = struct {
 pub const Event = struct {
     time_ms: i64,
     conn_id: u64,
-    kind: [12]u8,
-    kind_len: u8,
+    kind: EventKind,
     msg: [200]u8,
     msg_len: u8,
 
     pub fn kindStr(e: *const Event) []const u8 {
-        return e.kind[0..e.kind_len];
+        return @tagName(e.kind);
     }
     pub fn msgStr(e: *const Event) []const u8 {
         return e.msg[0..e.msg_len];
@@ -93,8 +92,11 @@ const Watch = struct {
     row: Row,
 
     const Row = union(enum) {
-        /// `user` is empty for an anonymous session.
-        session: struct { user: []const u8 },
+        /// `user` is empty for an anonymous session. `digest` is
+        /// `Server.hashDigest` of the NT hash it signed in with (zeros when
+        /// anonymous), so `reconcileUser` sees a changed password without
+        /// keeping the hash.
+        session: struct { user: []const u8, digest: [32]u8 },
         /// `path` is the share's path as configured when the client
         /// connected.
         tree: struct { id: u32, share: []const u8, path: []const u8, read_only: bool },
@@ -121,6 +123,7 @@ const Watch = struct {
         return w.row == .session and w.row.session.user.len == 0;
     }
 
+    /// Frees the row's strings; the caller wipes the row itself.
     fn free(w: Watch, gpa: Allocator) void {
         switch (w.row) {
             .session => |s| gpa.free(s.user),
@@ -132,9 +135,6 @@ const Watch = struct {
     }
 };
 
-/// What `max_host_connections` counts a peer as: an IPv4 address (an
-/// IPv4-mapped IPv6 one included), or an IPv6 /64, since one host is
-/// usually given a whole /64 and can pick any address in it.
 /// The process's soft descriptor limit (RLIMIT_NOFILE), or 1,024, Linux's
 /// usual one, when it can't be read. libsmbd only reads it; raising it is
 /// the embedder's call.
@@ -157,11 +157,15 @@ pub fn fileLimitFor(nofile: u64, conns: usize) usize {
     return @max(n -| (conns + descriptor_reserve), n / 4);
 }
 
-const HostKey = union(enum) {
+/// What `max_host_connections` and the failed-logon budget count a peer as:
+/// an IPv4 address (an IPv4-mapped IPv6 one included), or an IPv6 /64,
+/// since one host is usually given a whole /64 and can pick any address in
+/// it.
+pub const HostKey = union(enum) {
     ip4: [4]u8,
     ip6: [8]u8,
 
-    fn of(a: Io.net.IpAddress) HostKey {
+    pub fn of(a: Io.net.IpAddress) HostKey {
         return switch (a) {
             .ip4 => |x| .{ .ip4 = x.bytes },
             .ip6 => |x| if (std.mem.eql(u8, x.bytes[0..12], &ip4_mapped))
@@ -232,6 +236,21 @@ test "log text loses control characters and cut characters" {
     try std.testing.expectEqualStrings("", cleanText(&d));
 }
 
+/// The most bytes `s` takes as a JSON string's contents: `"` and `\`
+/// escaped in two, control characters in six.
+fn jsonLen(s: []const u8) usize {
+    var n: usize = 0;
+    for (s) |b| n += if (b == '"' or b == '\\') 2 else if (b < 0x20 or b == 0x7f) 6 else 1;
+    return n;
+}
+
+/// Take `n` bytes of `room`, if there are that many.
+fn takeRoom(room: *usize, n: usize) bool {
+    if (n > room.*) return false;
+    room.* -= n;
+    return true;
+}
+
 pub const Stats = struct {
     connections_total: std.atomic.Value(u64) = .init(0),
     bytes_in: std.atomic.Value(u64) = .init(0),
@@ -247,6 +266,9 @@ pub const Server = struct {
     io: Io,
     host: Host,
     guid: [16]u8,
+    /// Keys `hashDigest`; random per server, so a digest can't be matched
+    /// against one precomputed from a guessed password.
+    digest_key: [32]u8,
     start_ms: i64,
     /// The port `start` listens on, for the activity view; 0 before.
     smb_port: u16 = 0,
@@ -265,8 +287,12 @@ pub const Server = struct {
     /// `max_host_connections`, lowered by tests.
     host_conn_limit: usize = max_host_connections,
     /// How long a failed logon (a wrong password or unknown user) waits
-    /// before its answer (shortened by tests).
+    /// before its answer, after the host's previous one (`logonWait`;
+    /// shortened by tests).
     logon_delay: Io.Duration = .fromMilliseconds(500),
+    /// When each host's latest failed logon is answered, for hosts with
+    /// one still waiting or in the future (`logonWait`).
+    logon_slots: std.ArrayList(LogonSlot) = .empty,
     /// How long a client may take to send a frame's rest once its length
     /// came, to send a frame at all after logging off its last session, and
     /// to take a write (shortened by tests).
@@ -298,10 +324,12 @@ pub const Server = struct {
             .io = io,
             .host = host,
             .guid = undefined,
+            .digest_key = undefined,
             .start_ms = Io.Clock.real.now(io).toMilliseconds(),
             .cfg = .{ .server_name = &.{}, .workgroup = &.{} },
         };
         io.random(&srv.guid);
+        io.random(&srv.digest_key);
         try srv.setConfig(cfg);
         return srv;
     }
@@ -312,7 +340,48 @@ pub const Server = struct {
         srv.conns.deinit(srv.gpa);
         srv.nodes.deinit(srv.gpa);
         for (srv.watch.items) |w| w.free(srv.gpa);
+        std.crypto.secureZero(u8, std.mem.sliceAsBytes(srv.watch.items));
         srv.watch.deinit(srv.gpa);
+        srv.logon_slots.deinit(srv.gpa);
+        std.crypto.secureZero(u8, &srv.digest_key);
+    }
+
+    /// A keyed SHA-256 of NT hash `nt`, which a session keeps in place of
+    /// the hash, so `reconcileUser` can tell that its password changed.
+    pub fn hashDigest(srv: *const Server, nt: *const [16]u8) [32]u8 {
+        var out: [32]u8 = undefined;
+        std.crypto.auth.hmac.sha2.HmacSha256.create(&out, nt, &srv.digest_key);
+        return out;
+    }
+
+    /// When a host's latest failed logon is answered.
+    pub const LogonSlot = struct { host: HostKey, at: Io.Timestamp };
+
+    /// How long a failed logon from `host` at `now` (awake clock) waits
+    /// before its answer: until `logon_delay` after the same host's
+    /// previous failure is answered, so a host's failures are answered one
+    /// per `logon_delay` however many connections it opens. A connection
+    /// without a host (a test's) waits `logon_delay`.
+    pub fn logonWait(srv: *Server, host: ?HostKey, now: Io.Timestamp) Io.Duration {
+        const key = host orelse return srv.logon_delay;
+        srv.lock();
+        defer srv.unlock();
+        // Hosts whose last answer is past wait no more than anyone.
+        var i: usize = 0;
+        while (i < srv.logon_slots.items.len) {
+            if (srv.logon_slots.items[i].at.compare(.lte, now)) {
+                _ = srv.logon_slots.swapRemove(i);
+            } else i += 1;
+        }
+        for (srv.logon_slots.items) |*s| if (s.host.eql(key)) {
+            s.at = s.at.addDuration(srv.logon_delay);
+            return now.durationTo(s.at);
+        };
+        // Each slot is a host with a failure answered in the future, so a
+        // connection's worth bounds them; past that, a host just waits.
+        if (srv.logon_slots.items.len < max_connections)
+            srv.logon_slots.append(srv.gpa, .{ .host = key, .at = now.addDuration(srv.logon_delay) }) catch {};
+        return srv.logon_delay;
     }
 
     pub fn nowMs(srv: *Server) i64 {
@@ -406,13 +475,13 @@ pub const Server = struct {
     }
 
     /// Records session `session_id` that just signed in (`user` empty for
-    /// anonymous), sealed or not: refused if encryption became required
-    /// since that was decided, as checking and recording under one lock
-    /// means a `setConfig` requiring it either comes first or finds the
-    /// session to drop.
-    pub fn admitSession(srv: *Server, conn_id: u64, session_id: u64, user: []const u8, sealed: bool) error{ OutOfMemory, EncryptionRequired }!void {
+    /// anonymous, `digest` its NT hash's `hashDigest`), sealed or not:
+    /// refused if encryption became required since that was decided, as
+    /// checking and recording under one lock means a `setConfig` requiring
+    /// it either comes first or finds the session to drop.
+    pub fn admitSession(srv: *Server, conn_id: u64, session_id: u64, user: []const u8, digest: [32]u8, sealed: bool) error{ OutOfMemory, EncryptionRequired }!void {
         const u = try srv.gpa.dupe(u8, user);
-        const w: Watch = .{ .conn_id = conn_id, .session_id = session_id, .since_ms = srv.nowMs(), .row = .{ .session = .{ .user = u } } };
+        const w: Watch = .{ .conn_id = conn_id, .session_id = session_id, .since_ms = srv.nowMs(), .row = .{ .session = .{ .user = u, .digest = digest } } };
         errdefer w.free(srv.gpa);
         srv.lock();
         defer srv.unlock();
@@ -447,15 +516,13 @@ pub const Server = struct {
     }
 
     pub fn logAt(srv: *Server, level: Level, conn_id: u64, kind: EventKind, comptime fmt: []const u8, args: anytype) void {
-        const name = @tagName(kind);
         var e: Event = undefined;
         e.time_ms = srv.nowMs();
         e.conn_id = conn_id;
-        e.kind_len = @intCast(name.len);
-        @memcpy(e.kind[0..name.len], name);
+        e.kind = kind;
         const m = cleanText(std.fmt.bufPrint(&e.msg, fmt, args) catch e.msg[0..]);
         e.msg_len = @intCast(m.len);
-        srv.host.log(level, conn_id, name, m);
+        srv.host.log(level, conn_id, @tagName(kind), m);
         srv.lock();
         defer srv.unlock();
         srv.events[srv.event_head] = e;
@@ -524,6 +591,7 @@ pub const Server = struct {
         c.signin_deadline = .fromNow(srv.io, srv.signin_timeout);
         const peer = std.fmt.bufPrint(&c.peer, "{f}", .{stream.socket.address}) catch c.peer[0..0];
         c.peer_len = @intCast(peer.len);
+        c.host = .of(stream.socket.address);
         errdefer srv.gpa.destroy(c);
         // Register and spawn under one lock, so a `stop` either refuses the
         // connection or finds its task in the group: one between the two
@@ -609,13 +677,30 @@ pub const Server = struct {
             if (w.in(scope)) {
                 w.free(srv.gpa);
                 _ = srv.watch.orderedRemove(i);
+                // The slot the rows moved out of keeps no digest.
+                std.crypto.secureZero(u8, std.mem.asBytes(&srv.watch.items.ptr[srv.watch.items.len]));
             } else i += 1;
         }
     }
 
+    /// Bytes of session and tree rows `writeActivity` writes at most;
+    /// clients can open far more (64 sessions of 256 trees a connection).
+    /// With every connection (about 200 bytes each) and event (about 500)
+    /// at its longest, the whole view stays under about 720 KiB, within
+    /// the 1 MiB that zsmbd's console reads.
+    pub const max_activity_rows = 256 * 1024;
+    /// What a session row and a tree row take, their names aside
+    /// (`jsonLen`), at most.
+    const session_row_bytes = 128;
+    const tree_row_bytes = 80;
+
     /// Writes the activity view as JSON for the admin console: the server,
     /// its connections with their sessions and trees, the event log (oldest
-    /// first), and the counters. The caller's `gpa` is scratch space.
+    /// first), and the counters. Past `max_activity_rows`, sessions and
+    /// trees are left out: each connection's `sessions_omitted` and each
+    /// session's `trees_omitted` count them (a left-out session's trees
+    /// aside), and `truncated` says whether any were. The caller's `gpa` is
+    /// scratch space.
     pub fn writeActivity(srv: *Server, gpa: Allocator, w: *Io.Writer) !void {
         const now = srv.nowMs();
         srv.lock();
@@ -635,6 +720,8 @@ pub const Server = struct {
         try j.objectField("server");
         try j.write(.{ .name = srv.cfg.server_name, .port = srv.smb_port, .start_ms = srv.start_ms, .now_ms = now });
 
+        var room: usize = max_activity_rows;
+        var truncated = false;
         try j.objectField("connections");
         try j.beginArray();
         for (srv.conns.items) |c| {
@@ -649,8 +736,13 @@ pub const Server = struct {
             try j.write(open_counts.get(c.id) orelse 0);
             try j.objectField("sessions");
             try j.beginArray();
+            var sessions_omitted: u32 = 0;
             for (srv.watch.items) |s| {
                 if (s.conn_id != c.id or s.row != .session) continue;
+                if (!takeRoom(&room, session_row_bytes + jsonLen(s.row.session.user))) {
+                    sessions_omitted += 1;
+                    continue;
+                }
                 try j.beginObject();
                 try j.objectField("id");
                 try j.write(s.session_id);
@@ -662,18 +754,31 @@ pub const Server = struct {
                 try j.write(s.since_ms);
                 try j.objectField("trees");
                 try j.beginArray();
+                var trees_omitted: u32 = 0;
                 for (srv.watch.items) |r| {
                     if (r.conn_id != c.id or r.session_id != s.session_id or r.row != .tree) continue;
                     const t = r.row.tree;
+                    if (!takeRoom(&room, tree_row_bytes + jsonLen(t.share))) {
+                        trees_omitted += 1;
+                        continue;
+                    }
                     try j.write(.{ .id = t.id, .share = t.share, .read_only = t.read_only, .since_ms = r.since_ms });
                 }
                 try j.endArray();
+                try j.objectField("trees_omitted");
+                try j.write(trees_omitted);
                 try j.endObject();
+                if (trees_omitted > 0) truncated = true;
             }
             try j.endArray();
+            try j.objectField("sessions_omitted");
+            try j.write(sessions_omitted);
             try j.endObject();
+            if (sessions_omitted > 0) truncated = true;
         }
         try j.endArray();
+        try j.objectField("truncated");
+        try j.write(truncated);
 
         try j.objectField("events");
         try j.beginArray();
@@ -756,31 +861,40 @@ pub const Server = struct {
         return n;
     }
 
-    /// IDs of the connections with a session of user `name` (any case).
-    /// Caller frees the slice.
-    pub fn connectionsOfUser(srv: *Server, gpa: Allocator, name: []const u8) ![]u64 {
+    /// IDs of the connections with a session of user `name` (any case) that
+    /// signed in with an NT hash other than the one `digest` is of
+    /// (`hashDigest`); with no digest (no password), every one. Caller
+    /// frees the slice.
+    pub fn staleOnUser(srv: *Server, gpa: Allocator, name: []const u8, digest: ?[32]u8) ![]u64 {
         srv.lock();
         defer srv.unlock();
         var ids: std.ArrayList(u64) = .empty;
         errdefer ids.deinit(gpa);
         for (srv.watch.items) |w| {
             if (w.row != .session or w.anonymous() or !std.ascii.eqlIgnoreCase(w.row.session.user, name)) continue;
+            if (digest) |d| if (std.crypto.timing_safe.eql([32]u8, d, w.row.session.digest)) continue;
             if (std.mem.indexOfScalar(u64, ids.items, w.conn_id) == null) try ids.append(gpa, w.conn_id);
         }
         return ids.toOwnedSlice(gpa);
     }
 
-    /// Call after the host changed user `name`: drops their connections if
-    /// they no longer have an SMB password (or no longer exist). A new
-    /// password alone keeps sessions, as on any SMB server. Fails if the
+    /// Call after the host changed user `name`: drops their connections
+    /// that signed in with another password than the user has now, or all
+    /// of them when the user has no SMB password (or no longer exists), so
+    /// a changed password shuts out whoever knew the old one. Fails if the
     /// host can't look the user up, or memory runs out.
     pub fn reconcileUser(srv: *Server, name: []const u8) !usize {
-        const nt = try srv.host.ntHash(name);
-        if (nt != null) return 0;
-        const ids = try srv.connectionsOfUser(srv.gpa, name);
+        var nt = try srv.host.ntHash(name);
+        defer if (nt) |*h| std.crypto.secureZero(u8, h);
+        var digest: ?[32]u8 = if (nt) |*h| srv.hashDigest(h) else null;
+        defer if (digest) |*d| std.crypto.secureZero(u8, d);
+        const ids = try srv.staleOnUser(srv.gpa, name, digest);
         defer srv.gpa.free(ids);
         const n = srv.kickAll(ids);
-        if (n > 0) srv.log(0, .user, "{s} lost SMB access: {d} connection(s) dropped", .{ name, n });
+        if (n > 0) {
+            const why = if (digest == null) "lost SMB access" else "changed password";
+            srv.log(0, .user, "{s} {s}: {d} connection(s) dropped", .{ name, why, n });
+        }
         return n;
     }
 
@@ -977,9 +1091,9 @@ test "the activity view lists connections, sessions, trees, and events" {
     @memcpy(c.peer[0..peer.len], peer);
     c.peer_len = peer.len;
     try t.srv.conns.append(testing.allocator, c);
-    try t.srv.admitSession(c.id, 7, "hal", false);
+    try t.srv.admitSession(c.id, 7, "hal", @splat(0), false);
     t.srv.watchTree(c.id, 7, 3, "data", "/srv/data", true);
-    try t.srv.admitSession(c.id, 8, "", false);
+    try t.srv.admitSession(c.id, 8, "", @splat(0), false);
     t.srv.log(c.id, .auth, "hal logged on from {s}", .{"HAL9000"});
 
     var aw: Io.Writer.Allocating = .init(testing.allocator);
@@ -1037,13 +1151,13 @@ test "which connections a changed share leaves stale" {
     const gpa = testing.allocator;
     // Connection 1: hal and a guest on Data; 2: art on data, read-only;
     // 3: art on another share.
-    try srv.admitSession(1, 7, "hal", false);
+    try srv.admitSession(1, 7, "hal", @splat(0), false);
     srv.watchTree(1, 7, 3, "Data", "/srv/data", false);
-    try srv.admitSession(1, 8, "", false);
+    try srv.admitSession(1, 8, "", @splat(0), false);
     srv.watchTree(1, 8, 4, "Data", "/srv/data", false);
-    try srv.admitSession(2, 9, "art", false);
+    try srv.admitSession(2, 9, "art", @splat(0), false);
     srv.watchTree(2, 9, 5, "data", "/srv/data", true);
-    try srv.admitSession(3, 10, "art", false);
+    try srv.admitSession(3, 10, "art", @splat(0), false);
     srv.watchTree(3, 10, 6, "other", "/srv/other", false);
 
     const open: Share = .{ .name = "data", .path = "/srv/data", .guest_ok = true };
@@ -1117,10 +1231,95 @@ test "which connections a changed share leaves stale" {
     defer gpa.free(neither);
     try testing.expectEqual(@as(usize, 0), neither.len);
 
-    const art = try srv.connectionsOfUser(gpa, "ART");
+    const art = try srv.staleOnUser(gpa, "ART", null);
     defer gpa.free(art);
     try testing.expectEqualSlices(u64, &.{ 2, 3 }, art);
-    const anon = try srv.connectionsOfUser(gpa, "");
+    const anon = try srv.staleOnUser(gpa, "", null);
     defer gpa.free(anon);
     try testing.expectEqual(@as(usize, 0), anon.len);
+}
+
+test "a changed password makes the user's sessions stale" {
+    var t: conn_mod.TestConn = undefined;
+    try t.init();
+    defer t.deinit();
+    const srv = &t.srv;
+    const gpa = testing.allocator;
+    try t.host.putUser("art", "daisy");
+    const old = srv.hashDigest(&t.host.users.items[0].nt);
+    // Connection 1 signed in with the password art has; 2 with an older one.
+    try srv.admitSession(1, 7, "art", old, false);
+    try srv.admitSession(2, 8, "ART", @splat(0x42), false);
+    try srv.admitSession(3, 9, "hal", @splat(0x42), false);
+    const same = try srv.staleOnUser(gpa, "art", old);
+    defer gpa.free(same);
+    try testing.expectEqualSlices(u64, &.{2}, same);
+    // The password changes: everyone who signed in before is stale.
+    t.host.users.items[0].nt = try @import("../shared/crypto.zig").ntHash(gpa, "pod bay doors");
+    const changed = try srv.staleOnUser(gpa, "art", srv.hashDigest(&t.host.users.items[0].nt));
+    defer gpa.free(changed);
+    try testing.expectEqualSlices(u64, &.{ 1, 2 }, changed);
+    // A digest is keyed per server, and isn't the hash.
+    var other: Server = try .init(gpa, testing.io, t.host.host(), .{ .server_name = "" });
+    defer other.deinit();
+    try testing.expect(!std.mem.eql(u8, &old, &other.hashDigest(&t.host.users.items[0].nt)));
+    // `reconcileUser` drops only registered connections: none here.
+    try testing.expectEqual(@as(usize, 0), try srv.reconcileUser("art"));
+}
+
+test "a host's failed logons are answered one per delay" {
+    var t: conn_mod.TestConn = undefined;
+    try t.init();
+    defer t.deinit();
+    const srv = &t.srv;
+    srv.logon_delay = .fromMilliseconds(500);
+    const ms = Io.Duration.fromMilliseconds;
+    const hal: HostKey = .of(try .parse("192.0.2.1", 445));
+    const art: HostKey = .of(try .parse("192.0.2.2", 445));
+    const now: Io.Timestamp = .fromNanoseconds(1_000_000_000_000);
+    // Three at once from one host queue behind each other; another host
+    // waits only its own delay.
+    try testing.expectEqual(ms(500), srv.logonWait(hal, now));
+    try testing.expectEqual(ms(1000), srv.logonWait(hal, now));
+    try testing.expectEqual(ms(1500), srv.logonWait(hal, now));
+    try testing.expectEqual(ms(500), srv.logonWait(art, now));
+    // A second later, half a second of the queue is left.
+    try testing.expectEqual(ms(1000), srv.logonWait(hal, now.addDuration(ms(1000))));
+    // Once the queue has passed, a failure waits the delay again, and the
+    // table forgets the hosts.
+    const later = now.addDuration(ms(10_000));
+    try testing.expectEqual(ms(500), srv.logonWait(art, later));
+    try testing.expectEqual(@as(usize, 1), srv.logon_slots.items.len);
+    try testing.expectEqual(ms(500), srv.logonWait(null, later));
+}
+
+test "the activity view stays bounded however many trees clients open" {
+    var t: conn_mod.TestConn = undefined;
+    try t.init();
+    defer t.deinit();
+    const gpa = testing.allocator;
+    const c = t.conn;
+    try t.srv.conns.append(gpa, c);
+    const long_name: [80]u8 = @splat('x');
+    // Far more trees than fit, then a second session.
+    try t.srv.admitSession(c.id, 7, "hal", @splat(0), false);
+    for (0..10_000) |i| t.srv.watchTree(c.id, 7, @intCast(i + 1), &long_name, "/srv/data", false);
+    try t.srv.admitSession(c.id, 8, "art", @splat(0), false);
+
+    var aw: Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    try t.srv.writeActivity(gpa, &aw.writer);
+    try testing.expect(aw.written().len < Server.max_activity_rows + 4096);
+    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, aw.written(), .{});
+    defer parsed.deinit();
+    const root = parsed.value.object;
+    try testing.expect(root.get("truncated").?.bool);
+    const conn = root.get("connections").?.array.items[0].object;
+    const sessions = conn.get("sessions").?.array.items;
+    const first = sessions[0].object;
+    const shown = first.get("trees").?.array.items.len;
+    try testing.expect(shown > 1000);
+    try testing.expectEqual(@as(i64, 10_000), @as(i64, @intCast(shown)) + first.get("trees_omitted").?.integer);
+    // The second session either fits or is counted.
+    try testing.expectEqual(@as(i64, 1), @as(i64, @intCast(sessions.len - 1)) + conn.get("sessions_omitted").?.integer);
 }

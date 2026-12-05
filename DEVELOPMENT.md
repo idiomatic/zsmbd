@@ -33,40 +33,14 @@ accepted as a limit (noted where it applies, with why).
 
 From the 2026-12-04 code review, security audit, and documentation audit
 of `12a4687` (covering `facf08e..12a4687`), with the 2026-11-29 findings
-still open, less those fixed since (the High and every Medium, and the
-Lows fixed with them); most severe first. Line numbers are as of
+still open, less those fixed since (all but those below); most severe
+first. Line numbers are as of
 `12a4687`.
 "Reproduced" means run (a scratch test or build); the rest were read
 from code.
 
 #### Security: SMB clients
 
-* **Low.** Copy chunk charges credits for the IOCTL's size, not the
-  data ([files.zig:1558](src/smb/files.zig:1558),
-  [conn.zig:619](src/smb/conn.zig:619)): one 4 MiB frame asks for about
-  8 GiB each of reads and writes. Charge by total chunk length, or cap
-  copy bytes per frame.
-* **Low.** The reply buffer keeps its capacity
-  ([conn.zig:649](src/smb/conn.zig:649)): after one large compound READ,
-  about 16 MiB stays allocated per idle signed-in connection. Shrink it
-  after a reply over, say, 64 KiB.
-* **Low.** An unsigned CANCEL ends a signed session's pending notify
-  ([conn.zig:973](src/smb/conn.zig:973)); only sealed ones are
-  protected. MS-SMB2 3.3.5.2.4 fails unsigned requests on a signing
-  session. An on-path attacker only forces a re-list. Fix: carry whether
-  the CANCEL verified a signature, and skip `.sign` notifies without it.
-* **Info.** Some error responses on a signing session go out unsigned
-  (a related first request, an inherited failure, a too-small credit
-  charge: [conn.zig:892](src/smb/conn.zig:892)); MS-SMB2 3.3.4.1.1 wants
-  them signed. Predates `facf08e`. Attach the session's signer.
-* **Info.** `ntlm.authenticate` leaves the exported session key copy and
-  the RC4 state unwiped on the stack
-  ([ntlm.zig:298](src/smb/auth/ntlm.zig:298)), as conn.zig does its
-  `Seal` and `Signer` copies. `secureZero` them.
-* **Info.** The 500 ms failed-logon delay is per connection
-  ([handshake.zig:328](src/smb/handshake.zig:328)): one address with 256
-  connections tries about 512 passwords a second. Add a per-address or
-  global budget, or record a `Limit:`.
 * **Info.** Paths are re-walked from `AT_FDCWD`, so a local user with
   write access to a share can swap in a symlink and, with `serve` as
   root, escape it (CVE-2021-20316 class); use `openat2(RESOLVE_BENEATH)`
@@ -78,179 +52,36 @@ from code.
 * **Low.** `serve` keeps root after binding port 445
   ([serve.zig:45](src/serve.zig:45)): SMB parsing runs as root, users'
   file access is root's inside a share, a share may be `/`, and the
-  console token amounts to root on the host. [SECURITY.md](SECURITY.md)
-  doesn't say so. Document it; better, run with `CAP_NET_BIND_SERVICE`
-  or an adopted socket, or drop to a configured user after binding.
-* **Low.** The console's 409 for ephemeral entries fails open: when
-  `serve`'s list can't be fetched (a timeout, a denial, a reply over
-  1 MiB), `shares` and `users` fall back to the files
-  ([server.zig:377](src/web/server.zig:377)) and the change is written.
-  A request queued behind another can hit the 2 s timeout unprovoked.
-  Fix: with a control path set, refuse changes (503) unless the list
-  came back or no `serve` runs.
-* **Low.** The console's 30 s timeout is per read
-  ([server.zig:151](src/web/server.zig:151)) with no per-address cap, so
-  one slow client holds all 64 connections. Add a whole-request
-  deadline and a per-address cap.
-* **Low.** `list activity` is unbounded on `serve`'s side
-  ([server.zig:489](src/smb/server.zig:489)); past the console's 1 MiB
-  (`max_list`) it falls back to `no_activity`, which claims `serve`
-  isn't running and skips the share toggle's disconnect warning, so SMB
-  users can hide from the console. Cap the rows written, and say
-  "activity unavailable" instead.
-* **Low.** Changing a password doesn't drop the user's sessions
-  ([server.zig:497](src/web/server.zig:497), [cli.zig:228](src/cli.zig:228)):
-  `reconcileUser` drops only users left with no password, so rotating a
-  leaked one leaves the attacker connected. Treat a new hash as
-  tightening, and list it in [AGENTS.md](AGENTS.md)'s rule.
-* **Info.** The page's CSP allows inline scripts
-  ([server.zig:288](src/web/server.zig:288)); safe while it uses only
-  `textContent`, but the Activity view will show client-chosen names,
-  so move to a script hash or nonce before building it.
-* **Info.** A console on `[::ffff:127.0.0.1]` isn't counted as loopback
-  ([server.zig:567](src/web/server.zig:567) `isLoopback`), so it skips
-  the `Host` check.
-* **Info.** The sign-in token works for the life of `zsmbd web`
-  ([server.zig:198](src/web/server.zig:198)); anyone reading the
-  terminal later can sign in. Limit its uses or age, or say so in
-  [SECURITY.md](SECURITY.md).
-* **Info.** Secrets freed unwiped: `Cli.stdin_buf` after `--users -`
-  ([cli.zig:105](src/cli.zig:105)), parsed `UserRec` and ephemeral
-  hashes ([textusers.zig:66](src/store/textusers.zig:66),
-  [store/ephemeral.zig:21](src/store/ephemeral.zig:21)), a password
-  line over 1,024 bytes ([cli.zig:163](src/cli.zig:163)), and
-  `crypto.ntHash`'s reallocated buffers
-  ([crypto.zig:86](src/shared/crypto.zig:86)). Wipe them, or weaken the
-  Secrets claim.
-* **Info.** `EchoGuard` ([cli.zig:173](src/cli.zig:173)) restores echo
-  on SIGINT and SIGTERM only; add SIGQUIT and SIGHUP.
-* **Info.** CI: `dist-macos` takes Zig from `setup-zig` (minisign, no
-  SHA-256 pin) with its cache on ([ci.yml:175](.github/workflows/ci.yml:175));
-  `actions/checkout` keeps `persist-credentials`; the release job
-  doesn't check that the tag is on `main`.
+  console token amounts to root on the host ([SECURITY.md](SECURITY.md)
+  Known gaps). Run with `CAP_NET_BIND_SERVICE` or an adopted socket, or
+  drop to a configured user after binding.
 * **Info.** `x86_64_v2+aes+avx` releases SIGILL on AVX-less NAS CPUs
   (Goldmont, Tremont); a generic x86_64 archive would serve them at
   software-AES speed.
 
 #### Bugs: SMB
 
-* **Low.** A CREATE of an existing file with delete-on-close that fails
-  after registering deletes the file ([files.zig:411](src/smb/files.zig:411)):
-  `delete_on_close` is set first and `closeOpen` honors it. Set it after
-  the last fallible step. (Reproduced.)
-* **Low.** Out of memory when a delete-on-close handle closes while
-  others remain open drops the pending delete (a last close no longer
-  allocates). Copy the name without allocating, or keep a spare.
-* **Low.** A replacing rename checks the target is not open under one
-  lock hold and renames under another
-  ([files.zig:1452](src/smb/files.zig:1452), [files.zig:1463](src/smb/files.zig:1463)),
-  and a target that appears meanwhile is replaced unchecked; the
-  replaced file's node then names the renamed file. Re-check under the
-  lock just before `vfs.rename`.
-* **Low.** The case-only rename's temporary name is predictable and its
-  first step overwrites ([files.zig:1489](src/smb/files.zig:1489)
-  `renameCase`). Use `vfs.renameNew` and retry on `Exists`.
-* **Low.** MAXIMUM_ALLOWED and MxAc on a read-only file drop DELETE
-  ([files.zig:365](src/smb/files.zig:365), [files.zig:440](src/smb/files.zig:440)),
-  though an explicit DELETE is granted and MS-FSA 2.1.5.1.2.1 strips
-  only write rights. One helper for both, stripping write rights only.
-* **Low.** A timestamp past about year 30828 overflows `unixToNt`'s
-  `@intCast` ([proto.zig:391](src/smb/proto.zig:391)) and panics
-  `serve` (ReleaseSafe); a local user can set one on some Linux file
-  systems (inferred). Saturate.
-* **Low.** A CREATE that makes a file or directory and then fails leaves
-  it on disk, unannounced ([files.zig:470](src/smb/files.zig:470));
-  predates `facf08e`. Remove it on those failure paths.
-* **Low.** When `handle` fails after writing part of a body, the
-  response carries that truncated body under an error status
-  ([conn.zig:829](src/smb/conn.zig:829) `answer`). Shrink to the header
-  in the `catch`.
-* **Info.** An attribute-only OVERWRITE of a file the host won't open
-  read-write answers UNEXPECTED_IO_ERROR, not ACCESS_DENIED
-  ([files.zig:488](src/smb/files.zig:488) `openHost`): add `!p.trunc`.
-* **Info.** `bytes_written` doubles as a "modified" flag
-  ([files.zig:1295](src/smb/files.zig:1295)), and CREATE's overwrite
-  sets neither, so its close sends no notify. Use a `modified` bool.
-* **Info.** DELETE needs a host descriptor
-  ([files.zig:233](src/smb/files.zig:233)), so a non-root `serve` can't
-  delete a file it can't read, even in a writable directory.
-* **Info.** `listDir` treats a `readdir` error as the end
-  ([vfs.zig:427](src/smb/vfs.zig:427)); `findCaseless` lists the whole
-  directory for every missing name, so creating N files costs O(N²).
-* **Info.** Lock ranges that overflow 2^64 are accepted
-  ([files.zig:841](src/smb/files.zig:841)); MS-FSA 2.1.5.8 wants
-  `STATUS_INVALID_LOCK_RANGE`. The lock check and the I/O are under
-  separate holds, an unwritten advisory race.
-* **Info.** If `group.concurrent` fails, `post` drains the outbox on the
-  origin's task ([conn.zig:284](src/smb/conn.zig:284)), stalling it up to
-  60 s; log it.
 
 #### Bugs: zsmbd
 
-* **Low.** Each edit replaces the file
-  ([textfile.zig:72](src/store/textfile.zig:72)), taking the editor's
-  owner, a fixed mode, and replacing a symlink; `sudo zsmbd user passwd`
-  can leave a service-account `serve` unable to read users, so nobody
-  signs in (inferred). Keep the owner and mode, and resolve symlinks,
-  or record a `Limit:`.
-* **Low.** `share bogus nosuch` exits 1 "not found", not 2
-  ([cli.zig:281](src/cli.zig:281)): the verb is checked after the
-  lookup. Parse the verb to an enum first. (Reproduced.)
-* **Low.** A bad listen host prints `zsmbd: ParseFailed` and exits 1
-  ([cli.zig:376](src/cli.zig:376) `parseAddr`); make it a usage error.
-  (Reproduced.)
-* **Low.** Read-only commands create a mistyped path's directories
-  ([textfile.zig:35](src/store/textfile.zig:35)); create them only on
-  write. (Reproduced.)
 * **Low.** `settings` always replies `ok 0`
   ([control.zig:130](src/control/control.zig:130)), so the CLI and
   console never report drops from turning on `encrypt` or
-  `signing_required`, and `tell` would print an empty subject. Return
-  the count.
-* **Low.** Accept errors: the console's loop spins on persistent ones
-  ([server.zig:144](src/web/server.zig:144)); the control socket's
-  stops for good after one ([control.zig:316](src/control/control.zig:316)).
-  Back off on resource errors, as the SMB loop does.
-* **Low.** `notify`, `fetchList`, and text-file I/O turn `Canceled` into
-  a failure ([control.zig:419](src/control/control.zig:419),
-  [textfile.zig:48](src/store/textfile.zig:48)), so `zsmbd web` can take
-  up to 30 s to exit after SIGTERM (inferred). Propagate `Canceled`.
-* **Info.** `loopback` is set after the accept loop starts
-  ([server.zig:98](src/web/server.zig:98)), and the log prints the
-  requested address, not the bound one.
-* **Info.** "A refused request changes nothing"
-  ([server.zig:490](src/web/server.zig:490)) isn't so: `addUser` writes
-  before `setPassword` can fail, and `putSettings` writes key by key.
-* **Info.** `Spec.apply` ([policy/ephemeral.zig:81](src/policy/ephemeral.zig:81))
-  is used only by tests; `serve` repeats its loops.
-* **Info.** `set` stores and `get` prints `true`/`false`
-  ([auth.zig:114](src/policy/auth.zig:114)) while the docs and examples
-  use `yes`/`no`; pick one.
-* **Info.** `Listener.start` unlinks a socket on any failed connect
-  ([control.zig:285](src/control/control.zig:285)), EACCES included;
-  only on `ConnectionRefused`.
-* **Info.** zsmbt's run directory reveals half the random password
-  ([test/torture/main.zig:159](test/torture/main.zig:159)); draw them
-  separately.
+  `signing_required` (the CLI's `tell` now names `settings` as the
+  subject). Have `setConfig` and `Hooks.settings` return the count.
 
 #### Docs
 
 
 #### Design
 
-* **Layering:** nothing enforces [AGENTS.md](AGENTS.md)'s dependency
-  rule; the imports follow it today. Add a test or `check` step that
-  scans each component's `@import`s.
 * **Stringly typed:** `Server.writeActivity` carries the web API's
   schema into libsmbd; return an `Activity` snapshot for `serve` to
   serialize onto the control socket (`list activity`, which
   `zsmbd web` passes on unread), and `smbd_activity_json` stays JSON
   for C hosts, an exception in [AGENTS.md](AGENTS.md).
 * **Boolean blindness:** event kinds reach the C callback as strings
-  (`Host.log` and [smbd.h](include/smbd.h) keep them, for embedders);
-  `Event` still stores its kind as a string though `EventKind` exists
-  ([server.zig:60](src/smb/server.zig:60)); `Match.cancel.is_async`
-  picks which ID to compare ([conn.zig:330](src/smb/conn.zig:330)).
+  (`Host.log` and [smbd.h](include/smbd.h) keep them, for embedders).
 * **Waiting outside `std.Io`:** all file I/O in
   [vfs.zig](src/smb/vfs.zig) (no cancellation; only opens, reads, and
   writes retry on `EINTR`).
@@ -258,8 +89,6 @@ from code.
   a connection has signed in: a peer taking a few bytes every 59 s holds
   its connection, and its own `write_mutex`, for good. Bounded per
   address; record a `Limit:` or add per-frame deadlines.
-* **CI:** documentation-only pushes run every job; skip them, never for
-  tags ([ci.yml:10](.github/workflows/ci.yml:10)).
 * Case folding is ASCII only (`é` and `É` differ).
 
 #### Tests
@@ -269,11 +98,6 @@ from code.
   `writeFrame`'s timeout drop; `setConfig`'s tightening end to end;
   "unlink under the lock"; `renameCase`'s rollback; and each finding
   above marked reproduced (the scratch tests are a start).
-* The interop script deletes `serve`'s socket after stopping it and
-  ignores its exit status ([run.sh:90](test/interop/run.sh:90)), and
-  waits for text that also matches the socket's failure warning
-  ([run.sh:63](test/interop/run.sh:63)); assert both, for `zsmbd web`
-  too.
 
 ### Browser UI
 

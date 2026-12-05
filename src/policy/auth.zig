@@ -85,8 +85,8 @@ pub const Setting = struct {
 pub const settings = [_]Setting{
     .{ .key = "server_name", .kind = .text, .default = "", .help = "NetBIOS name shown to clients (default: host name, max 15 characters)" },
     .{ .key = "workgroup", .kind = .text, .default = "WORKGROUP", .help = "Workgroup / domain name shown to clients" },
-    .{ .key = "signing_required", .kind = .boolean, .default = "true", .help = "Require message signing (recommended; required by Windows 11 24H2)" },
-    .{ .key = "encrypt", .kind = .boolean, .default = "false", .help = "Require SMB 3 encryption for all sessions" },
+    .{ .key = "signing_required", .kind = .boolean, .default = yes, .help = "Require message signing (recommended; required by Windows 11 24H2)" },
+    .{ .key = "encrypt", .kind = .boolean, .default = no, .help = "Require SMB 3 encryption for all sessions" },
 };
 
 pub fn findSetting(key: []const u8) ?Setting {
@@ -96,13 +96,18 @@ pub fn findSetting(key: []const u8) ?Setting {
 
 const parseBool = db_mod.parseBool;
 
-/// Validates and normalizes a setting value (booleans become "true"/"false").
+/// How booleans are written, as the docs and the config file's examples
+/// write them; `parseBool` reads true/false, on/off, and 1/0 too.
+const yes = "yes";
+const no = "no";
+
+/// Validates and normalizes a setting value (booleans become yes or no).
 pub fn normalizeSetting(key: []const u8, value: []const u8) ValidationError![]const u8 {
     const s = findSetting(key) orelse return error.InvalidSetting;
     switch (s.kind) {
         .boolean => {
             const b = parseBool(value) orelse return error.InvalidSetting;
-            return if (b) "true" else "false";
+            return if (b) yes else no;
         },
         .text => {
             if (hasBadChar(value, "\\/:*?\"<>|")) return error.InvalidSetting;
@@ -219,7 +224,11 @@ test "validation" {
     try std.testing.expectError(error.InvalidUserName, validateUserName(";hal"));
     try validateUserName("hal#9000");
     try std.testing.expectError(error.InvalidPath, validateSharePath(std.testing.allocator, "/tmp "));
-    try std.testing.expectEqualStrings("true", try normalizeSetting("encrypt", "YES"));
+    // Booleans are written yes or no, whatever spelling was given.
+    try std.testing.expectEqualStrings("yes", try normalizeSetting("encrypt", "YES"));
+    try std.testing.expectEqualStrings("yes", try normalizeSetting("encrypt", "true"));
+    try std.testing.expectEqualStrings("no", try normalizeSetting("signing_required", "false"));
+    for (settings) |s| if (s.kind == .boolean) try std.testing.expect(std.mem.eql(u8, s.default, yes) or std.mem.eql(u8, s.default, no));
     try std.testing.expectError(error.InvalidSetting, normalizeSetting("server_name", "THIS-NAME-IS-TOO-LONG"));
     try std.testing.expectError(error.InvalidSetting, normalizeSetting("bogus", "x"));
 }

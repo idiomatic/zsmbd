@@ -128,8 +128,11 @@ pub const Conf = struct {
             c.gpa.free(text);
             return e;
         };
-        if (c.file) |*f| try f.write(c.text, 0o644);
+        if (c.file) |*f| try f.write(c.text, file_mode);
     }
+
+    /// No secrets: readable by all when new, and a hand-set mode is kept.
+    const file_mode: tf.Mode = .{ .create = 0o644, .max = 0o777 };
 
     pub fn getSetting(c: *Conf, gpa: Allocator, key: []const u8) Error!?[]u8 {
         try c.refresh();

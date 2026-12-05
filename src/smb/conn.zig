@@ -33,6 +33,14 @@ pub const transform_size = 52;
 /// Pending CHANGE_NOTIFYs a connection may hold; Explorer and Finder keep
 /// one per open window.
 const max_notifies = 1024;
+/// Server-side copy bytes one frame's requests may ask for: one copy
+/// request's most (`files.max_copy_total`). A copy chunk's credit charge
+/// counts only its IOCTL's sizes (MS-SMB2 3.3.5.2.5), as clients set it,
+/// so a frame of small copy requests could otherwise move gigabytes.
+const max_frame_copy: u64 = files.max_copy_total;
+/// A reply buffer that grew past this is freed once its frame is answered,
+/// so a client that read much once and then idles holds no more.
+const max_kept_reply = 64 * 1024;
 
 /// The ciphers zsmbd seals with, by their NEGOTIATE IDs.
 pub const Cipher = enum(u16) {
@@ -159,8 +167,9 @@ pub const Open = struct {
     dir_any: bool = false,
     // Named pipe.
     pipe: ?*rpc.Pipe = null,
-    /// Bytes written through the handle, so its CLOSE notifies the directory.
-    bytes_written: u64 = 0,
+    /// Written, truncated, or overwritten through the handle, so its CLOSE
+    /// notifies the directory.
+    modified: bool = false,
 
     /// The host path of the open's name, which a delete or rename removes:
     /// the link, when the name is one, else the file's path.
@@ -201,6 +210,9 @@ pub const Conn = struct {
     /// The client's address and port, as text, for the activity view.
     peer: [64]u8 = undefined,
     peer_len: u8 = 0,
+    /// The client's host, for the failed-logon budget (`Server.logonWait`);
+    /// null for a test's connection.
+    host: ?state.HostKey = null,
     refs: std.atomic.Value(u32) = .init(1),
     closed: std.atomic.Value(bool) = .init(false),
     neg: Negotiated = .{},
@@ -307,9 +319,14 @@ pub const Conn = struct {
         // waits for it; once stopping, the socket is shut, and writing here
         // fails at once.
         c.srv.lock();
-        const spawned = !c.srv.stopping and if (c.srv.group.concurrent(c.srv.io, drainOutbox, .{c})) |_| true else |_| false;
+        const stopping = c.srv.stopping;
+        const spawned = !stopping and if (c.srv.group.concurrent(c.srv.io, drainOutbox, .{c})) |_| true else |_| false;
         c.srv.unlock();
-        if (!spawned) drainOutbox(c);
+        if (spawned) return;
+        // Sent from the changing client's task instead, which a watcher
+        // that stops reading then holds up to `Server.io_timeout`.
+        if (!stopping) c.srv.logAt(.warn, c.id, .smb, "no task for notify completions; sending them from another client's", .{});
+        drainOutbox(c);
     }
 
     fn drainOutbox(c: *Conn) void {
@@ -351,10 +368,23 @@ pub const Conn = struct {
     const Match = union(enum) {
         path: []const u8,
         handle: u64,
-        /// CANCEL: by async ID, or by message ID for a request still
-        /// synchronous. One that arrived plain can't end a notify that was
-        /// requested sealed (whatever session it names).
-        cancel: struct { is_async: bool, id: u64, sealed: bool },
+        /// One that arrived plain can't end a notify that was requested
+        /// sealed (whatever session it names).
+        cancel: struct { id: CancelId, sealed: bool },
+    };
+
+    /// What a CANCEL names its target by: the async ID of a request gone
+    /// async, else the message ID of one still synchronous.
+    pub const CancelId = union(enum) {
+        async_id: u64,
+        msg_id: u64,
+
+        fn names(id: CancelId, n: *const Notify) bool {
+            return switch (id) {
+                .async_id => |a| n.async_id == a,
+                .msg_id => |m| n.msg_id == m,
+            };
+        }
     };
 
     /// Complete the matching notifies from this connection's own thread.
@@ -375,7 +405,7 @@ pub const Conn = struct {
             const n = &c.notifies.items[i];
             const hit = n.done == null and switch (m) {
                 .handle => |v| n.volatile_id == v,
-                .cancel => |k| k.id == (if (k.is_async) n.async_id else n.msg_id) and (k.sealed or n.protection != .seal),
+                .cancel => |k| k.id.names(n) and (k.sealed or n.protection != .seal),
                 // Any spelling of the directory: at worst a watcher of
                 // another directory, on a case-sensitive file system,
                 // re-lists for nothing.
@@ -715,18 +745,25 @@ pub fn serve(c: *Conn) void {
         };
         defer c.gpa.free(frame);
         _ = c.srv.stats.bytes_in.fetchAdd(frame.len + 4, .monotonic);
-        out.clear();
-        const reply = handleFrame(c, frame, &out) catch |e| {
+        var reply = handleFrame(c, frame, &out) catch |e| {
             c.srv.log(c.id, .smb, "dropped: {s}", .{@errorName(e)});
             return;
         };
+        defer if (reply.seal) |*s| std.crypto.secureZero(u8, &s.key);
         if (out.len() > 0) c.writeFrame(out.items(), reply.seal) catch |e| {
             c.srv.log(c.id, .smb, "dropped while writing: {s}", .{@errorName(e)});
             return;
         };
         c.releaseNotifies();
+        recycle(&out);
         if (!reply.keep) return;
     }
+}
+
+/// Empty `out` for the next frame, freeing it when it grew past
+/// `max_kept_reply`.
+fn recycle(out: *Buf) void {
+    if (out.list.capacity > max_kept_reply) out.list.clearAndFree(out.gpa) else out.clear();
 }
 
 /// How to send the answer to one frame.
@@ -782,6 +819,8 @@ const Chain = struct {
     tree: ?*Tree = null,
     fid: ?files.FileId = null,
     status: u32 = Status.success,
+    /// Copy-chunk bytes the frame's requests may still ask for.
+    copy_left: u64 = max_frame_copy,
 
     fn signer(ch: *const Chain) ?Signer {
         return if (ch.session) |s| s.signer() else null;
@@ -814,6 +853,8 @@ pub fn processChain(c: *Conn, frame: []const u8, out: *Buf) !bool {
 fn walkChain(c: *Conn, frame: []const u8, out: *Buf, enc_sid: ?u64) !bool {
     var spans: std.ArrayList(Span) = .empty;
     defer spans.deinit(c.gpa);
+    // The signing keys copied into the spans.
+    defer std.crypto.secureZero(u8, std.mem.sliceAsBytes(spans.items));
     var one = Buf.init(c.gpa);
     defer one.deinit();
     var chain: Chain = .{ .encrypted = enc_sid != null };
@@ -834,6 +875,7 @@ fn walkChain(c: *Conn, frame: []const u8, out: *Buf, enc_sid: ?u64) !bool {
         one.clear();
         try responseHeader(&one, msg, granted);
         var res = try answer(c, cmd, msg, &chain, &one, out.len());
+        defer if (res.signer) |*sg| std.crypto.secureZero(u8, &sg.key);
         pend(c, &res, &one);
         if (res.status != Status.success and res.status != Status.pending and one.len() == hdr) try files.errorBody(&one);
         wire.put32(one.items(), 8, res.status);
@@ -874,13 +916,44 @@ fn admit(c: *Conn, cmd: Command, msg: []const u8, alone: bool) !u16 {
 /// Answer one request into `one`, past its header; `sent` counts the
 /// chain's responses so far. Failures of the request become its status.
 fn answer(c: *Conn, cmd: Command, msg: []const u8, chain: *Chain, one: *Buf, sent: usize) !Result {
-    if (sent >= max_chain_reply) return .{ .status = Status.insufficient_resources, .signer = chain.signer() };
+    if (sent >= max_chain_reply) return .{ .status = Status.insufficient_resources, .signer = earlySigner(c, msg, chain) };
     if (cmd == .negotiate) {
         const n = try handshake.negotiate(c, msg, one);
         const ok = n.status == Status.success;
         return .{ .status = n.status, .disconnect = n.disconnect, .preauth = if (ok) &c.neg.preauth else null };
     }
-    return handle(c, cmd, msg, chain, one) catch |e| .{ .status = vfs.status(e), .signer = chain.signer() };
+    return handle(c, cmd, msg, chain, one) catch |e| {
+        // What the request wrote before failing doesn't go out under its
+        // error status; `walkChain` adds the error body.
+        one.list.shrinkRetainingCapacity(hdr);
+        return .{ .status = vfs.status(e), .signer = chain.signer() };
+    };
+}
+
+/// What signs an error answered before a request's own session checks
+/// (MS-SMB2 3.3.4.1.1): the chain's session for a related request, else
+/// the one it names, when the request verifies under that session's key.
+fn earlySigner(c: *Conn, msg: []const u8, chain: *const Chain) ?Signer {
+    const related = wire.get32(msg, 16) & proto.Flags.related_operations != 0;
+    const s = (if (related) chain.session else null) orelse c.sessions.get(wire.get64(msg, 40)) orelse return null;
+    if (!chain.encrypted and !signatureValid(s, msg)) return null;
+    return s.signer();
+}
+
+/// The bytes a copy-chunk IOCTL asks to copy; 0 for any other request, or
+/// one too short for files.zig to run.
+fn copyBytes(cmd: Command, msg: []const u8) u64 {
+    if (cmd != .ioctl or msg.len < hdr + 56) return 0;
+    const b = msg[hdr..];
+    const code = wire.get32(b, 4);
+    if (code != proto.Fsctl.srv_copychunk and code != proto.Fsctl.srv_copychunk_write) return 0;
+    const input = wire.slice(msg, wire.get32(b, 24), wire.get32(b, 28)) catch return 0;
+    if (input.len < 32) return 0;
+    const chunks = wire.slice(input, 32, @as(usize, wire.get32(input, 24)) * 24) catch return 0;
+    var total: u64 = 0;
+    var i: usize = 0;
+    while (i < chunks.len) : (i += 24) total += wire.get32(chunks, i + 16);
+    return total;
 }
 
 /// Queue the CHANGE_NOTIFY a request left pending, and mark its interim
@@ -943,13 +1016,22 @@ fn signatureValid(s: *const Session, msg: []const u8) bool {
 /// session's.
 fn handle(c: *Conn, cmd: Command, msg: []const u8, chain: *Chain, out: *Buf) !Result {
     const related = wire.get32(msg, 16) & proto.Flags.related_operations != 0;
-    if (related and chain.first) return .{ .status = Status.invalid_parameter };
+    if (related and chain.first) return .{ .status = Status.invalid_parameter, .signer = earlySigner(c, msg, chain) };
     // A related request fails with its predecessor's status, except a CLOSE
     // of a handle that a later request failed on: it still closes, and
     // reports its own status, as Samba does. Linux's kernel client never
     // closes the handle again; macOS does only after a failed CLOSE.
-    if (related and chain.status != Status.success and (cmd != .close or chain.fid == null)) return .{ .status = chain.status };
-    if (requiredCharge(cmd, msg[hdr..]) > @max(wire.get16(msg, 6), 1)) return .{ .status = Status.invalid_parameter };
+    if (related and chain.status != Status.success and (cmd != .close or chain.fid == null))
+        return .{ .status = chain.status, .signer = earlySigner(c, msg, chain) };
+    if (requiredCharge(cmd, msg[hdr..]) > @max(wire.get16(msg, 6), 1))
+        return .{ .status = Status.invalid_parameter, .signer = earlySigner(c, msg, chain) };
+    // A copy request over one request's limit is left to files.zig, which
+    // answers it with the limits.
+    const copy = copyBytes(cmd, msg);
+    if (copy <= max_frame_copy) {
+        if (copy > chain.copy_left) return .{ .status = Status.insufficient_resources, .signer = earlySigner(c, msg, chain) };
+        chain.copy_left -= copy;
+    }
 
     switch (cmd) {
         .echo => {
@@ -1034,12 +1116,11 @@ fn cancel(c: *Conn, msg: []const u8, encrypted: bool) void {
         }
         if (named) |s| if (s.protect == .seal) return;
     }
-    const is_async = flags & proto.Flags.async_command != 0;
-    c.finishNotifies(.{ .cancel = .{
-        .is_async = is_async,
-        .id = if (is_async) wire.get64(msg, 32) else wire.get64(msg, 24),
-        .sealed = encrypted,
-    } }, Status.cancelled);
+    const id: Conn.CancelId = if (flags & proto.Flags.async_command != 0)
+        .{ .async_id = wire.get64(msg, 32) }
+    else
+        .{ .msg_id = wire.get64(msg, 24) };
+    c.finishNotifies(.{ .cancel = .{ .id = id, .sealed = encrypted } }, Status.cancelled);
 }
 
 /// LOGOFF: close the session's handles and trees, then forget it.
@@ -1576,6 +1657,239 @@ test "a plain CANCEL leaves a sealed notify alone" {
     wire.put64(&m, 40, 12345);
     cancel(t.conn, &m, false);
     try testing.expectEqual(@as(usize, 1), t.conn.notifies.items.len);
+}
+
+test "a CANCEL finds its notify by the kind of ID it names" {
+    var t: TestConn = undefined;
+    try t.init();
+    defer t.deinit();
+    const gpa = testing.allocator;
+    const s = try t.addSession();
+    s.protect = .sign;
+    s.signing_key = @splat(0x5A);
+    // Held for its interim, so a CANCEL only marks it. Its message ID is
+    // another's async ID, and the other way round.
+    const async_id = try t.conn.queueNotify(.{ .async_id = 0, .msg_id = 9, .session_id = 7, .tree_id = 3, .volatile_id = 1, .dir_path = try gpa.dupeSentinel(u8, "/srv/data", 0), .watch_tree = false, .protection = .{ .sign = s.signing_key } });
+    var m: [hdr + 4]u8 = @splat(0);
+    // An async CANCEL naming the message ID, and a synchronous one naming
+    // the async ID, match nothing.
+    testHeader(&m, .cancel, 0, 0, proto.Flags.async_command);
+    wire.put64(&m, 32, 9);
+    cancel(t.conn, &m, false);
+    testHeader(&m, .cancel, async_id, 0, 0);
+    cancel(t.conn, &m, false);
+    try testing.expectEqual(@as(?u32, null), t.conn.notifies.items[0].done);
+    // One flagged signed that doesn't verify is ignored.
+    testHeader(&m, .cancel, 0, 0, proto.Flags.async_command);
+    wire.put64(&m, 32, async_id);
+    wire.put64(&m, 40, 7);
+    signMessage(&m, @splat(0x5B));
+    cancel(t.conn, &m, false);
+    try testing.expectEqual(@as(?u32, null), t.conn.notifies.items[0].done);
+    // Unsigned, by its async ID, it ends it, though the session signs
+    // (MS-SMB2 3.3.5.16).
+    testHeader(&m, .cancel, 0, 0, proto.Flags.async_command);
+    wire.put64(&m, 32, async_id);
+    wire.put64(&m, 40, 7);
+    cancel(t.conn, &m, false);
+    try testing.expectEqual(@as(?u32, Status.cancelled), t.conn.notifies.items[0].done);
+}
+
+test "a signing session's early errors are signed" {
+    var t: TestConn = undefined;
+    try t.init();
+    defer t.deinit();
+    const s = try t.addSession();
+    s.protect = .sign;
+    s.signing_key = @splat(0x5A);
+    var out = Buf.init(testing.allocator);
+    defer out.deinit();
+    var m: [hdr + 4]u8 = @splat(0);
+    t.conn.credits.high = 8;
+    const Case = struct { flags: u32, charge: u16, status: u32 };
+    // A related first request, and too small a credit charge (a READ of
+    // 1 MiB charged one credit).
+    var read: [hdr + 49]u8 = @splat(0);
+    for ([_]Case{
+        .{ .flags = proto.Flags.related_operations, .charge = 0, .status = Status.invalid_parameter },
+        .{ .flags = 0, .charge = 1, .status = Status.invalid_parameter },
+    }, 0..) |cs, id| {
+        const req: []u8 = if (cs.charge == 0) &m else &read;
+        testHeader(req, if (cs.charge == 0) .echo else .read, id, 0, cs.flags);
+        wire.put64(req, 40, 7);
+        wire.put16(req, 6, cs.charge);
+        if (cs.charge != 0) wire.put32(req, hdr + 4, 1 << 20);
+        signMessage(req, s.signing_key);
+        out.clear();
+        _ = try processChain(t.conn, req, &out);
+        const o = out.items();
+        try testing.expectEqual(cs.status, statusAt(&out, 0));
+        try testing.expect(wire.get32(o, 16) & proto.Flags.signed != 0);
+        try testing.expectEqualSlices(u8, &crypto.cmacSigZeroed(&s.signing_key, o), o[48..64]);
+    }
+    // One that doesn't verify gets no signature.
+    testHeader(&m, .echo, 2, 0, proto.Flags.related_operations);
+    wire.put64(&m, 40, 7);
+    signMessage(&m, @splat(0x5B));
+    out.clear();
+    _ = try processChain(t.conn, &m, &out);
+    try testing.expect(wire.get32(out.items(), 16) & proto.Flags.signed == 0);
+}
+
+/// An FSCTL_SRV_COPYCHUNK_WRITE IOCTL asking to copy `chunks` of
+/// `chunk_len` bytes each.
+fn copyRequest(b: *Buf, chunks: u32, chunk_len: u32) !void {
+    try b.u16_(57);
+    try b.u16_(0);
+    try b.u32_(proto.Fsctl.srv_copychunk_write);
+    try b.bytes(&@as([16]u8, @splat(0xFF))); // FileId
+    try b.u32_(hdr + 56); // InputOffset
+    try b.u32_(32 + chunks * 24); // InputCount
+    try b.u32_(0);
+    try b.u32_(0);
+    try b.u32_(0);
+    try b.u32_(12); // MaxOutputResponse
+    try b.u32_(1); // FSCTL
+    try b.u32_(0);
+    try b.zeros(24); // SourceKey
+    try b.u32_(chunks);
+    try b.u32_(0);
+    for (0..chunks) |i| {
+        try b.u64_(i * chunk_len);
+        try b.u64_(i * chunk_len);
+        try b.u32_(chunk_len);
+        try b.u32_(0);
+    }
+}
+
+test "one frame's copy requests move at most one request's limit" {
+    var t: TestConn = undefined;
+    try t.init();
+    defer t.deinit();
+    _ = try t.addSession();
+    t.conn.credits.high = 8;
+    const gpa = testing.allocator;
+    var full: Buf = .init(gpa);
+    defer full.deinit();
+    try copyRequest(&full, 16, 1 << 20); // 16 MiB, the most one may ask
+    var small: Buf = .init(gpa);
+    defer small.deinit();
+    try copyRequest(&small, 1, 4096);
+    var f: Buf = .init(gpa);
+    defer f.deinit();
+    var last: ?usize = null;
+    try chainAppend(&f, &last, .ioctl, 0, full.items());
+    try chainAppend(&f, &last, .ioctl, 1, small.items());
+    // Unrelated, so the second runs whatever the first's status.
+    wire.put32(f.items(), last.? + 16, 0);
+    var out: Buf = .init(gpa);
+    defer out.deinit();
+    _ = try processChain(t.conn, f.items(), &out);
+    // The first reaches files.zig (no such handle); the second is over
+    // the frame's budget.
+    try testing.expectEqual(Status.file_closed, statusAt(&out, 0));
+    try testing.expectEqual(Status.insufficient_resources, statusAt(&out, wire.get32(out.items(), 20)));
+    // Next frame, the budget is whole again.
+    out.clear();
+    last = null;
+    f.clear();
+    try chainAppend(&f, &last, .ioctl, 2, small.items());
+    _ = try processChain(t.conn, f.items(), &out);
+    try testing.expectEqual(Status.file_closed, statusAt(&out, 0));
+}
+
+test "a large reply buffer is freed after its frame" {
+    var out = Buf.init(testing.allocator);
+    defer out.deinit();
+    try out.zeros(max_kept_reply + 1);
+    recycle(&out);
+    try testing.expectEqual(@as(usize, 0), out.list.capacity);
+    try out.zeros(4096);
+    recycle(&out);
+    try testing.expectEqual(@as(usize, 0), out.len());
+    try testing.expect(out.list.capacity >= 4096);
+}
+
+/// An allocator that fails only its `at`th allocation, and never grows in
+/// place, so every growth is an allocation that can fail.
+const FailOnce = struct {
+    child: Allocator,
+    at: usize,
+    n: usize = 0,
+    failed: bool = false,
+
+    fn allocator(f: *FailOnce) Allocator {
+        return .{ .ptr = f, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+    fn alloc(ctx: *anyopaque, len: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const f: *FailOnce = @ptrCast(@alignCast(ctx));
+        defer f.n += 1;
+        if (f.n == f.at) {
+            f.failed = true;
+            return null;
+        }
+        return f.child.rawAlloc(len, a, ra);
+    }
+    fn resize(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, new_len: usize, ra: usize) bool {
+        const f: *FailOnce = @ptrCast(@alignCast(ctx));
+        return new_len <= m.len and f.child.rawResize(m, a, new_len, ra);
+    }
+    fn remap(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
+        const f: *FailOnce = @ptrCast(@alignCast(ctx));
+        return if (new_len <= m.len) f.child.rawRemap(m, a, new_len, ra) else null;
+    }
+    fn free(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, ra: usize) void {
+        const f: *FailOnce = @ptrCast(@alignCast(ctx));
+        f.child.rawFree(m, a, ra);
+    }
+};
+
+test "a request that fails midway answers with just the error body" {
+    // Each allocation in turn fails, once, during a SESSION_SETUP whose
+    // challenge (long names) outgrows the buffer's first growth, so one
+    // failure comes after the body's start.
+    const gpa = testing.allocator;
+    var neg: [32]u8 = @splat(0);
+    @memcpy(neg[0..8], "NTLMSSP\x00");
+    wire.put32(&neg, 8, 1);
+    wire.put32(&neg, 12, ntlm.Flag.unicode | ntlm.Flag.ntlm | ntlm.Flag.extended_session_security);
+    var req: Buf = .init(gpa);
+    defer req.deinit();
+    try req.zeros(hdr);
+    testHeader(req.items(), .session_setup, 0, 0, 0);
+    try req.u16_(25);
+    try req.u8_(0);
+    try req.u8_(proto.SecurityMode.signing_enabled);
+    try req.u32_(0);
+    try req.u32_(0);
+    try req.u16_(hdr + 24);
+    try req.u16_(neg.len);
+    try req.u64_(0);
+    try req.bytes(&neg);
+
+    var errors: usize = 0;
+    var i: usize = 0;
+    while (true) : (i += 1) {
+        var t: TestConn = undefined;
+        try t.init();
+        defer t.deinit();
+        try t.srv.setConfig(.{ .server_name = "hal9000", .workgroup = "perihelion" });
+        var once: FailOnce = .{ .child = gpa, .at = i };
+        t.conn.gpa = once.allocator();
+        defer t.conn.gpa = gpa;
+        var out = Buf.init(gpa);
+        defer out.deinit();
+        const done = if (processChain(t.conn, req.items(), &out)) |_| true else |_| false;
+        if (!once.failed) break;
+        if (!done or statusAt(&out, 0) == Status.more_processing_required) continue;
+        // An error body: StructureSize 9, no context, no data.
+        const o = out.items();
+        try testing.expectEqual(@as(usize, hdr + 9), o.len);
+        try testing.expectEqual(@as(u16, 9), wire.get16(o, hdr));
+        try testing.expectEqual(@as(u32, 0), wire.get32(o, hdr + 4));
+        errors += 1;
+    }
+    try testing.expect(errors > 2);
 }
 
 test "pending notifies follow a renamed directory" {

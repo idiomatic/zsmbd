@@ -320,12 +320,16 @@ fn setupStep(c: *Conn, s: *Session, client_mode: u8, token: []const u8, out: *Bu
     }
 
     if (kind != 3) return logonFailure(c, null);
-    var res = ntlm.authenticate(&s.auth.?, nm, c, lookupNtHash) catch |e| switch (e) {
+    var lookup: Lookup = .{ .c = c };
+    defer std.crypto.secureZero(u8, &lookup.digest);
+    var res = ntlm.authenticate(&s.auth.?, nm, &lookup, lookupNtHash) catch |e| switch (e) {
         error.LogonFailure => {
-            // Slow guessing: this connection waits before it may try again
-            // (each guess needs a new session, so one connection's guesses
-            // queue behind each other).
-            c.srv.io.sleep(c.srv.logon_delay, .awake) catch {};
+            // Slow guessing: the answer waits, behind the client host's
+            // earlier failures on any connection (`Server.logonWait`), and
+            // each guess needs a new session, so a host gets one guess per
+            // `logon_delay`.
+            const io = c.srv.io;
+            io.sleep(c.srv.logonWait(c.host, std.Io.Clock.awake.now(io)), .awake) catch {};
             return logonFailure(c, nm);
         },
         error.Malformed => return logonFailure(c, nm),
@@ -358,7 +362,8 @@ fn setupStep(c: *Conn, s: *Session, client_mode: u8, token: []const u8, out: *Bu
         s.protect = if (encrypt) .seal else if (sign) .sign else .none;
         if (encrypt) flags |= proto.SessionFlags.encrypt_data;
     }
-    c.srv.admitSession(c.id, s.id, res.user, s.protect == .seal) catch |e| switch (e) {
+    const digest: [32]u8 = if (res.anonymous) @splat(0) else lookup.digest;
+    c.srv.admitSession(c.id, s.id, res.user, digest, s.protect == .seal) catch |e| switch (e) {
         // Turned on since `encrypt` was read.
         error.EncryptionRequired => {
             c.srv.log(c.id, .auth, "refused {s}: encryption is required", .{if (res.anonymous) "anonymous logon" else res.user});
@@ -395,13 +400,25 @@ fn logonFailure(c: *Conn, authenticate: ?[]const u8) SetupOutcome {
     return .{ .status = Status.logon_failure };
 }
 
+/// The lookup context of `ntlm.authenticate`.
+const Lookup = struct {
+    c: *Conn,
+    /// `Server.hashDigest` of the hash found, which the session keeps so
+    /// `reconcileUser` can see the password change.
+    digest: [32]u8 = @splat(0),
+};
+
 /// NT hash for SMB logins; admins and unknown users look alike.
-fn lookupNtHash(c: *Conn, name: []const u8) ntlm.LookupError![16]u8 {
-    const h = c.srv.host.ntHash(name) catch |e| {
+fn lookupNtHash(l: *Lookup, name: []const u8) ntlm.LookupError![16]u8 {
+    const c = l.c;
+    var h = c.srv.host.ntHash(name) catch |e| {
         c.srv.log(c.id, .auth, "user lookup failed: {s}", .{@errorName(e)});
         return error.NoSuchUser;
     };
-    return h orelse error.NoSuchUser;
+    defer if (h) |*x| std.crypto.secureZero(u8, x);
+    const nt = if (h) |*x| x else return error.NoSuchUser;
+    l.digest = c.srv.hashDigest(nt);
+    return nt.*;
 }
 
 // ---------------------------------------------------------------- TREE_CONNECT
@@ -938,6 +955,10 @@ test "SESSION_SETUP: NTLMv2 through SPNEGO, keys, MICs, and the signed response"
     try testing.expectEqualSlices(u8, &sk, &s.signing_key);
     try testing.expectEqualSlices(u8, &crypto.kdf(&key, "SMBC2SCipherKey\x00", &preauth), &s.dec_key);
     try testing.expectEqualSlices(u8, &crypto.kdf(&key, "SMBS2CCipherKey\x00", &preauth), &s.enc_key);
+    // The activity row keeps the digest of the hash it signed in with, so a
+    // password change can find it.
+    const row = t.srv.watch.items[0].row.session;
+    try testing.expectEqualSlices(u8, &t.srv.hashDigest(&t.host.users.items[0].nt), &row.digest);
 
     // A signed TREE_CONNECT on the new session succeeds; reauthentication
     // is refused.
@@ -1274,8 +1295,8 @@ test "a session is refused if encryption became required since its logon began" 
     try t.init();
     defer t.deinit();
     t.srv.cfg.encrypt = true;
-    try testing.expectError(error.EncryptionRequired, t.srv.admitSession(t.conn.id, 7, "hal", false));
-    try t.srv.admitSession(t.conn.id, 8, "hal", true);
+    try testing.expectError(error.EncryptionRequired, t.srv.admitSession(t.conn.id, 7, "hal", @splat(0), false));
+    try t.srv.admitSession(t.conn.id, 8, "hal", @splat(0), true);
     try testing.expectEqual(@as(usize, 1), t.srv.watch.items.len);
 }
 

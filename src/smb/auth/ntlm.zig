@@ -139,7 +139,8 @@ pub const AuthResult = struct {
     /// as used for the SPNEGO mechListMIC, with the keys of the direction
     /// the MIC travels.
     pub fn mic(r: *const AuthResult, dir: Direction, msg: []const u8) [16]u8 {
-        const sk = r.signKey(dir);
+        var sk = r.signKey(dir);
+        defer std.crypto.secureZero(u8, &sk);
         var h = HmacMd5.init(&sk);
         h.update(&.{ 0, 0, 0, 0 });
         h.update(msg);
@@ -149,7 +150,10 @@ pub const AuthResult = struct {
         wire.put32(&out, 0, 1);
         @memcpy(out[4..12], full[0..8]);
         if (r.flags & Flag.key_exch != 0) {
-            var rc = crypto.Rc4.init(&r.sealKey(dir));
+            var seal_key = r.sealKey(dir);
+            defer std.crypto.secureZero(u8, &seal_key);
+            var rc = crypto.Rc4.init(&seal_key);
+            defer std.crypto.secureZero(u8, std.mem.asBytes(&rc));
             rc.apply(out[4..12]);
         }
         wire.put32(&out, 12, 0);
@@ -296,11 +300,14 @@ pub fn authenticate(
         // exchanged a random one (MS-NLMP 3.2.5.1.2): then it must have
         // sent one, and it is used when signing or sealing was negotiated.
         var key = base;
+        // The result takes a copy.
+        defer std.crypto.secureZero(u8, &key);
         if (flags & Flag.key_exch != 0) {
             if (enc_key.len != 16) return error.Malformed;
             if (flags & (Flag.sign | Flag.seal) != 0) {
                 @memcpy(&key, enc_key);
                 var rc = crypto.Rc4.init(&base);
+                defer std.crypto.secureZero(u8, std.mem.asBytes(&rc));
                 rc.apply(&key);
             }
         }

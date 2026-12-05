@@ -73,14 +73,8 @@ pub const Spec = struct {
             for (s.logins.items) |x| if (std.ascii.eqlIgnoreCase(x.name, r.name)) return error.DuplicateLogin;
             const n = try s.gpa.dupe(u8, r.name);
             errdefer s.gpa.free(n);
-            try s.logins.append(s.gpa, .{ .name = n, .nt_hash = r.nt_hash });
+            try store.appendUserRec(s.gpa, &s.logins, .{ .name = n, .nt_hash = r.nt_hash });
         }
-    }
-
-    /// Hands every share and login to the store's ephemeral layer.
-    pub fn apply(s: *const Spec, db: *store.Db) !void {
-        for (s.shares.items) |x| try db.addEphemeralShare(x);
-        for (s.logins.items) |l| try db.addEphemeralUser(l.name, l.nt_hash);
     }
 };
 
@@ -134,22 +128,6 @@ test "logins from users-file text" {
     try testing.expectError(error.InvalidLogin, s.addText("stdin", "art:zz\n"));
     try testing.expectError(error.InvalidLogin, s.addText("stdin", "a@b:\n"));
     try testing.expectError(error.DuplicateLogin, s.addText("stdin", "HAL:\n"));
-}
-
-test "applied entries are listed and can't take a stored name" {
-    var db = try store.Db.memory(testing.allocator, testing.io);
-    defer db.close();
-    try db.putShare(.{ .name = "kept", .path = "/tmp" });
-    var s: Spec = .init(testing.allocator);
-    defer s.deinit();
-    try s.addShare("DOCS:/:ro");
-    try s.addText("stdin", "hal:" ++ hash_a ++ "\n");
-    try s.apply(&db);
-    try testing.expect((try db.ntHash("HAL")) != null);
-    var clash: Spec = .init(testing.allocator);
-    defer clash.deinit();
-    try clash.addShare("kept:/");
-    try testing.expectError(error.NameTaken, clash.apply(&db));
 }
 
 test "fuzz: ephemeral login and share specs" {
