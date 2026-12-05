@@ -239,7 +239,7 @@ current directory, and a name given twice is `DuplicateShare` or
 Only `serve` holds them; the console learns of them from `serve`
 (section 8).
 
-### Plain-text files: `textconf.zig`, `textusers.zig`
+### Plain-text files: [`textconf.zig`](src/store/textconf.zig), [`textusers.zig`](src/store/textusers.zig)
 
 Administrators can read, edit, diff, and version both. A missing file
 starts empty, and its directory is created. Keeping users apart lets
@@ -273,7 +273,7 @@ value fits on one line.
 
 ---
 
-## 5. Configuration and validation: `policy/auth.zig`
+## 5. Configuration and validation: [`policy/auth.zig`](src/policy/auth.zig)
 
 [auth.zig](src/policy/auth.zig) is the one place configuration input is
 checked, so the CLI and the web API apply identical rules; both report
@@ -303,7 +303,7 @@ errors with `auth.describe`.
 
 ---
 
-## 6. Shared server state: `smb/server.zig`
+## 6. Shared server state: [`smb/server.zig`](src/smb/server.zig)
 
 `server.Server` is the one object every SMB task and the host (in zsmbd,
 the control socket's hooks in [serve.zig](src/serve.zig)) can reach.
@@ -365,7 +365,7 @@ The `Io` must support concurrency (`std.Io.Threaded` does; its
 cancellation interrupts blocking calls with a signal), and group tasks get
 the `Io`'s stack size.
 
-### The C interface: `smbd_c.zig` and `include/smbd.h`
+### The C interface: [`smbd_c.zig`](src/smbd_c.zig) and [`include/smbd.h`](include/smbd.h)
 
 [src/smbd_c.zig](src/smbd_c.zig), the libraries' root, is a thin layer of
 `export` functions over `smbd.Server`, documented in the hand-written
@@ -408,7 +408,7 @@ executable specification.
 
 The interface is unstable before 1.0; `smbd_version` reports the release,
 and `smbd_hardware_aes` whether the build has hardware AES. The shared
-library carries the package version (for 0.2.1, `libsmbd.0.2.1.dylib` and
+library carries the package version (for 0.3.0, `libsmbd.0.3.0.dylib` and
 its links).
 
 ### Open-file nodes
@@ -480,7 +480,7 @@ little-endian output buffer with reserve-then-patch offsets, and UTF-8 ⇄
 UTF-16LE conversion that replaces invalid sequences with U+FFFD. Everything
 above the socket works in UTF-8.
 
-### 7.2 Connection handler (`conn.zig`)
+### 7.2 Connection handler ([`conn.zig`](src/smb/conn.zig))
 
 The handler owns one TCP connection from accept to close. Its data:
 
@@ -715,7 +715,7 @@ for read-only shares and `IPC$`; CREATE never grants more. Shares get
 `no_caching` flags (there are no oplocks) and `encrypt_data` when
 encryption is required.
 
-### 7.6 File operations: `files.zig`
+### 7.6 File operations: [`files.zig`](src/smb/files.zig)
 
 [files.zig](src/smb/files.zig) implements CREATE, CLOSE, FLUSH, READ,
 WRITE, LOCK, IOCTL, QUERY_DIRECTORY, CHANGE_NOTIFY, QUERY_INFO, and
@@ -808,7 +808,7 @@ Commands:
   included, gets `STATUS_NOT_SUPPORTED` or `STATUS_FS_DRIVER_REQUIRED` as
   clients expect.
 
-### 7.7 File system confinement: `vfs.zig`
+### 7.7 File system confinement: [`vfs.zig`](src/smb/vfs.zig)
 
 Mapping client paths to host paths is the most security-sensitive code,
 in two steps.
@@ -851,7 +851,7 @@ A known residual race: a local process could swap a directory for a
 symlink between resolution and open. zsmbd assumes hostile local users
 don't manipulate the directories it serves.
 
-### 7.8 Share browsing: `rpc.zig`
+### 7.8 Share browsing: [`rpc.zig`](src/smb/rpc.zig)
 
 Clients list shares by opening the pipe `srvsvc` on `IPC$` and speaking
 DCE/RPC. `rpc.Pipe` is a byte-stream state machine: WRITE (or the
@@ -869,7 +869,7 @@ pipes clients probe (`lsarpc`, `samr`, `wkssvc`) are refused at CREATE with
 
 ---
 
-## 8. Admin web server: `web/server.zig`
+## 8. Admin web server: [`web/server.zig`](src/web/server.zig)
 
 ### Serving
 
@@ -887,7 +887,7 @@ gets an arena freed when it ends. Bodies are capped at 64 KiB (a refused
 or unreadable body closes the connection rather than being read), and
 `Expect: 100-continue` is refused. The page is one HTML file embedded with
 `@embedFile`, served with a strict Content Security Policy (inline script
-and style only, same-origin `fetch`, no framing) and
+and style only, `data:` images, same-origin `fetch`, no framing) and
 `Referrer-Policy: no-referrer`.
 
 ### Security model
@@ -993,7 +993,7 @@ connections from `/api/activity`.
 `--users -`) can't be managed by the console for that part, since the
 console edits only files that `serve` doesn't read.
 
-### Control socket: `control/control.zig`
+### Control socket: [`control/control.zig`](src/control/control.zig)
 
 The CLI and `zsmbd web` can't touch a running server's connections, so
 after writing the files they tell `serve` over a Unix socket, and ask it
@@ -1002,8 +1002,8 @@ for what only it knows.
 - **Where.** `--socket PATH|none` if given, else `FILE.sock` beside
   `--config FILE`, else beside `--users FILE`; an in-memory store has none.
   Every process derives it from the same flags (`control.pathFor`). Over
-  100 bytes (the OS limit is 104 on macOS), `serve` warns and the others
-  are silent.
+  100 bytes (the OS limit is 104 on macOS), `serve` and `zsmbd web`
+  warn, and the CLI is silent.
 - **Who.** `serve` binds with umask 0177 and accepts only the same user or
   root, checked on every connection (`SO_PEERCRED` on Linux, `getpeereid`
   elsewhere); clients check the socket's owner the same way first. A
@@ -1038,7 +1038,7 @@ for what only it knows.
 - **CLI.** After `share`, `user`, and `set` it sends the matching line,
   printing only a count of dropped connections or a refusal.
 
-### Browser UI (`index.html`, partly written)
+### Browser UI ([`index.html`](src/web/index.html), partly written)
 
 A single page with no build step and no external assets. So far:
 - **Sign-in** from the link (the page takes the fragment's token, then

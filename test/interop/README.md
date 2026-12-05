@@ -34,7 +34,7 @@ zig build -Dtarget=aarch64-linux-musl \
   --prefix var/linux
 ```
 
-Then run `run.sh` with `var/linux/bin/zsmbd` in a container; nothing
+Then run [run.sh](run.sh) with `var/linux/bin/zsmbd` in a container; nothing
 compiles inside it, so 1 GB of memory is enough. A share on a
 bind-mounted APFS volume is case-insensitive, unlike CI's.
 

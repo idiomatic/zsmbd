@@ -174,7 +174,8 @@ zsmbd --config zsmbd.conf set encrypt yes
 ```
 
 Settings changed in the web console, or with `zsmbd set` while `serve`
-runs, apply at once; hand edits to them apply when `serve` restarts.
+runs, apply at once; hand edits to them apply when `serve` restarts or
+next reloads its settings.
 Anonymous clients can't sign, so a guest share admits them only when
 `signing_required` is `no`; otherwise they reach only `IPC$`, and zsmbd
 warns about each guest share.
