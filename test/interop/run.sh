@@ -178,17 +178,22 @@ parallel_sessions() { # COUNT [enc]
 parallel_100() { parallel_sessions 100; }
 parallel_20_encrypted() { parallel_sessions 20 enc; }
 
-# login TOKEN: the HTTP status of a console sign-in with TOKEN; a
-# session cookie, on success, goes in $W/cookies.
+# login TOKEN: the HTTP status of a console sign-in with TOKEN; the
+# session token it returns, on success, goes in $W/session.
 login() {
-    curl -s -o /dev/null -w '%{http_code}' -c "$W/cookies" -H 'X-Zsmbd: 1' \
+    code=$(curl -s -o "$W/login.json" -w '%{http_code}' -H 'X-Zsmbd: 1' \
         -H 'Content-Type: application/json' --data "{\"token\":\"$1\"}" \
-        http://127.0.0.1:8445/api/login
+        http://127.0.0.1:8445/api/login)
+    if [ "$code" = 200 ]; then
+        sed -n 's/.*"session":"\([0-9a-f]*\)".*/\1/p' "$W/login.json" >"$W/session"
+    fi
+    echo "$code"
 }
 
 # api METHOD PATH [BODY]: a signed-in console request.
 api() {
-    curl -s -b "$W/cookies" -H 'X-Zsmbd: 1' -H 'Content-Type: application/json' \
+    curl -s -H "Authorization: Bearer $(cat "$W/session")" -H 'X-Zsmbd: 1' \
+        -H 'Content-Type: application/json' \
         -X "$1" ${3:+--data "$3"} "http://127.0.0.1:8445$2"
 }
 

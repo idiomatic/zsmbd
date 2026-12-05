@@ -195,7 +195,7 @@ pub fn negotiate(c: *Conn, msg: []const u8, out: *Buf) !Outcome {
     const sha512 = offer.sha512 orelse return invalid;
     if (!sha512) return .{ .status = Status.no_preauth_integrity_hash_overlap };
 
-    const signing_required = c.srv.signingRequired();
+    const signing_required = c.srv.negotiateSigning(c);
     const ctx_count: u16 = 1 + @as(u16, @intFromBool(offer.encryption)) + @intFromBool(offer.signing);
     const ctx_pos = try negotiateBody(c, out, proto.Dialect.smb311, ctx_count, signing_required);
     try out.alignTo(8);
@@ -358,6 +358,14 @@ fn setupStep(c: *Conn, s: *Session, client_mode: u8, token: []const u8, out: *Bu
         s.protect = if (encrypt) .seal else if (sign) .sign else .none;
         if (encrypt) flags |= proto.SessionFlags.encrypt_data;
     }
+    c.srv.admitSession(c.id, s.id, res.user, s.protect == .seal) catch |e| switch (e) {
+        // Turned on since `encrypt` was read.
+        error.EncryptionRequired => {
+            c.srv.log(c.id, .auth, "refused {s}: encryption is required", .{if (res.anonymous) "anonymous logon" else res.user});
+            return .{ .status = Status.access_denied };
+        },
+        error.OutOfMemory => return error.OutOfMemory,
+    };
     const mic: ?[16]u8 = if (check_mic) res.mic(.server_to_client, s.mech_types) else null;
     const resp: []u8 = if (ct.spnego)
         try spnego.negTokenResp(gpa, .accept_completed, false, null, if (mic) |*m| m[0..] else null)
@@ -370,7 +378,6 @@ fn setupStep(c: *Conn, s: *Session, client_mode: u8, token: []const u8, out: *Bu
     s.auth.?.deinit();
     s.auth = null;
     s.state = .valid;
-    c.srv.watchSession(c.id, s.id, s.user);
     if (s.anonymous) {
         c.srv.log(c.id, .auth, "anonymous logon", .{});
         return .{ .status = Status.success };
@@ -424,9 +431,9 @@ fn ipcTarget(gpa: Allocator) !Target {
 /// Share `name` as session `s` may reach it, or the status that refuses it.
 fn shareTarget(c: *Conn, s: *const Session, name: []const u8) !union(enum) { ok: Target, refused: u32 } {
     const gpa = c.gpa;
-    // An anonymous session cannot sign, so with signing required it
-    // reaches only IPC$.
-    if (s.anonymous and c.neg.signing_required) return .{ .refused = Status.access_denied };
+    // An anonymous session cannot sign, so with signing required, as
+    // promised at NEGOTIATE or since, it reaches only IPC$.
+    if (s.anonymous and (c.neg.signing_required or c.srv.signingRequired())) return .{ .refused = Status.access_denied };
     const shares = try c.srv.host.listShares(gpa);
     defer host_mod.freeShares(gpa, shares);
     const sh = for (shares) |sh| {
@@ -1142,6 +1149,134 @@ test "TREE_CONNECT: shares, IPC$, read-only, and anonymous sessions" {
         _ = try run(&t, req, &out);
         try testing.expectEqual(cs.status, conn_mod.statusAt(&out, 0));
     }
+}
+
+test "requiring signing shuts guests out of connections that negotiated without it" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var t: TestConn = undefined;
+    try t.init();
+    defer t.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    try t.host.putShare(.{ .name = "pub", .path = dir, .read_only = true, .guest_ok = true });
+    // A real socket, so the drop can be seen.
+    const addr: std.Io.net.IpAddress = try .parse("127.0.0.1", 0);
+    var listener = try addr.listen(io, .{});
+    defer listener.deinit(io);
+    const client = try listener.socket.address.connect(io, .{ .mode = .stream });
+    defer client.close(io);
+    t.conn.stream = try listener.accept(io);
+    defer t.conn.stream.close(io);
+    try t.srv.conns.append(gpa, t.conn);
+    defer t.srv.removeConn(t.conn);
+    var out = Buf.init(gpa);
+    defer out.deinit();
+
+    // NEGOTIATE while signing is optional, then an anonymous logon.
+    t.conn.neg = .{};
+    const neg = try negotiateRequest(gpa, 0, &.{0x0311}, sha512_id, &.{}, &.{});
+    defer gpa.free(neg);
+    _ = try run(&t, neg, &out);
+    try testing.expectEqual(Status.success, conn_mod.statusAt(&out, 0));
+    try testing.expect(!t.conn.neg.signing_required);
+    t.conn.credits.high = 64;
+    try testing.expectEqual(Status.success, try logon(&t, 1, "", null, &out));
+    const sid = wire.get64(out.items(), 40);
+
+    // The setting tightens: the connection is stale, and dropped.
+    try t.srv.setConfig(.{ .server_name = "", .workgroup = "", .signing_required = true });
+    const stale = try t.srv.staleOnSettings(gpa, true, false);
+    defer gpa.free(stale);
+    try testing.expectEqualSlices(u64, &.{t.conn.id}, stale);
+    var rbuf: [1]u8 = undefined;
+    var r = client.reader(io, &rbuf);
+    try testing.expectError(error.EndOfStream, r.interface.takeByte());
+
+    // A request already in flight is refused a guest share all the same.
+    const req = try treeRequest(gpa, 3, "\\\\hal9000\\pub");
+    defer gpa.free(req);
+    wire.put64(req, 40, sid);
+    _ = try run(&t, req, &out);
+    try testing.expectEqual(Status.access_denied, conn_mod.statusAt(&out, 0));
+
+    // A setting that tightens reports running out of memory finding whom to
+    // drop: the name, the workgroup, then the list of connections.
+    try t.srv.setConfig(.{ .server_name = "", .workgroup = "", .signing_required = false });
+    var failing: std.testing.FailingAllocator = .init(gpa, .{ .fail_index = 2 });
+    t.srv.gpa = failing.allocator();
+    defer t.srv.gpa = gpa;
+    try testing.expectError(error.OutOfMemory, t.srv.setConfig(.{ .server_name = "hal9000", .signing_required = true }));
+}
+
+test "a client that only echoes is dropped at its sign-in deadline" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var th: host_mod.TestHost = .{ .gpa = gpa };
+    defer th.deinit();
+    var srv: @import("server.zig").Server = try .init(gpa, io, th.host(), .{ .server_name = "hal9000" });
+    defer srv.deinit();
+    // Each frame comes well within `io_timeout`; only the deadline drops it.
+    srv.signin_timeout = .{ .raw = .fromMilliseconds(300), .clock = .awake };
+    const addr: std.Io.net.IpAddress = try .parse("127.0.0.1", 0);
+    var listener = try addr.listen(io, .{});
+    defer listener.deinit(io);
+    const client = try listener.socket.address.connect(io, .{ .mode = .stream });
+    defer client.close(io);
+    const start: std.Io.Clock.Timestamp = .now(io, .awake);
+    try srv.adopt(try listener.accept(io));
+    defer {
+        srv.stop();
+        srv.wait() catch {};
+    }
+
+    var wbuf: [256]u8 = undefined;
+    var w = client.writer(io, &wbuf);
+    var rbuf: [1024]u8 = undefined;
+    var r = client.reader(io, &rbuf);
+    const T = struct {
+        fn send(wr: *std.Io.Writer, msg: []const u8) !void {
+            var len: [4]u8 = undefined;
+            std.mem.writeInt(u32, &len, @intCast(msg.len), .big);
+            try wr.writeAll(&len);
+            try wr.writeAll(msg);
+            try wr.flush();
+        }
+        fn recv(rd: *std.Io.Reader) !void {
+            const n = std.mem.readInt(u32, try rd.takeArray(4), .big);
+            try rd.discardAll(n);
+        }
+    };
+    const neg = try negotiateRequest(gpa, 0, &.{0x0311}, sha512_id, &.{}, &.{});
+    defer gpa.free(neg);
+    try T.send(&w.interface, neg);
+    try T.recv(&r.interface);
+    var echo: [hdr + 4]u8 = undefined;
+    var id: u64 = 1;
+    // Without a deadline the echoes would go on; give up after 5 s.
+    const dropped = while (id < 250) : (id += 1) {
+        conn_mod.testHeader(&echo, .echo, id, 0, 0);
+        wire.put16(&echo, hdr, 4);
+        wire.put16(&echo, hdr + 2, 0);
+        T.send(&w.interface, &echo) catch break true;
+        T.recv(&r.interface) catch break true;
+        try io.sleep(.fromMilliseconds(20), .awake);
+    } else false;
+    try testing.expect(dropped);
+    const took = start.untilNow(io).raw.toMilliseconds();
+    try testing.expect(took >= 250 and id > 3);
+}
+
+test "a session is refused if encryption became required since its logon began" {
+    var t: TestConn = undefined;
+    try t.init();
+    defer t.deinit();
+    t.srv.cfg.encrypt = true;
+    try testing.expectError(error.EncryptionRequired, t.srv.admitSession(t.conn.id, 7, "hal", false));
+    try t.srv.admitSession(t.conn.id, 8, "hal", true);
+    try testing.expectEqual(@as(usize, 1), t.srv.watch.items.len);
 }
 
 test "fuzz: NEGOTIATE, SESSION_SETUP, and TREE_CONNECT" {

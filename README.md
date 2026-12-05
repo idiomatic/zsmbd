@@ -175,7 +175,9 @@ zsmbd --config zsmbd.conf set encrypt yes
 
 Settings changed in the web console, or with `zsmbd set` while `serve`
 runs, apply at once; hand edits to them apply when `serve` restarts or
-next reloads its settings.
+next reloads its settings. Turning `signing_required` on drops the
+clients that connected while it was off, and turning `encrypt` on drops
+every client with a session; they reconnect under the new rules.
 Anonymous clients can't sign, so a guest share admits them only when
 `signing_required` is `no`; otherwise they reach only `IPC$`, and zsmbd
 warns about each guest share.
@@ -194,9 +196,12 @@ token and prints a link carrying it to stderr:
 
 The token is in the link's fragment, which the browser never sends to the
 server (the sign-in page also takes it pasted); the page trades it for a
-session cookie (good for 12 hours, extended on use) and removes it from
-the address bar. The token and its sessions end with the process, and
-nothing prints the link again: restart `zsmbd web` for a new one.
+session (good for 12 hours, extended on use) and removes it from the
+address bar. The session is no cookie: the page keeps it for its own tab
+(it survives a reload, and no other port on the host sees it) and sends it
+with each request, so a new tab signs in again with the link. The token
+and its sessions end with the process, and nothing prints the link again:
+restart `zsmbd web` for a new one.
 
 The console works like the CLI: it edits the files, then tells a running
 `serve` through its [control socket](#control-socket), which re-reads them

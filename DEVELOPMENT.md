@@ -33,54 +33,13 @@ accepted as a limit (noted where it applies, with why).
 
 From the 2026-12-04 code review, security audit, and documentation audit
 of `12a4687` (covering `facf08e..12a4687`), with the 2026-11-29 findings
-still open; most severe first. "Reproduced" means run (a scratch test or
-build); the rest were read from code.
+still open, less those fixed since (the High, and the security Mediums
+but `Node.path`); most severe first. Line numbers are as of `12a4687`.
+"Reproduced" means run (a scratch test or build); the rest were read
+from code.
 
 #### Security: SMB clients
 
-* **High.** No limit on opens per session or connection
-  ([files.zig:566](src/smb/files.zig:566) `createPipe`,
-  [files.zig:495](src/smb/files.zig:495) `register`). An anonymous
-  session (allowed unless `encrypt = yes`) opens `IPC$` pipes without
-  end, about 8,000 per 4 MiB frame, until memory runs out; a signed-in
-  user or guest does the same with files until descriptors run out and
-  `accept` fails for everyone. `closeEveryOpen` and
-  `closeSessionOpens` ([files.zig:655](src/smb/files.zig:655)) restart
-  the map iterator per close, so teardown is quadratic. Fix: cap opens
-  per session (Windows: 16,384) and pipes at a few, refusing with
-  `STATUS_INSUFFICIENT_RESOURCES`; close in one pass; a test and a
-  [SECURITY.md](SECURITY.md) row. (Reproduced: 20,000 pipe opens in 5
-  frames.)
-* **Medium.** Turning `signing_required` on leaves guests a way in.
-  `shareTarget` ([handshake.zig:429](src/smb/handshake.zig:429)) checks
-  only the rule promised at NEGOTIATE, and `staleOnSettings`
-  ([server.zig:278](src/smb/server.zig:278)) drops only connections
-  whose anonymous session already holds a share tree; on any other
-  connection negotiated before the change, a new anonymous session
-  reaches a `guest_ok` share unsigned, and new user sessions don't sign.
-  Breaks [AGENTS.md](AGENTS.md)'s guest rule. Fix: refuse when
-  `c.neg.signing_required or c.srv.signingRequired()`, and on
-  tightening drop connections whose NEGOTIATE didn't promise signing.
-  (Reproduced: TREE_CONNECT to the guest share returned success.)
-* **Medium.** Connections that never sign in can hold every slot: the
-  pre-sign-in timeout is per read ([conn.zig:632](src/smb/conn.zig:632)
-  `mayIdle`, [timed.zig:45](src/shared/timed.zig:45)), so an ECHO every
-  59 s, or a byte of a frame, keeps one forever; 4 IPv4 addresses (256
-  each) or one IPv6 host fill all 1,024. The comment at
-  [conn.zig:627](src/smb/conn.zig:627) and [SECURITY.md](SECURITY.md)
-  row 1 overstate the guard. Fix: a deadline from accept (say 60 s) to
-  reach a keyed session or a guest tree; count IPv6 per /64; correct
-  both texts.
-* **Medium.** Byte-range locks are unbounded and need no access
-  ([files.zig:808](src/smb/files.zig:808) `lock`,
-  [files.zig:256](src/smb/files.zig:256) `lockConflict`): one LOCK
-  carries about 174,000 elements, each checked against every lock, and
-  every READ, WRITE, and copy chunk scans the list, all under the
-  server lock, so one user stalls every client; an open with only
-  `FILE_READ_ATTRIBUTES` (a read-only guest) can lock a file exclusively
-  and block other shares' I/O to it. Fix: cap locks per open and node
-  (say 4,096) and elements per request; require read or write data
-  access, as NTFS does. (Reproduced: 100,000 locks from 100 requests.)
 * **Low–medium.** `Node.path` is the last opener's path
   ([server.zig](src/smb/server.zig) `getNode`), used by
   delete-on-close, rename, `setTimesPath`, `chmodPath`, and
@@ -103,12 +62,6 @@ build); the rest were read from code.
   protected. MS-SMB2 3.3.5.2.4 fails unsigned requests on a signing
   session. An on-path attacker only forces a re-list. Fix: carry whether
   the CANCEL verified a signature, and skip `.sign` notifies without it.
-* **Low.** `setConfig` swallows `staleOnSettings`'s out-of-memory
-  ([server.zig:269](src/smb/server.zig:269)), leaving sessions the
-  tightening should drop; and a SESSION_SETUP that read
-  `encryptRequired()` before the change but registers after the scan
-  keeps `protect != .seal`. Return the error; re-check after
-  `watchSession`.
 * **Info.** Some error responses on a signing session go out unsigned
   (a related first request, an inherited failure, a too-small credit
   charge: [conn.zig:892](src/smb/conn.zig:892)); MS-SMB2 3.3.4.1.1 wants
@@ -129,22 +82,6 @@ build); the rest were read from code.
 
 #### Security: local and web
 
-* **Medium.** The control socket's 2 s timeouts use `setsockopt`
-  outside `std.Io` ([control.zig:261](src/control/control.zig:261)
-  `setTimeouts`); when one fires, Zig treats `EAGAIN` as a programmer
-  bug, so in a Debug build (the default, and CI's interop builds) a
-  same-user process that connects and stays silent kills `serve`, and a
-  slow `serve` kills a Debug CLI or `zsmbd web`. ReleaseSafe answers an
-  error. Fix: read and write through `timed.Reader` and `timed.Writer`,
-  as the console does. (Reproduced: `serve` exited 134.)
-* **Medium.** The session cookie reaches other ports: cookies and
-  SameSite ignore the port, so the admin's browser sends
-  `zsmbd_session` to any other server on `localhost`, whose owner can
-  replay it for 12 hours (root-equivalent when `serve` runs as root)
-  ([server.zig:348](src/web/server.zig:348)). Fix: keep the session
-  secret in port-isolated `sessionStorage` and send it in a header
-  (which also makes `X-Zsmbd` redundant), or require that header
-  alongside the cookie. (Inferred; not tried in a browser.)
 * **Low.** `serve` keeps root after binding port 445
   ([serve.zig:45](src/serve.zig:45)): SMB parsing runs as root, users'
   file access is root's inside a share, a share may be `/`, and the
@@ -357,10 +294,6 @@ build); the rest were read from code.
 
 #### Docs
 
-* **Low.** [libsmbd's guide](src/smb/README.md) and
-  [smbd.h](include/smbd.h) don't say that turning `signing_required` or
-  `encrypt` on drops clients, that `reconcileShare` and
-  `reconcileUser` can fail, or (smbd.h) the 256-per-address limit.
 
 #### Design
 
@@ -379,11 +312,11 @@ build); the rest were read from code.
   picks which ID to compare ([conn.zig:330](src/smb/conn.zig:330)).
 * **Waiting outside `std.Io`:** all file I/O in
   [vfs.zig](src/smb/vfs.zig) (no cancellation; only opens, reads, and
-  writes retry on `EINTR`); the control socket's timeouts (above).
-* **Timeouts are per operation** ([timed.zig](src/shared/timed.zig)): a
-  peer taking a few bytes every 59 s holds its connection, and its own
-  `write_mutex`, for good. Bounded per address; record a `Limit:` or add
-  per-frame deadlines.
+  writes retry on `EINTR`).
+* **Timeouts are per operation** ([timed.zig](src/shared/timed.zig)) once
+  a connection has signed in: a peer taking a few bytes every 59 s holds
+  its connection, and its own `write_mutex`, for good. Bounded per
+  address; record a `Limit:` or add per-frame deadlines.
 * **CI:** documentation-only pushes run every job; skip them, never for
   tags ([ci.yml:10](.github/workflows/ci.yml:10)).
 * Case folding is ASCII only (`é` and `É` differ).

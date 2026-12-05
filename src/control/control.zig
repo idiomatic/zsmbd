@@ -27,6 +27,7 @@ const Io = std.Io;
 const net = Io.net;
 const Allocator = std.mem.Allocator;
 const store = @import("../store/store.zig");
+const timed = @import("../shared/timed.zig");
 const Share = store.Share;
 const User = store.User;
 
@@ -257,12 +258,11 @@ fn peerUid(fd: std.posix.fd_t) ?u32 {
     }
 }
 
-/// A silent peer can't hold the server or the CLI for long.
-fn setTimeouts(fd: std.posix.fd_t) void {
-    const tv: std.c.timeval = .{ .sec = 2, .usec = 0 };
-    _ = std.c.setsockopt(fd, std.c.SOL.SOCKET, std.c.SO.RCVTIMEO, &tv, @sizeOf(std.c.timeval));
-    _ = std.c.setsockopt(fd, std.c.SOL.SOCKET, std.c.SO.SNDTIMEO, &tv, @sizeOf(std.c.timeval));
-}
+/// Every read and write on a control connection, at both ends, gives up
+/// after this: the server answers one connection at a time, so a silent
+/// peer mustn't hold it (or the CLI, or the console) for long, and a
+/// request takes milliseconds.
+pub const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } };
 
 pub const Listener = struct {
     gpa: Allocator,
@@ -333,9 +333,9 @@ fn serveOne(l: *Listener, stream: net.Stream) void {
     const fd = stream.socket.handle;
     const uid = peerUid(fd) orelse return;
     if (uid != 0 and uid != std.c.geteuid()) return;
-    setTimeouts(fd);
     var rbuf: [max_line + 1]u8 = undefined;
-    var r = stream.reader(l.io, &rbuf);
+    var r: timed.Reader = .init(stream, l.io, &rbuf);
+    r.timeout = timeout;
     const reply: Reply = if (r.interface.takeDelimiter('\n')) |maybe|
         (if (maybe) |line| handle(l.hooks, l.gpa, line) else Reply{ .err = "empty request" })
     else |_|
@@ -343,7 +343,7 @@ fn serveOne(l: *Listener, stream: net.Stream) void {
     defer if (reply == .lines) l.gpa.free(reply.lines);
     var out: [reply_max + 8]u8 = undefined;
     var wbuf: [reply_max + 8]u8 = undefined;
-    var w = stream.writer(l.io, &wbuf);
+    var w: timed.Writer = .init(stream, l.io, &wbuf, timeout);
     w.interface.writeAll(formatReply(&out, reply)) catch return;
     if (reply == .lines) w.interface.writeAll(reply.lines) catch return;
     w.interface.flush() catch {};
@@ -393,14 +393,13 @@ fn dial(io: Io, path: []const u8) Dial {
         stream.close(io);
         return .foreign;
     }
-    setTimeouts(stream.socket.handle);
     return .{ .stream = stream };
 }
 
 /// Sends one request line.
 fn send(io: Io, stream: net.Stream, line: []const u8) error{WriteFailed}!void {
     var wbuf: [max_line + 2]u8 = undefined;
-    var w = stream.writer(io, &wbuf);
+    var w: timed.Writer = .init(stream, io, &wbuf, timeout);
     try w.interface.print("{s}\n", .{line});
     try w.interface.flush();
 }
@@ -418,7 +417,8 @@ pub fn notify(io: Io, path: []const u8, line: []const u8, buf: []u8) Result {
     defer stream.close(io);
     send(io, stream, line) catch return .{ .failed = "could not send" };
     var rbuf: [reply_max + 8]u8 = undefined;
-    var r = stream.reader(io, &rbuf);
+    var r: timed.Reader = .init(stream, io, &rbuf);
+    r.timeout = timeout;
     const got = r.interface.takeDelimiter('\n') catch return .{ .failed = "no reply (timed out?)" };
     const reply = parseReply(got orelse return .{ .failed = "no reply" }) orelse return .{ .failed = "unreadable reply" };
     return switch (reply) {
@@ -451,7 +451,8 @@ pub fn fetchList(io: Io, gpa: Allocator, path: []const u8, what: List, buf: []u8
     var req: [32]u8 = undefined;
     send(io, stream, std.fmt.bufPrint(&req, "list {t}", .{what}) catch unreachable) catch return .{ .failed = "could not send" };
     var rbuf: [reply_max + 8]u8 = undefined;
-    var r = stream.reader(io, &rbuf);
+    var r: timed.Reader = .init(stream, io, &rbuf);
+    r.timeout = timeout;
     const head = (r.interface.takeDelimiter('\n') catch return .{ .failed = "no reply (timed out?)" }) orelse return .{ .failed = "no reply" };
     const count = parseListHead(head) orelse {
         if (parseReply(head)) |reply| if (reply == .err) return .{ .failed = keep(buf, reply.err) };
@@ -642,6 +643,52 @@ test "a client reaches a listening server; stale sockets are replaced" {
 
     // A second server on a live socket refuses to start.
     try testing.expectError(error.AddressInUse, Listener.start(testing.allocator, testing.io, path, c.hooks()));
+}
+
+test "a silent client times out, and the server goes on serving" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try tmpSocket(&tmp, &pbuf);
+    if (path.len > max_path) return error.SkipZigTest;
+    var c: Count = .{};
+    const l = try Listener.start(testing.allocator, testing.io, path, c.hooks());
+    defer l.stop();
+
+    // Connects, sends nothing, and waits for the server to give up.
+    const silent = try (try net.UnixAddress.init(path)).connect(testing.io);
+    defer silent.close(testing.io);
+    var buf: [64]u8 = undefined;
+    var r = silent.reader(testing.io, &buf);
+    const got = try r.interface.allocRemaining(testing.allocator, .limited(64));
+    defer testing.allocator.free(got);
+    try testing.expectEqualStrings("err bad request\n", got);
+
+    var nb: [reply_max]u8 = undefined;
+    try testing.expectEqual(@as(usize, 0), notify(testing.io, path, "settings", &nb).done);
+    try testing.expectEqual(@as(usize, 1), c.reloads);
+}
+
+test "a client gives up on a server that never answers" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try tmpSocket(&tmp, &pbuf);
+    if (path.len > max_path) return error.SkipZigTest;
+    // A server of this user's that accepts and stays silent.
+    var server = try (try net.UnixAddress.init(path)).listen(testing.io, .{});
+    defer server.deinit(testing.io);
+
+    var nb: [reply_max]u8 = undefined;
+    var told = try testing.io.concurrent(notify, .{ testing.io, path, "settings", &nb });
+    const held = try server.accept(testing.io);
+    defer held.close(testing.io);
+    try testing.expectEqualStrings("no reply (timed out?)", told.await(testing.io).failed);
+
+    var asked = try testing.io.concurrent(fetchList, .{ testing.io, testing.allocator, path, List.users, &nb });
+    const held2 = try server.accept(testing.io);
+    defer held2.close(testing.io);
+    try testing.expectEqualStrings("no reply (timed out?)", asked.await(testing.io).failed);
 }
 
 test "share and user lines round trip" {

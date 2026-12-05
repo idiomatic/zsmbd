@@ -61,17 +61,24 @@ task in the server's `Io.Group`.
   yet; it must not move once started.
 - `start(&listener)` accepts clients until `stop`; `adopt(stream)` serves
   one the host accepted, which stays the host's on error (`Stopped`,
-  `TooManyConnections`: 1024 in all, 256 per address).
+  `TooManyConnections`: 1,024 in all, 256 per host, an IPv4 address or an
+  IPv6 /64).
 - `stop()` refuses new clients, drops every client, and returns once their
   tasks end. Call it once, never from a `Host` function. `wait()` blocks
   until `stop` has finished; `deinit()` frees the server.
 - `setConfig(config)` replaces the settings: `server_name`, `workgroup`,
   `signing_required` (default true), and `encrypt` (default false). A
-  session keeps the signing rule it negotiated.
+  session keeps the signing rule it negotiated, but turning
+  `signing_required` on drops every client whose NEGOTIATE didn't require
+  signing, and turning `encrypt` on drops every client with a session.
+  `OutOfMemory` may come after the settings applied, if finding those
+  clients ran out of memory.
 - `reconcileShare(name, kick)` and `reconcileUser(name)`, called after a
   share or user changes, drop the clients whose access tightened and return
   how many. `kick` (`smbd.Kick`: `.none`, `.writable`, or `.guests`) also
-  drops those still on stricter rules after a relaxing change.
+  drops those still on stricter rules after a relaxing change. Both fail
+  with the host's error (`listShares` or `ntHash`) or `OutOfMemory`,
+  dropping no one.
 - `kick(conn_id)` drops one client.
 - `writeActivity(gpa, writer)` writes the JSON activity view: connections,
   sessions, trees, the last 512 events, and counters; `stats` holds the
@@ -139,6 +146,25 @@ Release archives name the CPUs above (`apple_m1` and
 `x86_64_v3+aes+pclmul` on macOS).
 
 ## Limits
+
+A client must sign in (or reach a guest share) within 60 s of connecting,
+or it is dropped. Past these limits a request gets
+`STATUS_INSUFFICIENT_RESOURCES`:
+
+| What | Limit |
+|---|---|
+| File and directory opens per connection | soft RLIMIT_NOFILE ÷ 4, from 16 to 16,384 |
+| File and directory opens in all | max(soft limit − 1,088, soft limit ÷ 4) |
+| Pipe opens per connection | 16 |
+| Lock elements per LOCK request | 64 |
+| Locks per open | 1,024 |
+| Locks per file | 4,096 |
+
+libsmbd reads the soft RLIMIT_NOFILE at the first file open and never
+changes it, so a host raises it first (zsmbd's `serve` raises it to the
+hard limit), on macOS no higher than `kern.maxfilesperproc`. The 1,088
+leaves a descriptor for each of 1,024 connections and 64 for the
+listeners, the host, and brief opens.
 
 Only POSIX directories on Linux and macOS can be served; there is no
 pluggable file system. Not supported: Kerberos, SMB before 3.1.1, oplocks

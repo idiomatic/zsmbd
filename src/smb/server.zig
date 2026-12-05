@@ -124,12 +124,74 @@ const Watch = struct {
     }
 };
 
-/// Whether two peers are the same host (the port aside).
+/// What `max_host_connections` counts a peer as: an IPv4 address (an
+/// IPv4-mapped IPv6 one included), or an IPv6 /64, since one host is
+/// usually given a whole /64 and can pick any address in it.
+/// The process's soft descriptor limit (RLIMIT_NOFILE), or 1,024, Linux's
+/// usual one, when it can't be read. libsmbd only reads it; raising it is
+/// the embedder's call.
+pub fn descriptorLimit() u64 {
+    return if (std.posix.getrlimit(.NOFILE)) |r| r.cur else |_| 1024;
+}
+
+/// Descriptors kept from file opens beyond each connection's socket: the
+/// listeners, the host's (a control socket and its clients, its files and
+/// log), and those a CREATE, a listing, or a copy takes for a moment.
+pub const descriptor_reserve = 64;
+
+/// File and directory opens every connection together may hold under a
+/// descriptor limit of `nofile` with up to `conns` connections: what a
+/// socket per connection and `descriptor_reserve` leave, so `accept`
+/// still works for everyone; yet a quarter at least, for a limit too low
+/// for that many sockets anyway.
+pub fn fileLimitFor(nofile: u64, conns: usize) usize {
+    const n: usize = @intCast(@min(nofile, std.math.maxInt(usize)));
+    return @max(n -| (conns + descriptor_reserve), n / 4);
+}
+
+const HostKey = union(enum) {
+    ip4: [4]u8,
+    ip6: [8]u8,
+
+    fn of(a: Io.net.IpAddress) HostKey {
+        return switch (a) {
+            .ip4 => |x| .{ .ip4 = x.bytes },
+            .ip6 => |x| if (std.mem.eql(u8, x.bytes[0..12], &ip4_mapped))
+                .{ .ip4 = x.bytes[12..16].* }
+            else
+                .{ .ip6 = x.bytes[0..8].* },
+        };
+    }
+
+    /// The prefix of an IPv4-mapped IPv6 address, ::ffff:0:0/96.
+    const ip4_mapped: [12]u8 = @as([10]u8, @splat(0)) ++ [_]u8{ 0xff, 0xff };
+
+    fn eql(a: HostKey, b: HostKey) bool {
+        return switch (a) {
+            .ip4 => |x| b == .ip4 and std.mem.eql(u8, &x, &b.ip4),
+            .ip6 => |x| b == .ip6 and std.mem.eql(u8, &x, &b.ip6),
+        };
+    }
+};
+
+/// Whether two peers count as the same host (the port aside).
 fn sameHost(a: Io.net.IpAddress, b: Io.net.IpAddress) bool {
-    return switch (a) {
-        .ip4 => |x| b == .ip4 and std.mem.eql(u8, &x.bytes, &b.ip4.bytes),
-        .ip6 => |x| b == .ip6 and std.mem.eql(u8, &x.bytes, &b.ip6.bytes),
+    return HostKey.of(a).eql(.of(b));
+}
+
+test "peers count per IPv4 address and per IPv6 /64" {
+    const P = struct {
+        fn ip(s: []const u8) !Io.net.IpAddress {
+            return Io.net.IpAddress.parse(s, 445);
+        }
     };
+    try testing.expect(sameHost(try P.ip("192.0.2.1"), try .parse("192.0.2.1", 50000)));
+    try testing.expect(!sameHost(try P.ip("192.0.2.1"), try P.ip("192.0.2.2")));
+    try testing.expect(sameHost(try P.ip("2001:db8:1:2::1"), try P.ip("2001:db8:1:2:ffff:1:2:3")));
+    try testing.expect(!sameHost(try P.ip("2001:db8:1:2::1"), try P.ip("2001:db8:1:3::1")));
+    try testing.expect(sameHost(try P.ip("::ffff:192.0.2.1"), try P.ip("192.0.2.1")));
+    try testing.expect(!sameHost(try P.ip("::ffff:192.0.2.1"), try P.ip("::ffff:192.0.2.2")));
+    try testing.expect(!sameHost(try P.ip("::1"), try P.ip("127.0.0.1")));
 }
 
 /// `s` made safe to log: client-chosen names (user, workstation) could hold
@@ -198,11 +260,20 @@ pub const Server = struct {
     /// before its answer (shortened by tests).
     logon_delay: Io.Duration = .fromMilliseconds(500),
     /// How long a client may take to send a frame's rest once its length
-    /// came, to send anything at all before it has signed in, and to take a
-    /// write (shortened by tests).
-    io_timeout: Io.Clock.Duration = .{ .raw = .fromSeconds(60), .clock = .awake },
+    /// came, to send a frame at all after logging off its last session, and
+    /// to take a write (shortened by tests).
+    io_timeout: Io.Clock.Duration = default_timeout,
+    /// How long a client has from accept to sign in or reach a guest share,
+    /// whatever it sends meanwhile (shortened by tests).
+    signin_timeout: Io.Clock.Duration = default_timeout,
     conns: std.ArrayList(*Conn) = .empty,
     nodes: std.AutoHashMapUnmanaged(NodeKey, *Node) = .empty,
+    /// File and directory opens of every connection, those being made
+    /// included (`takeFile`).
+    files: usize = 0,
+    /// How many `files` may be: null until the first file open, which
+    /// reads RLIMIT_NOFILE (`fileLimitFor`); lowered by tests.
+    file_limit: ?usize = null,
     events: [512]Event = undefined,
     event_head: usize = 0,
     event_count: usize = 0,
@@ -251,43 +322,94 @@ pub const Server = struct {
         srv.mutex.unlock(srv.io);
     }
 
+    /// Count a file or directory open about to take a descriptor; false
+    /// when every connection's together are at the limit. The open gives
+    /// it back on close; one never made, with `putFile`.
+    pub fn takeFile(srv: *Server) bool {
+        srv.lock();
+        defer srv.unlock();
+        const limit = srv.file_limit orelse fileLimitFor(descriptorLimit(), srv.conn_limit);
+        srv.file_limit = limit;
+        if (srv.files >= limit) return false;
+        srv.files += 1;
+        return true;
+    }
+
+    /// Give back a `takeFile` whose open was never made.
+    pub fn putFile(srv: *Server) void {
+        srv.lock();
+        defer srv.unlock();
+        srv.files -= 1;
+    }
+
     /// Replaces the settings. NEGOTIATE uses them from then on; a session
-    /// keeps the signing rule its NEGOTIATE promised.
+    /// keeps the signing rule its NEGOTIATE promised. Fails only if memory
+    /// runs out finding the connections a tightened setting shuts out; the
+    /// settings apply even so.
     pub fn setConfig(srv: *Server, cfg: Config) Allocator.Error!void {
         const name = try srv.gpa.dupe(u8, cfg.server_name);
-        errdefer srv.gpa.free(name);
         for (name) |*ch| ch.* = std.ascii.toUpper(ch.*);
-        const wg = try srv.gpa.dupe(u8, cfg.workgroup);
+        // No errdefer: once swapped in, `name` belongs to `srv.cfg`.
+        const wg = srv.gpa.dupe(u8, cfg.workgroup) catch |e| {
+            srv.gpa.free(name);
+            return e;
+        };
         srv.lock();
         const old = srv.cfg;
         srv.cfg = .{ .server_name = name, .workgroup = wg, .signing_required = cfg.signing_required, .encrypt = cfg.encrypt };
         srv.unlock();
         defer old.free(srv.gpa);
         // A tightened setting shuts out clients that met the old one, so
-        // they reconnect under the new: guests on shares once signing is
-        // required, and every signed-in client once encryption is.
-        const ids = srv.staleOnSettings(srv.gpa, !old.signing_required and cfg.signing_required, !old.encrypt and cfg.encrypt) catch return;
+        // they reconnect under the new: every client whose NEGOTIATE didn't
+        // require signing once it is required (its guests could reach
+        // shares, its users don't sign), and every signed-in client once
+        // encryption is.
+        const ids = try srv.staleOnSettings(srv.gpa, !old.signing_required and cfg.signing_required, !old.encrypt and cfg.encrypt);
         defer srv.gpa.free(ids);
         const n = srv.kickAll(ids);
         if (n > 0) srv.log(0, .smb, "settings tightened: {d} connection(s) dropped", .{n});
     }
 
     /// Connections a tightened setting shuts out: with `signing`, those
-    /// whose anonymous session reached a share; with `encryption`, every one
+    /// whose NEGOTIATE didn't require signing; with `encryption`, every one
     /// with a session. Caller frees the slice.
-    pub fn staleOnSettings(srv: *Server, gpa: Allocator, signing: bool, encryption: bool) ![]u64 {
+    pub fn staleOnSettings(srv: *Server, gpa: Allocator, signing: bool, encryption: bool) Allocator.Error![]u64 {
         srv.lock();
         defer srv.unlock();
         var ids: std.ArrayList(u64) = .empty;
         errdefer ids.deinit(gpa);
-        for (srv.watch.items) |w| {
-            const stale = switch (w.row) {
-                .session => encryption,
-                .tree => |t| signing and !std.ascii.eqlIgnoreCase(t.share, "IPC$") and srv.sessionIsAnonymous(w.conn_id, w.session_id),
-            };
-            if (stale and std.mem.indexOfScalar(u64, ids.items, w.conn_id) == null) try ids.append(gpa, w.conn_id);
-        }
+        if (signing) for (srv.conns.items) |c| {
+            if (c.signing_optional) try ids.append(gpa, c.id);
+        };
+        if (encryption) for (srv.watch.items) |w| {
+            if (w.row == .session and std.mem.indexOfScalar(u64, ids.items, w.conn_id) == null) try ids.append(gpa, w.conn_id);
+        };
         return ids.toOwnedSlice(gpa);
+    }
+
+    /// The signing rule a NEGOTIATE on `c` promises, now: read and recorded
+    /// on `c` under one lock, so a `setConfig` requiring signing either
+    /// comes first or finds `c` to drop.
+    pub fn negotiateSigning(srv: *Server, c: *Conn) bool {
+        srv.lock();
+        defer srv.unlock();
+        c.signing_optional = !srv.cfg.signing_required;
+        return srv.cfg.signing_required;
+    }
+
+    /// Records session `session_id` that just signed in (`user` empty for
+    /// anonymous), sealed or not: refused if encryption became required
+    /// since that was decided, as checking and recording under one lock
+    /// means a `setConfig` requiring it either comes first or finds the
+    /// session to drop.
+    pub fn admitSession(srv: *Server, conn_id: u64, session_id: u64, user: []const u8, sealed: bool) error{ OutOfMemory, EncryptionRequired }!void {
+        const u = try srv.gpa.dupe(u8, user);
+        const w: Watch = .{ .conn_id = conn_id, .session_id = session_id, .since_ms = srv.nowMs(), .row = .{ .session = .{ .user = u } } };
+        errdefer w.free(srv.gpa);
+        srv.lock();
+        defer srv.unlock();
+        if (srv.cfg.encrypt and !sealed) return error.EncryptionRequired;
+        try srv.watch.append(srv.gpa, w);
     }
 
     /// Copy of the current configuration; caller frees with Config.free.
@@ -342,12 +464,18 @@ pub const Server = struct {
         try srv.group.concurrent(srv.io, acceptLoop, .{ srv, listener });
     }
 
+    /// `io_timeout` and `signin_timeout`: a minute is ample for a client on
+    /// a slow link to send a frame or sign in, yet frees a stuck slot soon.
+    /// A client whose user takes longer at a password prompt reconnects.
+    pub const default_timeout: Io.Clock.Duration = .{ .raw = .fromSeconds(60), .clock = .awake };
+
     const accept_backoff_ms = 100;
     /// Each connection is a task with its own buffers, so their number is
     /// capped; a client past it is refused at once.
     pub const max_connections = 1024;
-    /// Connections from one address, so one host can't take them all. A
-    /// client uses one or two; NAT or a VM host can put many behind one.
+    /// Connections from one host (`HostKey`: an IPv4 address or an IPv6
+    /// /64), so one host can't take them all. A client uses one or two; NAT
+    /// or a VM host can put many behind one.
     pub const max_host_connections = 256;
 
     fn acceptLoop(srv: *Server, listener: *Io.net.Server) void {
@@ -385,6 +513,7 @@ pub const Server = struct {
         const c = try srv.gpa.create(Conn);
         c.* = .{ .gpa = srv.gpa, .srv = srv, .id = srv.newId(), .stream = stream };
         c.connected_ms = srv.nowMs();
+        c.signin_deadline = .fromNow(srv.io, srv.signin_timeout);
         const peer = std.fmt.bufPrint(&c.peer, "{f}", .{stream.socket.address}) catch c.peer[0..0];
         c.peer_len = @intCast(peer.len);
         errdefer srv.gpa.destroy(c);
@@ -434,13 +563,6 @@ pub const Server = struct {
     }
 
     // ------------------------------------------------------------ activity view
-
-    /// Records a signed-in session (`user` empty for anonymous). Best effort:
-    /// the view is for the admin console only.
-    pub fn watchSession(srv: *Server, conn_id: u64, session_id: u64, user: []const u8) void {
-        const u = srv.gpa.dupe(u8, user) catch return;
-        srv.addWatch(conn_id, session_id, .{ .session = .{ .user = u } });
-    }
 
     pub fn watchTree(srv: *Server, conn_id: u64, session_id: u64, tree_id: u32, share: []const u8, path: []const u8, read_only: bool) void {
         const s = srv.gpa.dupe(u8, share) catch return;
@@ -834,6 +956,7 @@ test "a client that never signs in is dropped after the timeout" {
     var srv: Server = try .init(gpa, io, th.host(), .{ .server_name = "hal9000" });
     defer srv.deinit();
     srv.io_timeout = .{ .raw = .fromMilliseconds(100), .clock = .awake };
+    srv.signin_timeout = srv.io_timeout;
     const addr: Io.net.IpAddress = try .parse("127.0.0.1", 0);
     var listener = try addr.listen(io, .{});
     defer listener.deinit(io);
@@ -867,9 +990,9 @@ test "the activity view lists connections, sessions, trees, and events" {
     @memcpy(c.peer[0..peer.len], peer);
     c.peer_len = peer.len;
     try t.srv.conns.append(testing.allocator, c);
-    t.srv.watchSession(c.id, 7, "hal");
+    try t.srv.admitSession(c.id, 7, "hal", false);
     t.srv.watchTree(c.id, 7, 3, "data", "/srv/data", true);
-    t.srv.watchSession(c.id, 8, "");
+    try t.srv.admitSession(c.id, 8, "", false);
     t.srv.log(c.id, .auth, "hal logged on from {s}", .{"HAL9000"});
 
     var aw: Io.Writer.Allocating = .init(testing.allocator);
@@ -927,13 +1050,13 @@ test "which connections a changed share leaves stale" {
     const gpa = testing.allocator;
     // Connection 1: hal and a guest on Data; 2: art on data, read-only;
     // 3: art on another share.
-    srv.watchSession(1, 7, "hal");
+    try srv.admitSession(1, 7, "hal", false);
     srv.watchTree(1, 7, 3, "Data", "/srv/data", false);
-    srv.watchSession(1, 8, "");
+    try srv.admitSession(1, 8, "", false);
     srv.watchTree(1, 8, 4, "Data", "/srv/data", false);
-    srv.watchSession(2, 9, "art");
+    try srv.admitSession(2, 9, "art", false);
     srv.watchTree(2, 9, 5, "data", "/srv/data", true);
-    srv.watchSession(3, 10, "art");
+    try srv.admitSession(3, 10, "art", false);
     srv.watchTree(3, 10, 6, "other", "/srv/other", false);
 
     const open: Share = .{ .name = "data", .path = "/srv/data", .guest_ok = true };
@@ -985,11 +1108,21 @@ test "which connections a changed share leaves stale" {
     // Nothing is registered as a live connection, so nothing is dropped.
     try testing.expectEqual(@as(usize, 0), try srv.reconcileShare("data", .none));
 
-    // Tightened settings: requiring signing shuts out the guest on Data
-    // (connection 1); requiring encryption, everyone with a session.
+    // Tightened settings: requiring signing shuts out each connection
+    // whose NEGOTIATE didn't require it (connection 1, registered here, and
+    // not one negotiated otherwise); requiring encryption, everyone with a
+    // session.
+    try srv.conns.append(gpa, t.conn);
+    defer _ = srv.conns.pop();
+    try testing.expect(srv.negotiateSigning(t.conn) == false);
     const signing = try srv.staleOnSettings(gpa, true, false);
     defer gpa.free(signing);
     try testing.expectEqualSlices(u64, &.{1}, signing);
+    srv.cfg.signing_required = true;
+    try testing.expect(srv.negotiateSigning(t.conn));
+    const signed = try srv.staleOnSettings(gpa, true, false);
+    defer gpa.free(signed);
+    try testing.expectEqual(@as(usize, 0), signed.len);
     const sealing = try srv.staleOnSettings(gpa, false, true);
     defer gpa.free(sealing);
     try testing.expectEqualSlices(u64, &.{ 1, 2, 3 }, sealing);

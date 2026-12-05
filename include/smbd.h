@@ -21,6 +21,18 @@
  *
  * Errors: functions returning int return SMBD_OK (0) or a
  * negative SMBD_E* code; see smbd_strerror.
+ *
+ * Descriptors: libsmbd reads the soft RLIMIT_NOFILE at the
+ * first file open and never changes it; raise it before then
+ * (on macOS, up to kern.maxfilesperproc). File and directory
+ * opens are capped at a quarter of it per connection (16 to
+ * 16,384), and in all at the larger of a quarter and what
+ * 1,024 connections and 64 others leave; past that, and past
+ * 16 pipe opens per connection, 64 locks per request, 1,024
+ * per open, or 4,096 per file, requests are refused.
+ *
+ * Clients have 60 s from connecting to sign in (or reach a
+ * guest share), or are dropped.
  */
 #ifndef SMBD_H
 #define SMBD_H
@@ -126,7 +138,11 @@ int smbd_shares_add(smbd_shares *out, const smbd_share *share);
 smbd_server *smbd_new(const smbd_host *host,
                       const smbd_config *config);
 
-/* Replaces the settings; new sessions use them. */
+/* Replaces the settings; new sessions use them. Turning
+   signing_required on drops every client that negotiated
+   without it; turning encrypt on drops every client with a
+   session. SMBD_ENOMEM may mean the settings applied but
+   finding those clients ran out of memory. */
 int smbd_set_config(smbd_server *server,
                     const smbd_config *config);
 
@@ -140,7 +156,8 @@ uint16_t smbd_port(smbd_server *server);
 
 /* Serves one connected TCP socket the host accepted. On
    success libsmbd owns `fd` and closes it; on error the host
-   still does. Past 1024 connections it fails (SMBD_EFAIL). */
+   still does. Past 1,024 connections, or 256 from one host
+   (an IPv4 address or an IPv6 /64), it fails (SMBD_EFAIL). */
 int smbd_adopt_fd(smbd_server *server, int fd);
 
 /* Stops listening, drops every client, and returns once their
@@ -156,14 +173,14 @@ void smbd_free(smbd_server *server);
 
 /* After changing share `name`: drops the clients whose access
    it tightened (and, with a kick, those still on stricter
-   rules). Returns how many, or a negative error (a failed
-   callback, or no memory). */
+   rules). Returns how many, or SMBD_EFAIL (list_shares
+   failed) or SMBD_ENOMEM, having dropped no one. */
 int smbd_share_changed(smbd_server *server, const char *name,
                        int kick);
 
 /* After changing user `name`: drops their clients if they no
-   longer have an NT hash. Returns how many, or a negative error
-   (a failed callback, or no memory). */
+   longer have an NT hash. Returns how many, or SMBD_EFAIL
+   (nt_hash failed) or SMBD_ENOMEM, having dropped no one. */
 int smbd_user_changed(smbd_server *server, const char *name);
 
 /* Drops one client (IDs are in the activity JSON). */

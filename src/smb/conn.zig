@@ -189,6 +189,17 @@ pub const Conn = struct {
     refs: std.atomic.Value(u32) = .init(1),
     closed: std.atomic.Value(bool) = .init(false),
     neg: Negotiated = .{},
+    /// Protected by `Server.mutex`: the last NEGOTIATE promised not to
+    /// require signing, so `setConfig` drops the connection when it starts
+    /// requiring it (`Server.negotiateSigning`).
+    signing_optional: bool = false,
+    /// When the client must be established by, or be dropped
+    /// (`Server.signin_timeout` after accept; null for no limit). Read-only
+    /// once serving.
+    signin_deadline: ?Io.Clock.Timestamp = null,
+    /// The client has signed in or reached a guest share (`mayIdle`) at
+    /// least once; set by the connection's own task.
+    established: std.atomic.Value(bool) = .init(false),
     sessions: std.AutoHashMapUnmanaged(u64, *Session) = .empty,
     opens: files.Opens = .{},
     /// Serializes socket writes (this thread and notify completions).
@@ -418,6 +429,23 @@ pub const Conn = struct {
         }
     }
 
+    /// The timeout for each socket operation reading a frame's rest or
+    /// writing one: `Server.io_timeout`, or until the client is established,
+    /// whichever ends first of that (from now) and the sign-in deadline.
+    fn opTimeout(c: *const Conn) Io.Timeout {
+        const io = c.srv.io;
+        const pending = c.pendingDeadline() orelse return .{ .duration = c.srv.io_timeout };
+        const own: Io.Clock.Timestamp = .fromNow(io, c.srv.io_timeout);
+        const by = pending.toClock(io, own.clock);
+        return .{ .deadline = if (by.compare(.lt, own)) by else own };
+    }
+
+    /// The sign-in deadline, while the client is not yet established.
+    fn pendingDeadline(c: *const Conn) ?Io.Clock.Timestamp {
+        if (c.established.load(.acquire)) return null;
+        return c.signin_deadline;
+    }
+
     /// Seal `msg` (one message or a whole compound chain, already signed)
     /// when `sealing` is set, frame it, and write it to the socket.
     pub fn writeFrame(c: *Conn, msg: []const u8, sealing: ?Seal) !void {
@@ -438,7 +466,7 @@ pub const Conn = struct {
         c.write_mutex.lockUncancelable(io);
         defer c.write_mutex.unlock(io);
         var wbuf: [4096]u8 = undefined;
-        var w: TimedWriter = .init(c.stream, io, &wbuf, .{ .duration = c.srv.io_timeout });
+        var w: TimedWriter = .init(c.stream, io, &wbuf, c.opTimeout());
         // A client that won't take a write in time is dropped: its socket
         // is shut down, which ends its own task's read.
         errdefer c.stream.shutdown(io, .both) catch {};
@@ -624,11 +652,14 @@ pub fn requiredCharge(cmd: Command, b: []const u8) u64 {
 
 // ---------------------------------------------------------------- request loop
 
-/// Whether the client may sit idle between frames: it has signed in, or
-/// reached a share (a guest). Before that, each frame must come within
-/// `Server.io_timeout`, so sockets that never sign in don't hold the server's
-/// connections. Signed-in clients may idle as long as they like, as with
-/// Samba, since mapped drives do.
+/// Whether the client may sit idle between frames: it has signed in (a
+/// session with a key), or reached a share (a guest). Signed-in clients may
+/// idle as long as they like, as with Samba, since mapped drives do. The
+/// first time this holds, the connection is established; until then it must
+/// be by its sign-in deadline, `Server.signin_timeout` after accept,
+/// whatever it sends, so sockets that never sign in can't hold the server's
+/// connections for long. After a logoff, each frame must come within
+/// `Server.io_timeout` again.
 fn mayIdle(c: *Conn) bool {
     var it = c.sessions.valueIterator();
     while (it.next()) |s| {
@@ -649,12 +680,19 @@ pub fn serve(c: *Conn) void {
     var out = Buf.init(c.gpa);
     defer out.deinit();
     while (true) {
-        r.timeout = if (mayIdle(c)) .none else .{ .duration = c.srv.io_timeout };
+        if (!c.established.load(.monotonic) and mayIdle(c)) c.established.store(true, .release);
+        if (c.pendingDeadline()) |by| {
+            if (by.compare(.lte, Io.Clock.Timestamp.now(io, by.clock))) {
+                c.srv.log(c.id, .smb, "dropped: not signed in in time", .{});
+                return;
+            }
+            r.timeout = .{ .deadline = by };
+        } else r.timeout = if (mayIdle(c)) .none else .{ .duration = c.srv.io_timeout };
         const n = readFrameLen(&r.interface) catch |e| {
             if (e != error.EndOfStream) c.srv.log(c.id, .smb, "dropped while reading: {s}", .{r.errName(e)});
             return;
         };
-        r.timeout = .{ .duration = c.srv.io_timeout };
+        r.timeout = c.opTimeout();
         const frame = readFrameBody(&r.interface, c.gpa, n) catch |e| {
             if (e != error.EndOfStream) c.srv.log(c.id, .smb, "dropped while reading: {s}", .{r.errName(e)});
             return;

@@ -52,7 +52,11 @@ another process, `zsmbd web [ADDR:]PORT`. An address is `ADDR:PORT`, `PORT`,
 or `:PORT`, a missing address keeping the default, so `--smb 4450` listens
 on every interface and `web 8099` only on localhost.
 
-`serve` binds the SMB port first, failing if it can't, and hands the
+`serve` first raises its soft RLIMIT_NOFILE to the hard limit
+(`raiseDescriptorLimit`; on macOS no higher than `kern.maxfilesperproc`,
+else `OPEN_MAX`, 10,240, which may lower a soft limit above it), since
+libsmbd's open limits follow the soft limit (section 7.6); it warns only if
+that fails. It binds the SMB port, failing if it can't, and hands the
 listener to `Server.start`, which accepts clients in an `std.Io` task and
 serves each in a task of its own; the control listener is another task. The
 main thread waits in `Server.wait`. The tasks share the store (`store.Db`,
@@ -312,7 +316,8 @@ the control socket's hooks in [serve.zig](src/serve.zig)) can reach.
 |---|---|
 | `host: Host` | The embedder's shares, NT hashes, and log (below). |
 | `group`, `stopping`, `stopped` | The accept loop and connection tasks, and the state of `stop` (below). |
-| `cfg: Config` | The four settings, replaced by `setConfig`. NEGOTIATE reads it under the lock; SESSION_SETUP and TREE_CONNECT use the signing rule NEGOTIATE promised (`Negotiated.signing_required`), so a reload never changes rules mid-handshake (`encrypt` is read live). |
+| `cfg: Config` | The four settings, replaced by `setConfig`. NEGOTIATE reads it and records its signing rule on the connection under one lock (`negotiateSigning`); SESSION_SETUP uses the rule NEGOTIATE promised (`Negotiated.signing_required`), so a reload never changes rules mid-handshake (`encrypt` is read live). A setting turned on drops connections (section 7.4). |
+| `files`, `file_limit` | File and directory opens of every connection, in-progress ones included (`takeFile`, `putFile`), and their cap (below). |
 | `guid`, `start_ms` | Server GUID and start time, reported in NEGOTIATE responses. |
 | `conns` | Live connections, for the activity view, kicking, and change notification. |
 | `nodes` | Open-file table keyed by `(st_dev, st_ino)`; see below. |
@@ -402,7 +407,10 @@ executable specification.
   allocator tools see it; `smbd_activity_json` returns a string to free
   with `smbd_free_string`.
 - **Sockets the host accepted** go to `smbd_adopt_fd`, which fills in the
-  peer address with `getpeername` (a Unix socket shows as loopback).
+  peer address with `getpeername` (a Unix socket shows as loopback) and is
+  held to the connection limits (section 7.1).
+- **Descriptors.** libsmbd reads the soft RLIMIT_NOFILE but never changes
+  it; an embedder raises it before the first file open (section 7.6).
 - **Stopping** is idempotent (`smbd_stop` swaps a flag before calling
   `Server.stop`), and `smbd_listen` afterward is `SMBD_ESTOPPED`.
 
@@ -429,7 +437,9 @@ file, other clients' included. POSIX lacks them, so the server keeps a
 - **Byte-range locks.** Kept as `(offset, length, exclusive, owner)`. LOCK
   checks overlaps with other owners; READ and WRITE check conflicting locks
   of other opens. They bind SMB clients only; local processes don't see
-  them.
+  them. A file holds at most 4,096 (`max_node_locks`), since READ, WRITE,
+  and copy chunks scan them under the server lock; section 7.6 has the
+  other limits.
 - **Lifetime.** Created on first open, freed by `dropNodeIfUnused` at the
   last close. All node operations hold the server lock.
 
@@ -512,19 +522,29 @@ NEGOTIATE, SESSION_SETUP, and TREE_CONNECT are in
 [handshake.zig](src/smb/handshake.zig). Anything before NEGOTIATE, a second
 NEGOTIATE, or one inside a compound closes the connection.
 
-**Limits before sign-in.** At most 1024 connections in all
-(`Server.max_connections`) and 256 from one address
-(`max_host_connections`; more are closed at once); a frame buffer that
-grows only as the payload arrives (at most twice what was sent); at most 64
-sessions per connection; and per in-progress session at most 1 KiB each of
-NTLM NEGOTIATE and SPNEGO mechTypes, kept for the MICs.
+**Limits before sign-in.** At most 1,024 connections in all
+(`Server.max_connections`) and 256 from one host (`max_host_connections`,
+counted by `HostKey`: an IPv4 address, IPv4-mapped IPv6 included, or an
+IPv6 /64, since a host can pick any address in its /64); more, accepted or
+adopted, are closed at once. A frame buffer grows only as the payload
+arrives (at most twice what was sent); at most 64 sessions per connection;
+and per in-progress session at most 1 KiB each of NTLM NEGOTIATE and SPNEGO
+mechTypes, kept for the MICs.
 
-**Timeouts** (60 s, `Server.io_timeout`). Until a session signs in (or a
-guest reaches a share), each frame must arrive in time; afterward a client
-may idle indefinitely, as with Samba, since mapped drives do. Always, a
-frame's rest must follow its length, and a write must be taken, in time,
-or the connection drops (a write timeout shuts the socket down, ending the
-connection's own read).
+**Sign-in deadline** (60 s from accept, `Server.signin_timeout`). A
+connection must become established by then, whatever it sends meanwhile
+(ECHOs, partial frames), or it is dropped ("dropped: not signed in in
+time"): established means a session with a key (signed in), or an
+anonymous session with a tree on a share other than `IPC$` (`mayIdle`).
+So sockets that never sign in can't hold connection slots for long.
+
+**Timeouts** (60 s, `Server.io_timeout`; `default_timeout`). Once
+established, a client may idle indefinitely while signed in, as with
+Samba, since mapped drives do; after its last session logs off, each frame
+must arrive in time again. Always, a frame's rest must follow its length,
+and a write must be taken, in time (and before the sign-in deadline, until
+established), or the connection drops (a write timeout shuts the socket
+down, ending the connection's own read).
 
 **Signing and sealing.**
 - Requests on signing sessions, and requests flagged signed, must carry a
@@ -575,7 +595,7 @@ an extra round trip on each of its many name probes. Responses are padded
 to 8 bytes, linked, and then each is signed.
 
 **Asynchronous operations**: only CHANGE_NOTIFY. It needs a handle that can
-list the directory, a connection holds at most 1024, and one requested
+list the directory, a connection holds at most 1,024, and one requested
 encrypted completes sealed even on a session that doesn't require it. It
 gets an interim `STATUS_PENDING` with an async ID; CANCEL, CLOSE of the
 handle, tree disconnect, logoff, or teardown completes it with
@@ -697,6 +717,18 @@ security mode requires signing gets a signing session too. `encrypt` sets
 `SMB2_SESSION_FLAG_ENCRYPT_DATA` on every session, so all traffic after
 SESSION_SETUP must be encrypted.
 
+Tightening (`setConfig`, `staleOnSettings`): turning `signing_required` on
+drops every connection whose NEGOTIATE didn't require signing (its guests
+could reach shares; its user sessions don't sign), and turning `encrypt` on
+drops every connection with a session, so clients reconnect under the new
+rules. NEGOTIATE records its rule under the server lock
+(`negotiateSigning`), so a concurrent `setConfig` either comes first or
+finds the connection. Likewise a finished logon is recorded with
+`admitSession`, which refuses an unsealed session
+(`STATUS_ACCESS_DENIED`) if `encrypt` was turned on since the logon began.
+`setConfig` applies the settings, then fails with `OutOfMemory` only if
+listing the connections to drop runs out of memory.
+
 ### 7.5 TREE_CONNECT
 
 The path `\\server\share` is split; the server part isn't checked, and the
@@ -708,8 +740,9 @@ a restart (`shareTarget`). The share's path is resolved with `realpath` and
 must be a directory (else `STATUS_BAD_NETWORK_NAME`, logged), so a renamed
 or removed directory fails cleanly instead of serving the wrong place; that
 canonical root is what later path checks compare against. An anonymous
-session reaches `IPC$`, and other shares only when `guest_ok` and signing
-isn't required (else `STATUS_ACCESS_DENIED`). A session holds at most 256
+session reaches `IPC$`, and other shares only when `guest_ok` and neither
+its NEGOTIATE's rule nor the live setting requires signing (else
+`STATUS_ACCESS_DENIED`). A session holds at most 256
 trees. The tree's maximal access is all file rights, or read and execute
 for read-only shares and `IPC$`; CREATE never grants more. Shares get
 `no_caching` flags (there are no oplocks) and `encrypt_data` when
@@ -740,7 +773,27 @@ The contract with the handler:
   releases the node entry and locks, performs a pending delete on the last
   close, closes the descriptor, completes the handle's CHANGE_NOTIFYs with
   `STATUS_NOTIFY_CLEANUP`, and reports a change to the parent if the handle
-  wrote.
+  wrote. `files.Opens` is an array map, so the last three close in one
+  pass (`closeIf`).
+
+Limits, each refused with `STATUS_INSUFFICIENT_RESOURCES`, so no client
+can exhaust descriptors, memory, or the server lock:
+
+| Limit | Value |
+|---|---|
+| File and directory opens per connection (`fileLimitFor`) | soft RLIMIT_NOFILE ÷ 4, from 16 to 16,384 (`max_files`, Windows's per-session limit) |
+| File and directory opens server-wide (`Server.takeFile`) | max(soft limit − (1,024 connections + 64), soft limit ÷ 4); e.g. 256 → 64, 1,024 → 256, 2,048 → 960 |
+| Pipe opens per connection (`max_pipes`) | 16 |
+| Lock elements per LOCK request (`max_lock_elements`) | 64 |
+| Locks per open (`max_open_locks`) | 1,024 |
+| Locks per file (`max_node_locks`) | 4,096 |
+
+The soft limit is read at the first file open (per connection, and once
+server-wide); in-progress opens count. The 64 (`descriptor_reserve`)
+covers listeners, the host's descriptors, and those a CREATE, listing, or
+copy takes for a moment; with a socket per connection, `accept` keeps
+working. libsmbd never changes the limit: `serve` raises it (section 2),
+and an embedder raises it before the first file open.
 
 Commands:
 
@@ -765,8 +818,11 @@ Commands:
   offset all-ones appends. Other handles' exclusive locks block reads and
   writes; shared locks block writes, the owner's included.
 - **LOCK** applies a request's locks all or nothing and refuses conflicts
-  at once with `STATUS_LOCK_NOT_GRANTED`. An unlock must match a lock of
-  the same handle exactly (else `STATUS_RANGE_NOT_LOCKED`).
+  at once with `STATUS_LOCK_NOT_GRANTED`, and a request past a lock limit
+  whole. Locking (not unlocking) needs `FILE_READ_DATA` or
+  `FILE_WRITE_DATA` on the handle, as Windows's I/O manager requires (else
+  `STATUS_ACCESS_DENIED`, which MS-SMB2 3.3.5.14 lists). An unlock must
+  match a lock of the same handle exactly (else `STATUS_RANGE_NOT_LOCKED`).
 - **QUERY_DIRECTORY** needs `FILE_LIST_DIRECTORY` on the handle (else
   `STATUS_ACCESS_DENIED`). It snapshots the directory's names on the first
   call (or on `restart_scans`), filters them with `vfs.wildcardMatch`
@@ -900,13 +956,20 @@ and style only, `data:` images, same-origin `fetch`, no framing) and
   send, so it stays out of request logs and `Referer`; the page removes it
   from the address bar and history.
 - **Sessions.** `POST /api/login` with `{"token"}` compares it in constant
-  time and creates a random 256-bit session token, held in memory and set
-  as `zsmbd_session` with `HttpOnly; SameSite=Strict`. Sessions expire
-  after 12 hours of inactivity (sliding) and end with the process.
+  time and creates a random 256-bit session token, held in memory and
+  returned in the body (`{"ok":true,"session":"…"}`, 64 hex digits), never
+  as a cookie. The page keeps it in `sessionStorage` (`zsmbd-session`: per
+  tab, per origin and so per port, surviving a reload) and sends
+  `Authorization: Bearer SESSION` on every API request; the server
+  authenticates by that header alone (`bearerToken`), so nothing a browser
+  sends on its own signs a request in, and a console on another port of the
+  same host never sees it. A new tab signs in again. Sessions expire after
+  12 hours of inactivity (sliding), and end at `POST /api/logout` or with
+  the process.
 - **CSRF**: every POST, PUT, and DELETE must carry `X-Zsmbd: 1`. Browsers
   won't add a custom header to a cross-origin request without a CORS
-  preflight, which the server never grants, so a hostile page can't forge
-  changes even if the cookie were sent.
+  preflight, which the server never grants; nor do they add the bearer
+  header, so a hostile page can't forge changes.
 - **DNS rebinding**: on a loopback address the console answers only
   requests whose `Host` is `localhost`, a `127.x.x.x` address, or `[::1]`
   (any port), others getting 421, since a rebound page names its own site.
@@ -1010,8 +1073,12 @@ for what only it knows.
   leftover socket is replaced only when nothing answers; a live one keeps a
   second server from listening (a warning, not a failure), and a regular file at
   the path is never touched. A normal exit removes the file.
-- **What.** One request line per connection (at most 256 bytes, 2 s
-  timeouts), one reply line, and for `list` the lines it counts:
+- **What.** One request line per connection (at most 256 bytes), one reply
+  line, and for `list` the lines it counts. Every read and write, at both
+  ends, gives up after 2 s (`control.timeout`), through the timed reader
+  and writer in [shared/timed.zig](src/shared/timed.zig), since the server
+  answers one connection at a time; a peer that sends nothing gets
+  `err bad request`.
 
   ```
   share NAME     -> ok N | err TEXT
@@ -1042,7 +1109,8 @@ for what only it knows.
 
 A single page with no build step and no external assets. So far:
 - **Sign-in** from the link (the page takes the fragment's token, then
-  removes it with `history.replaceState`) or a pasted token, and sign-out.
+  removes it with `history.replaceState`) or a pasted token, keeping the
+  session in `sessionStorage`; and sign-out, which clears it.
 - **Set SMB password** for a user name, creating a missing user. It checks
   only that the two entries match, then sends `password`.
 - **Shares** panel: each share with its path and comment, an `ephemeral`
@@ -1138,13 +1206,16 @@ cover and why.
   MS-NLMP 4.2.4 NTLMv2 vectors; the store (comment-keeping edits, the users
   file's mode, outside edits, broken files, ephemeral entries); the file
   commands against a temporary directory (share modes, delete-on-close,
-  locks, path escapes, server-side copy); the request loop (frame limits,
-  compounds, credits, the fail-closed signature check); the handshake
+  locks, path escapes, server-side copy, the open and lock limits, and
+  teardown); the request loop (frame limits, compounds, credits, the
+  fail-closed signature check, the sign-in deadline); the handshake
   (NEGOTIATE contexts and the preauth hash, the SMB1 upgrade, SESSION_SETUP
   against an in-test NTLMv2 client, TREE_CONNECT for read-only shares,
-  `IPC$`, and anonymous sessions); the control socket (requests, replies,
-  list lines, a live listener); and the lifecycle (a TCP client accepted by
-  `start`, dropped by `stop`, and refused afterward). libsmbd's tests (all
+  `IPC$`, and anonymous sessions, and tightened settings); the control
+  socket (requests, replies, list lines, a live listener, and silent peers
+  at both ends); the console's API over a socket (bearer sessions); and
+  the lifecycle (a TCP client accepted by `start`, dropped by `stop`, and
+  refused afterward, and per-host counting). libsmbd's tests (all
   of `smb/` and `shared/`) build from [src/smbd.zig](src/smbd.zig) in a
   binary of their own, against an in-memory `TestHost`.
 - **The C test**, [test/c/smoke.c](test/c/smoke.c), linked against
@@ -1209,7 +1280,7 @@ libsmbd, are in [DEVELOPMENT.md](DEVELOPMENT.md).
 
 | Check | Result |
 |---|---|
-| Unit tests | 141, passing, across zsmbd's and libsmbd's binaries; every parser fuzzed. |
+| Unit tests | 147, passing, across zsmbd's and libsmbd's binaries; every parser fuzzed. |
 | C interface | [smoke.c](test/c/smoke.c) passes against the static library, and once by hand against the shared one; the header compiles as C99 and C++17. |
 | `zsmbt` | 169 tests, passing on macOS, Fedora, and Alpine (aarch64). |
 | Linux interop | [run.sh](test/interop/run.sh): 34 tests, passing on Fedora (aarch64, locally) and in CI on Fedora and Alpine. |

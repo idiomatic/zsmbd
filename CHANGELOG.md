@@ -27,6 +27,11 @@ the version lives in [build.zig.zon](build.zig.zon), and each release is tagged 
 - `serve --web`, `zsmbd web start` and `web stop`, and the control socket's `web start`, `web stop`, and `msg` replies: run `zsmbd web` instead.
 
 ### Fixed
+- Resource limits: a connection must sign in, or reach a guest share, within 60 s of connecting; connections count per IPv4 address or IPv6 /64 (256 each); file opens are capped per connection (a quarter of the descriptor limit, 16 to 16,384) and server-wide (keeping a descriptor for every allowed connection), pipe opens at 16 per connection, and byte-range locks at 64 per request, 1,024 per open, and 4,096 per file; closing many opens takes linear time. Past a limit, clients get `STATUS_INSUFFICIENT_RESOURCES`. `serve` raises its soft descriptor limit to the hard one at start.
+- LOCK now needs read or write data access, as on Windows.
+- Turning `signing_required` on now drops every connection that negotiated without it, and refuses guests on shares even on connections opened before the change. Turning `encrypt` on now refuses a session whose sign-in straddled the change.
+- The control socket no longer crashes a Debug build when a peer goes silent: its 2 s timeouts go through `std.Io`.
+- Web console sessions travel in an `Authorization: Bearer` header the page keeps in `sessionStorage` (per tab), not a cookie, which browsers would also send to other servers on `localhost`.
 - A CREATE that ran out of memory could leave a newly made file behind; the handle is now allocated first.
 - `serve` stopped the SMB server and the control socket twice on SIGTERM, hidden by its forced exit; `serve` and `zsmbd web` now unwind and exit 0.
 - The signal pipe could spin on an empty read and leaked into child processes (no close-on-exec).

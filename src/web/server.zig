@@ -6,11 +6,14 @@
 //!
 //! Security model: each start of the console makes a random sign-in token,
 //! which `zsmbd web` prints in a sign-in link, as Jupyter does. The page
-//! trades the token for an HttpOnly, SameSite=Strict session cookie; the
-//! token and the sessions end with the process. Every state-changing request must also carry the
-//! header `X-Zsmbd: 1`; browsers won't send a custom header cross-origin
-//! without a CORS preflight, which this server never approves. Bind to
-//! localhost unless you put TLS in front of it.
+//! trades the token for a session token, which it keeps in sessionStorage
+//! (per origin, so per port, unlike a cookie) and sends as
+//! `Authorization: Bearer TOKEN` on every API request; nothing the browser
+//! sends on its own (a cookie) signs a request in. The sign-in token and
+//! the sessions end with the process. Every state-changing request must
+//! also carry the header `X-Zsmbd: 1`; browsers won't send a custom header
+//! cross-origin without a CORS preflight, which this server never
+//! approves. Bind to localhost unless you put TLS in front of it.
 
 const std = @import("std");
 const Io = std.Io;
@@ -24,7 +27,6 @@ const timed = @import("../shared/timed.zig");
 const control = @import("../control/control.zig");
 
 const index_html = @embedFile("index.html");
-const cookie_name = "zsmbd_session";
 const session_ttl_ms: i64 = 12 * 60 * 60 * 1000;
 const max_body = 64 * 1024;
 const max_conns = 64;
@@ -99,7 +101,7 @@ pub const Admin = struct {
         a.running = r;
         a.loopback.store(isLoopback(addr), .release);
         std.log.info("zsmbd {s}: admin web UI on http://{f}/", .{ @import("build_options").version, addr });
-        if (!isLoopback(addr)) std.log.warn("the web console on {f} is plain HTTP: its sign-in token, session cookies, and passwords cross the network readable; put TLS in front of it or reach it through an SSH tunnel", .{addr});
+        if (!isLoopback(addr)) std.log.warn("the web console on {f} is plain HTTP: its sign-in token, session tokens, and passwords cross the network readable; put TLS in front of it or reach it through an SSH tunnel", .{addr});
     }
 
     /// The running console's sign-in link (`http://ADDR/#token=TOKEN`), in
@@ -266,8 +268,8 @@ pub const Admin = struct {
         while (it.next()) |h| {
             if (std.ascii.eqlIgnoreCase(h.name, "host")) {
                 host = h.value;
-            } else if (std.ascii.eqlIgnoreCase(h.name, "cookie")) {
-                if (cookieValue(h.value, cookie_name)) |v| token = try arena.dupe(u8, v);
+            } else if (std.ascii.eqlIgnoreCase(h.name, "authorization")) {
+                if (bearerToken(h.value)) |v| token = try arena.dupe(u8, v);
             } else if (std.ascii.eqlIgnoreCase(h.name, "x-zsmbd")) {
                 csrf_ok = std.mem.eql(u8, h.value, "1");
             }
@@ -320,10 +322,7 @@ pub const Admin = struct {
         };
         if (R.is(method, path, .POST, "/api/logout")) {
             a.endSession(token.?);
-            return req.respond("{}", .{ .extra_headers = &.{
-                .{ .name = "content-type", .value = "application/json" },
-                .{ .name = "set-cookie", .value = cookie_name ++ "=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0" },
-            } });
+            return respondJson(req, arena, .{ .ok = true });
         }
         if (R.is(method, path, .GET, "/api/me")) return respondJson(req, arena, .{ .ok = true });
         if (R.is(method, path, .GET, "/api/activity")) return a.activity(req, arena);
@@ -345,12 +344,9 @@ pub const Admin = struct {
             return respondError(req, .bad_request, "expected {\"token\"}");
         const session = try a.signIn(in.token) orelse
             return respondError(req, .unauthorized, "wrong or old sign-in token; use the link `zsmbd web` printed");
-        const cookie = try std.fmt.allocPrint(arena, "{s}={s}; HttpOnly; SameSite=Strict; Path=/; Max-Age={d}", .{ cookie_name, &session, @divTrunc(session_ttl_ms, 1000) });
-        return req.respond("{\"ok\":true}", .{ .extra_headers = &.{
-            .{ .name = "content-type", .value = "application/json" },
-            .{ .name = "cache-control", .value = "no-store" },
-            .{ .name = "set-cookie", .value = cookie },
-        } });
+        // In the body, for the page to send back as a bearer token; never a
+        // cookie, which the browser would send to every port on this host.
+        return respondJson(req, arena, .{ .ok = true, .session = @as([]const u8, &session) });
     }
 
     // ------------------------------------------------------------ serve
@@ -610,13 +606,13 @@ fn cutUtf8(s: []const u8, max: usize) []const u8 {
     return s[0..cut];
 }
 
-fn cookieValue(header: []const u8, name: []const u8) ?[]const u8 {
-    var it = std.mem.splitScalar(u8, header, ';');
-    while (it.next()) |part| {
-        const p = std.mem.trim(u8, part, " ");
-        if (p.len > name.len and std.mem.startsWith(u8, p, name) and p[name.len] == '=') return p[name.len + 1 ..];
-    }
-    return null;
+/// The token of an `Authorization: Bearer TOKEN` header's value (RFC 6750
+/// section 2.1; the scheme is case-insensitive), or null for any other.
+fn bearerToken(value: []const u8) ?[]const u8 {
+    const scheme = "Bearer ";
+    if (!std.ascii.startsWithIgnoreCase(value, scheme)) return null;
+    const t = std.mem.trim(u8, value[scheme.len..], " \t");
+    return if (t.len > 0) t else null;
 }
 
 /// Returns the percent-decoded value of `key` in a query string.
@@ -651,24 +647,28 @@ test "cutUtf8 cuts between characters" {
     try std.testing.expectEqualStrings("", cutUtf8("\xc3\xa9", 1));
 }
 
-test "cookie and query parsing" {
-    try std.testing.expectEqualStrings("abc", cookieValue("x=1; zsmbd_session=abc; y=2", cookie_name).?);
-    try std.testing.expect(cookieValue("zsmbd_sessionx=1", cookie_name) == null);
+test "authorization and query parsing" {
+    try std.testing.expectEqualStrings("abc", bearerToken("Bearer abc").?);
+    try std.testing.expectEqualStrings("abc", bearerToken("bearer  abc ").?);
+    try std.testing.expect(bearerToken("Bearer ") == null);
+    try std.testing.expect(bearerToken("Bearerabc") == null);
+    try std.testing.expect(bearerToken("Basic YWJjOmRlZg==") == null);
+    try std.testing.expect(bearerToken("") == null);
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const v = (try queryParam(arena.allocator(), "a=1&name=My%20Share", "name")).?;
     try std.testing.expectEqualStrings("My Share", v);
 }
 
-test "fuzz: cookie and query parsing" {
+test "fuzz: query and authorization parsing" {
     try @import("../shared/fuzz.zig").run({}, struct {
         fn one(_: void, in: []const u8) !void {
             var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
             defer arena.deinit();
-            if (cookieValue(in, "zsmbd_session")) |v| try std.testing.expect(v.len < in.len);
+            if (bearerToken(in)) |v| try std.testing.expect(v.len > 0 and v.len < in.len);
             if (try queryParam(arena.allocator(), in, "name")) |v| try std.testing.expect(v.len <= in.len);
         }
-    }.one, &.{ "zsmbd_session=abc; other=1", "name=hal%20art&x=%zz", "name=%4", "name=+%41" });
+    }.one, &.{ "Bearer abc", "bearer \t", "name=hal%20art&x=%zz", "name=%4", "name=+%41" });
 }
 
 test "a loopback console answers only to loopback names" {
@@ -729,7 +729,7 @@ test "a console connection that stalls is closed" {
     try std.testing.expectError(error.EndOfStream, r.interface.takeByte());
 }
 
-test "the API answers over a socket: sign-in, then a share change" {
+test "the API answers over a socket: sign-in, then a share change by bearer token, not cookie" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var db = try Db.memory(gpa, io);
@@ -764,15 +764,27 @@ test "the API answers over a socket: sign-in, then a share change" {
     try w.interface.flush();
     const head = try readHead(&r.interface);
     try std.testing.expect(std.mem.startsWith(u8, head, "HTTP/1.1 200"));
-    const c = std.mem.indexOf(u8, head, "zsmbd_session=").?;
-    const token = head[c + "zsmbd_session=".len ..][0..64];
+    // The session comes in the body, never as a cookie.
+    try std.testing.expect(std.ascii.findIgnoreCase(head, "set-cookie") == null);
+    const reply = try readBody(&r.interface, head);
+    const k = "\"session\":\"";
+    const c = std.mem.indexOf(u8, reply, k).?;
     var tok: [64]u8 = undefined;
-    @memcpy(&tok, token);
-    try skipBody(&r.interface, head);
+    @memcpy(&tok, reply[c + k.len ..][0..64]);
 
     var body_buf: [512]u8 = undefined;
     const body = try std.fmt.bufPrint(&body_buf, "{{\"name\":\"docs\",\"path\":\"{s}\",\"read_only\":true}}", .{share_path});
-    try w.interface.print("PUT /api/shares HTTP/1.1\r\nHost: localhost\r\nX-Zsmbd: 1\r\nCookie: zsmbd_session={s}\r\nConnection: close\r\nContent-Length: {d}\r\n\r\n{s}", .{ &tok, body.len, body });
+    // The session as a cookie, as the console once took it, signs nothing in.
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    try w.interface.print("PUT /api/shares HTTP/1.1\r\nHost: localhost\r\nX-Zsmbd: 1\r\nCookie: zsmbd_session={s}\r\nContent-Length: {d}\r\n\r\n{s}", .{ &tok, body.len, body });
+    try w.interface.flush();
+    const refused = try readHead(&r.interface);
+    try std.testing.expect(std.mem.startsWith(u8, refused, "HTTP/1.1 401"));
+    _ = try readBody(&r.interface, refused);
+    try std.testing.expectEqual(@as(usize, 0), (try db.listShares(arena.allocator())).len);
+
+    try w.interface.print("PUT /api/shares HTTP/1.1\r\nHost: localhost\r\nX-Zsmbd: 1\r\nAuthorization: Bearer {s}\r\nConnection: close\r\nContent-Length: {d}\r\n\r\n{s}", .{ &tok, body.len, body });
     try w.interface.flush();
     const head2 = try readHead(&r.interface);
     try std.testing.expect(std.mem.startsWith(u8, head2, "HTTP/1.1 200"));
@@ -794,8 +806,9 @@ fn readHead(r: *Io.Reader) ![]const u8 {
     }
 }
 
-/// Past a response whose head `readHead` returned, by its Content-Length.
-fn skipBody(r: *Io.Reader, head: []const u8) !void {
+/// The body of a response whose head `readHead` returned, by its
+/// Content-Length; valid until the next read.
+fn readBody(r: *Io.Reader, head: []const u8) ![]const u8 {
     const k = "content-length: ";
     var len: usize = 0;
     var it = std.mem.splitSequence(u8, head, "\r\n");
@@ -803,5 +816,5 @@ fn skipBody(r: *Io.Reader, head: []const u8) !void {
         len = try std.fmt.parseInt(usize, line[k.len..], 10);
     };
     r.toss(head.len);
-    try r.discardAll(len);
+    return r.take(len);
 }

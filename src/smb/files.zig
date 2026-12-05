@@ -62,10 +62,59 @@ pub const FileId = struct {
 };
 
 /// A connection's open handles, keyed by volatile file ID. Only the
-/// connection's own thread changes it, under the server lock.
+/// connection's own thread changes it, under the server lock. An array
+/// map, so teardown closes them in one pass (`closeIf`).
 pub const Opens = struct {
-    map: std.AutoHashMapUnmanaged(u64, *Open) = .empty,
+    map: std.AutoArrayHashMapUnmanaged(u64, *Open) = .empty,
+    /// Pipe opens in `map`.
+    pipes: u32 = 0,
+    /// File and directory opens in `map` (each holds a host descriptor,
+    /// unless the host refused an attribute-only open).
+    files: u32 = 0,
+    /// How many file and directory opens the connection may hold: null
+    /// until its first, which reads RLIMIT_NOFILE (`fileLimitFor`); tests
+    /// lower it.
+    file_limit: ?u32 = null,
+
+    fn fileLimit(opens: *Opens) u32 {
+        const limit = opens.file_limit orelse fileLimitFor(state.descriptorLimit());
+        opens.file_limit = limit;
+        return limit;
+    }
 };
+
+/// File and directory opens one connection may hold, whatever the
+/// descriptor limit: Windows's limit on a session's opens. zsmbd's clients
+/// carry one session per connection, so it is also the session's.
+pub const max_files = 16_384;
+
+/// At least this many file opens per connection, however low the
+/// descriptor limit, so a client still works.
+const min_files = 16;
+
+/// Pipe opens one connection may hold: a client needs one or two (srvsvc,
+/// for the share list), and each holds a buffer.
+pub const max_pipes = 16;
+
+/// File and directory opens a connection may hold under a descriptor limit
+/// of `nofile`: a quarter of it, so one connection can't take most of the
+/// server-wide allowance (`Server.takeFile`); within `min_files` and
+/// `max_files`.
+fn fileLimitFor(nofile: u64) u32 {
+    return @intCast(std.math.clamp(nofile / 4, min_files, max_files));
+}
+
+/// Byte-range lock elements in one LOCK request: clients send one; each
+/// is checked against the node's locks under the server lock.
+pub const max_lock_elements = 64;
+
+/// Byte-range locks on one file, which every READ, WRITE, and copy chunk
+/// on it scans under the server lock.
+pub const max_node_locks = 4_096;
+
+/// Byte-range locks one open may hold, so one open can't take all of a
+/// file's `max_node_locks`.
+pub const max_open_locks = 1_024;
 
 pub const Ctx = struct {
     conn: *Conn,
@@ -389,6 +438,12 @@ fn create(ctx: *Ctx, msg: []const u8, b: []const u8, out: *Buf) !Reply {
     defer gpa.free(name);
     const ctxs: CreateCtxs = if (wire.get32(b, 52) == 0) .{} else try parseCreateContexts(try wire.slice(msg, wire.get32(b, 48), wire.get32(b, 52)));
     if (ctx.tree.ipc) return createPipe(ctx, name, req, out);
+    if (ctx.conn.opens.files >= ctx.conn.opens.fileLimit()) return st(Status.insufficient_resources);
+    // Counted before its descriptor is taken; the open owns the count once
+    // registered, and `closeOpen` gives it back.
+    if (!ctx.srv().takeFile()) return st(Status.insufficient_resources);
+    var counted = true;
+    defer if (counted) ctx.srv().putFile();
 
     const rel = vfs.normalize(gpa, name) catch |e| switch (e) {
         error.Invalid => return st(Status.object_name_invalid),
@@ -419,6 +474,7 @@ fn create(ctx: *Ctx, msg: []const u8, b: []const u8, out: *Buf) !Reply {
             return st(s);
         },
     };
+    counted = false;
     errdefer closeOpen(ctx.conn, o);
 
     if (p.trunc) vfs.truncate(o.fd, 0) catch |e| {
@@ -506,6 +562,7 @@ fn register(ctx: *Ctx, o: *Open, path: []const u8, info: vfs.Info) !?u32 {
     try n.opens.append(srv.gpa, o);
     errdefer _ = n.opens.pop();
     try ctx.conn.opens.map.put(ctx.gpa(), o.volatile_id, o);
+    ctx.conn.opens.files += 1;
     o.node = n;
     return null;
 }
@@ -569,6 +626,7 @@ fn createPipe(ctx: *Ctx, name: []const u8, req: CreateRequest, out: *Buf) !Reply
     while (n.len > 0 and n[0] == '\\') n = n[1..];
     if (std.ascii.startsWithIgnoreCase(n, "PIPE\\")) n = n[5..];
     if (!std.ascii.eqlIgnoreCase(n, "srvsvc")) return st(Status.object_name_not_found);
+    if (ctx.conn.opens.pipes >= max_pipes) return st(Status.insufficient_resources);
     const o = try newOpen(ctx, .pipe, "srvsvc", mapGeneric(req.desired) & ~Access.maximum_allowed, req);
     attachPipe(ctx, o) catch |e| {
         discardOpen(gpa, o);
@@ -590,6 +648,7 @@ fn attachPipe(ctx: *Ctx, o: *Open) !void {
     srv.lock();
     defer srv.unlock();
     try ctx.conn.opens.map.put(gpa, o.volatile_id, o);
+    ctx.conn.opens.pipes += 1;
 }
 
 // ---------------------------------------------------------------- CLOSE
@@ -603,7 +662,13 @@ pub fn closeOpen(conn: *Conn, o: *Open) void {
     {
         srv.lock();
         defer srv.unlock();
-        _ = conn.opens.map.remove(o.volatile_id);
+        if (conn.opens.map.swapRemove(o.volatile_id)) switch (o.kind) {
+            .pipe => conn.opens.pipes -= 1,
+            .file, .dir => {
+                conn.opens.files -= 1;
+                srv.files -= 1;
+            },
+        };
         if (o.node) |n| changed = releaseNode(srv, conn.gpa, n, o);
     }
     if (o.kind == .dir) conn.cleanupNotifies(o.volatile_id);
@@ -651,37 +716,42 @@ fn discardOpen(gpa: Allocator, o: *Open) void {
     gpa.destroy(o);
 }
 
+/// Close the opens for which `match(o, arg)` holds, in one pass from the
+/// end: `closeOpen`'s swap-remove moves into the slot only an entry
+/// already passed.
+fn closeIf(conn: *Conn, arg: anytype, comptime match: fn (*const Open, @TypeOf(arg)) bool) void {
+    var i = conn.opens.map.count();
+    while (i > 0) {
+        i -= 1;
+        const o = conn.opens.map.values()[i];
+        if (match(o, arg)) closeOpen(conn, o);
+    }
+}
+
+fn ofSession(o: *const Open, session_id: u64) bool {
+    return o.session_id == session_id;
+}
+
+fn onTree(o: *const Open, tree: *const Tree) bool {
+    return o.tree == tree;
+}
+
 /// Close a session's opens, for LOGOFF.
 pub fn closeSessionOpens(conn: *Conn, session_id: u64) void {
-    while (true) {
-        var it = conn.opens.map.valueIterator();
-        while (it.next()) |o| {
-            if (o.*.session_id == session_id) {
-                closeOpen(conn, o.*);
-                break;
-            }
-        } else return;
-    }
+    closeIf(conn, session_id, ofSession);
 }
 
 /// Close a tree's opens, for TREE_DISCONNECT.
 pub fn closeTreeOpens(conn: *Conn, tree: *const Tree) void {
-    while (true) {
-        var it = conn.opens.map.valueIterator();
-        while (it.next()) |o| {
-            if (o.*.tree == tree) {
-                closeOpen(conn, o.*);
-                break;
-            }
-        } else return;
-    }
+    closeIf(conn, tree, onTree);
 }
 
-/// Close every open of the connection, for its teardown.
+/// Close every open of the connection, for its teardown: the last entry
+/// each time, so each swap-remove moves nothing.
 pub fn closeEveryOpen(conn: *Conn) void {
-    while (true) {
-        var it = conn.opens.map.valueIterator();
-        closeOpen(conn, (it.next() orelse return).*);
+    while (conn.opens.map.count() > 0) {
+        const values = conn.opens.map.values();
+        closeOpen(conn, values[values.len - 1]);
     }
 }
 
@@ -811,14 +881,24 @@ fn lock(ctx: *Ctx, b: []const u8, out: *Buf) !Reply {
     const count = wire.get16(b, 2);
     const o = lookup(ctx, b, 8) orelse return st(Status.file_closed);
     if (count == 0) return st(Status.invalid_parameter);
+    if (count > max_lock_elements) return st(Status.insufficient_resources);
     const elems = try wire.slice(b, 24, @as(usize, count) * 24);
     if (o.kind != .file) return st(Status.invalid_parameter);
     const unlocking = wire.get32(elems, 16) & proto.LockFlags.unlock != 0;
+    // Locking needs read or write data access, as NtLockFile and
+    // LockFileEx require (MS-SMB2 3.3.5.14 lists STATUS_ACCESS_DENIED;
+    // MS-FSA 2.1.5.8 leaves the check to the I/O manager). Unlocking needs
+    // only the lock.
+    if (!unlocking and o.access & (Access.read_data | Access.write_data) == 0) return st(Status.access_denied);
 
     srv.lock();
     defer srv.unlock();
     const n = o.node.?;
     const before = n.locks.items.len;
+    var owned: usize = 0;
+    if (!unlocking) for (n.locks.items) |l| {
+        if (l.owner == o) owned += 1;
+    };
     var i: usize = 0;
     while (i < count) : (i += 1) {
         const e = elems[i * 24 ..][0..24];
@@ -841,14 +921,16 @@ fn lock(ctx: *Ctx, b: []const u8, out: *Buf) !Reply {
         const conflict = for (n.locks.items) |l| {
             if (l.overlaps(off, len) and (exclusive or l.exclusive)) break true;
         } else false;
-        if (bad or conflict) {
+        const full = n.locks.items.len >= max_node_locks or owned >= max_open_locks;
+        if (bad or conflict or full) {
             n.locks.shrinkRetainingCapacity(before);
-            return st(if (bad) Status.invalid_parameter else Status.lock_not_granted);
+            return st(if (bad) Status.invalid_parameter else if (conflict) Status.lock_not_granted else Status.insufficient_resources);
         }
         n.locks.append(srv.gpa, .{ .off = off, .len = len, .exclusive = exclusive, .owner = o }) catch {
             n.locks.shrinkRetainingCapacity(before);
             return st(Status.insufficient_resources);
         };
+        owned += 1;
     }
     try out.u16_(4);
     try out.u16_(0);
@@ -1808,6 +1890,24 @@ const Fixture = struct {
         return f.call(.lock, &b);
     }
 
+    /// LOCK with `count` one-byte elements at `first`, `first + 1`, ...
+    fn lockMany(f: *Fixture, fid: FileId, first: u64, count: usize, flags: u32) !u32 {
+        const gpa = testing.allocator;
+        const b = try gpa.alloc(u8, 24 + count * 24);
+        defer gpa.free(b);
+        @memset(b, 0);
+        wire.put16(b, 0, 48);
+        wire.put16(b, 2, @intCast(count));
+        wire.put64(b, 8, fid.persistent);
+        wire.put64(b, 16, fid.volatile_);
+        for (0..count) |i| {
+            wire.put64(b, 24 + i * 24, first + i);
+            wire.put64(b, 24 + i * 24 + 8, 1);
+            wire.put32(b, 24 + i * 24 + 16, flags);
+        }
+        return f.call(.lock, b);
+    }
+
     fn exists(f: *Fixture, name: []const u8) bool {
         f.tmp.dir.access(testing.io, name, .{}) catch return false;
         return true;
@@ -1967,6 +2067,187 @@ test "byte-range locks" {
     try testing.expectEqual(Status.file_lock_conflict, try f.write(b.fid, 0, "x"));
     try testing.expectEqual(Status.success, try f.close(a.fid));
     try testing.expectEqual(Status.success, try f.write(b.fid, 0, "x"));
+}
+
+test "LOCK needs read or write data access; unlocking doesn't" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const a = try f.create("hal9000", Access.write_data, share_all, Disposition.create, 0);
+    try testing.expectEqual(Status.success, a.status);
+    const attrs = try f.create("hal9000", Access.read_attributes, share_all, Disposition.open, 0);
+    try testing.expectEqual(Status.success, attrs.status);
+    const ex = proto.LockFlags.exclusive | proto.LockFlags.fail_immediately;
+    try testing.expectEqual(Status.access_denied, try f.lockRange(attrs.fid, 0, 10, ex));
+    try testing.expectEqual(Status.access_denied, try f.lockRange(attrs.fid, 0, 10, proto.LockFlags.shared));
+    try testing.expectEqual(Status.range_not_locked, try f.lockRange(attrs.fid, 0, 10, proto.LockFlags.unlock));
+    try testing.expectEqual(Status.success, try f.lockRange(a.fid, 0, 10, ex));
+    try testing.expectEqual(Status.success, try f.lockRange(a.fid, 0, 10, proto.LockFlags.unlock));
+    const r = try f.create("hal9000", Access.read_data, share_all, Disposition.open, 0);
+    try testing.expectEqual(Status.success, try f.lockRange(r.fid, 0, 10, ex));
+}
+
+test "LOCK elements per request, locks per open, and locks per file are capped" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const fi = proto.LockFlags.fail_immediately;
+    const sh = proto.LockFlags.shared | fi;
+    var fids: [max_node_locks / max_open_locks + 1]FileId = undefined;
+    for (&fids) |*fid| {
+        const c = try f.create("perihelion", rw, share_all, Disposition.open_if, 0);
+        try testing.expectEqual(Status.success, c.status);
+        fid.* = c.fid;
+    }
+    const a = fids[0];
+    try testing.expectEqual(Status.insufficient_resources, try f.lockMany(a, 0, max_lock_elements + 1, sh));
+    try testing.expectEqual(Status.success, try f.lockMany(a, 0, max_lock_elements, sh));
+    try testing.expectEqual(Status.success, try f.lockMany(a, 0, max_lock_elements, proto.LockFlags.unlock));
+
+    // One open fills its share, all or nothing per request.
+    var off: u64 = 0;
+    while (off < max_open_locks) : (off += max_lock_elements) {
+        try testing.expectEqual(Status.success, try f.lockMany(a, off, max_lock_elements, sh));
+    }
+    try testing.expectEqual(Status.insufficient_resources, try f.lockMany(a, off, 1, sh));
+    try testing.expectEqual(Status.success, try f.lockMany(a, 0, 1, proto.LockFlags.unlock));
+    try testing.expectEqual(Status.insufficient_resources, try f.lockMany(a, off, 2, sh));
+    try testing.expectEqual(Status.success, try f.lockMany(a, off, 1, sh));
+
+    // The other opens fill the file; then even a fresh open is refused.
+    for (fids[1 .. fids.len - 1]) |fid| {
+        var o: u64 = 0;
+        while (o < max_open_locks) : (o += max_lock_elements) {
+            try testing.expectEqual(Status.success, try f.lockMany(fid, o, max_lock_elements, sh));
+        }
+    }
+    const last = fids[fids.len - 1];
+    try testing.expectEqual(Status.insufficient_resources, try f.lockMany(last, 0, 1, sh));
+    try testing.expectEqual(Status.success, try f.lockMany(a, off, 1, proto.LockFlags.unlock));
+    try testing.expectEqual(Status.success, try f.lockMany(last, 0, 1, sh));
+}
+
+test "file opens across connections are capped server-wide" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const gpa = testing.allocator;
+    const other = try gpa.create(Conn);
+    other.* = .{ .gpa = gpa, .srv = &f.srv, .id = 2, .stream = undefined };
+    defer {
+        closeEveryOpen(other);
+        other.opens.map.deinit(gpa);
+        other.notifies.deinit(gpa);
+        gpa.destroy(other);
+    }
+    f.srv.file_limit = 3;
+    const first = try f.create("hal", Access.read_data, share_all, Disposition.open_if, 0);
+    try testing.expectEqual(Status.success, first.status);
+    try testing.expectEqual(Status.success, (try f.create("hal", Access.read_data, share_all, Disposition.open, 0)).status);
+
+    // The other connection gets the last one, then neither gets more,
+    // each under its own limit.
+    f.ctx.conn = other;
+    try testing.expectEqual(Status.success, (try f.create("hal", Access.read_data, share_all, Disposition.open, 0)).status);
+    try testing.expectEqual(Status.insufficient_resources, (try f.create("hal", Access.read_data, share_all, Disposition.open, 0)).status);
+    f.ctx.conn = f.conn;
+    try testing.expectEqual(Status.insufficient_resources, (try f.create("", Access.read_data, share_all, Disposition.open, CreateOptions.directory_file)).status);
+    try testing.expectEqual(@as(usize, 3), f.srv.files);
+
+    // A refused open (here, a missing file) gives its count back; a close
+    // makes room for the other connection.
+    try testing.expectEqual(Status.success, try f.close(first.fid));
+    try testing.expectEqual(Status.object_name_not_found, (try f.create("art", Access.read_data, share_all, Disposition.open, 0)).status);
+    try testing.expectEqual(@as(usize, 2), f.srv.files);
+    f.ctx.conn = other;
+    try testing.expectEqual(Status.success, (try f.create("hal", Access.read_data, share_all, Disposition.open, 0)).status);
+    f.ctx.conn = f.conn;
+    try testing.expectEqual(@as(usize, 3), f.srv.files);
+    try testing.expectEqual(@as(u32, 1), f.conn.opens.files);
+    try testing.expectEqual(@as(u32, 2), other.opens.files);
+
+    try testing.expectEqual(@as(usize, 64), fileLimitForServer(256, 1024));
+    try testing.expectEqual(@as(usize, 2048 - 1024 - state.descriptor_reserve), fileLimitForServer(2048, 1024));
+    try testing.expectEqual(@as(usize, 0), fileLimitForServer(0, 1024));
+}
+
+const fileLimitForServer = state.fileLimitFor;
+
+test "file opens per connection are capped" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    f.conn.opens.file_limit = 8;
+    var fids: [8]FileId = undefined;
+    for (&fids, 0..) |*fid, i| {
+        const c = try f.create(if (i % 2 == 0) "art" else "", Access.read_data, share_all, Disposition.open_if, if (i % 2 == 0) 0 else CreateOptions.directory_file);
+        try testing.expectEqual(Status.success, c.status);
+        fid.* = c.fid;
+    }
+    try testing.expectEqual(Status.insufficient_resources, (try f.create("art", Access.read_data, share_all, Disposition.open, 0)).status);
+    try testing.expectEqual(Status.success, try f.close(fids[3]));
+    try testing.expectEqual(Status.success, (try f.create("art", Access.read_data, share_all, Disposition.open, 0)).status);
+    try testing.expectEqual(@as(u32, 8), f.conn.opens.files);
+
+    try testing.expectEqual(@as(u32, min_files), fileLimitFor(0));
+    try testing.expectEqual(@as(u32, 64), fileLimitFor(256));
+    try testing.expectEqual(@as(u32, 256), fileLimitFor(1024));
+    try testing.expectEqual(@as(u32, max_files), fileLimitFor(std.math.maxInt(u64)));
+}
+
+test "pipe opens per connection are capped" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    f.tree.ipc = true;
+    var fids: [max_pipes]FileId = undefined;
+    for (&fids) |*fid| {
+        const c = try f.create("srvsvc", rw, share_all, Disposition.open, 0);
+        try testing.expectEqual(Status.success, c.status);
+        fid.* = c.fid;
+    }
+    try testing.expectEqual(Status.insufficient_resources, (try f.create("srvsvc", rw, share_all, Disposition.open, 0)).status);
+    try testing.expectEqual(Status.success, try f.close(fids[0]));
+    try testing.expectEqual(Status.success, (try f.create("srvsvc", rw, share_all, Disposition.open, 0)).status);
+    try testing.expectEqual(@as(u32, max_pipes), f.conn.opens.pipes);
+    try testing.expectEqual(@as(u32, 0), f.conn.opens.files);
+}
+
+test "tree, session, and connection teardown close their opens and only theirs" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var other = f.tree;
+    other.id = 4;
+    const per = 40;
+    // Interleaved: session 7 on both trees, and session 8 on this one.
+    for (0..per) |_| {
+        f.session.id = 7;
+        f.ctx.tree = &f.tree;
+        try testing.expectEqual(Status.success, (try f.create("skynet", Access.read_data, share_all, Disposition.open_if, 0)).status);
+        f.ctx.tree = &other;
+        try testing.expectEqual(Status.success, (try f.create("skynet", Access.read_data, share_all, Disposition.open_if, 0)).status);
+        f.session.id = 8;
+        f.ctx.tree = &f.tree;
+        try testing.expectEqual(Status.success, (try f.create("skynet", Access.read_data, share_all, Disposition.open_if, 0)).status);
+    }
+    f.session.id = 7;
+    try testing.expectEqual(@as(u32, 3 * per), f.conn.opens.files);
+
+    closeTreeOpens(f.conn, &other);
+    try testing.expectEqual(@as(u32, 2 * per), f.conn.opens.files);
+    for (f.conn.opens.map.values()) |o| try testing.expect(o.tree == &f.tree);
+
+    closeSessionOpens(f.conn, 8);
+    try testing.expectEqual(@as(u32, per), f.conn.opens.files);
+    for (f.conn.opens.map.values()) |o| try testing.expectEqual(@as(u64, 7), o.session_id);
+    var nodes = f.srv.nodes.valueIterator();
+    try testing.expectEqual(@as(usize, per), nodes.next().?.*.opens.items.len);
+
+    closeEveryOpen(f.conn);
+    try testing.expectEqual(@as(usize, 0), f.conn.opens.map.count());
+    try testing.expectEqual(@as(u32, 0), f.conn.opens.files);
+    try testing.expectEqual(@as(u32, 0), f.srv.nodes.count());
 }
 
 test "QFid carries the file ID of listings, on a nested mount too" {

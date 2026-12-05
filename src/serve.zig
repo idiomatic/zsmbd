@@ -37,6 +37,7 @@ pub fn run(c: *Cli) !void {
     for (spec.logins.items) |l| c.db.addEphemeralUser(l.name, l.nt_hash) catch |e| return refused("--users -", l.name, e);
 
     const saddr = try cli.parseAddr(smb_addr, "0.0.0.0");
+    raiseDescriptorLimit();
 
     const settings = try auth.serverSettings(c.gpa, c.db);
     defer settings.free(c.gpa);
@@ -73,6 +74,41 @@ pub fn run(c: *Cli) !void {
     // opens closed.
     watcher.await(c.io);
     std.log.info("zsmbd: stopped", .{});
+}
+
+/// Set the soft descriptor limit to the most the process can open, so
+/// libsmbd's caps on file opens, which follow the soft limit, grow with
+/// it (many hosts start services at 256 or 1,024). Says nothing unless it
+/// fails.
+fn raiseDescriptorLimit() void {
+    const lim = std.posix.getrlimit(.NOFILE) catch |e| return std.log.warn("descriptor limit not raised: {s}", .{@errorName(e)});
+    const want = @min(lim.max, maxDescriptors());
+    if (want == lim.cur) return;
+    std.posix.setrlimit(.NOFILE, .{ .cur = want, .max = lim.max }) catch |e| {
+        // setrlimit(2), COMPATIBILITY: macOS may refuse more than OPEN_MAX.
+        const fallback = @min(lim.max, darwin_open_max);
+        if (is_darwin and fallback > lim.cur) {
+            if (std.posix.setrlimit(.NOFILE, .{ .cur = fallback, .max = lim.max })) return else |_| {}
+        }
+        std.log.warn("descriptor limit stays {d}, not {d}: {s}", .{ lim.cur, want, @errorName(e) });
+    };
+}
+
+const is_darwin = @import("builtin").os.tag.isDarwin();
+
+/// <sys/syslimits.h>'s OPEN_MAX.
+const darwin_open_max = 10240;
+
+/// The most descriptors the process can open: elsewhere the hard limit;
+/// on macOS also `kern.maxfilesperproc`, where opens stop whatever the
+/// limits say (it takes a soft limit above it, even an unlimited one, so
+/// a soft limit above it is lowered to it, and libsmbd reads a real one).
+fn maxDescriptors() u64 {
+    if (!is_darwin) return std.math.maxInt(u64);
+    var n: c_int = 0;
+    var len: usize = @sizeOf(c_int);
+    if (std.c.sysctlbyname("kern.maxfilesperproc", &n, &len, null, 0) != 0 or n <= 0) return darwin_open_max;
+    return @intCast(n);
 }
 
 fn stopOnSignal(io: Io, srv: *smbd.Server) void {
