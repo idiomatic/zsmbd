@@ -115,7 +115,8 @@ src/
   store/
     store.zig        Db: config, users, ephemeral;
                      one mutex
-    types.zig        User, Share, Change, errors
+    types.zig        User, Share, Change, Source, errors
+    names.zig        name, path, and comment rules
     textfile.zig     change check, atomic write
     textconf.zig     settings and shares
     textusers.zig    users
@@ -174,9 +175,13 @@ store ──► shared
 - `shared/` depends on nothing in the project; `store/` only on
   [shared/fuzz.zig](src/shared/fuzz.zig), for its fuzz targets.
 - `policy/` uses [shared/crypto.zig](src/shared/crypto.zig) for NT hashes
-  and checks share paths with its own `open` call.
-- `control/` imports `store/` only for the `Share` and `User` records of
-  its lists, and [shared/fuzz.zig](src/shared/fuzz.zig); it reaches the SMB
+  and checks share paths with its own `open` call; its name, path, and
+  comment rules are [store/names.zig](src/store/names.zig)'s, which the
+  store also applies to hand edits.
+- `control/` imports `store/` only for the `Share`, `User`, and `Source`
+  records of its lists, [store/names.zig](src/store/names.zig)'s
+  control-character check, and [shared/fuzz.zig](src/shared/fuzz.zig); it
+  reaches the SMB
   side only through its `Hooks` (section 8).
 - `web/` uses `control/` as the CLI does, and the store directly; it never
   sees the SMB side.
@@ -197,8 +202,11 @@ shares (`textconf.Conf`), users (`textusers.Users`), and `serve`'s
 ephemeral entries. Each of the first two is a file, or lives in memory
 when none is given (`Conf.memory`, `Users.memory`) and ends with the run;
 only `serve` may run without files. `Db.Location` says where each comes
-from (users: memory, a file, or stdin). Every call holds one `Io.Mutex`,
-and returned strings are copied to caller-owned memory before unlocking.
+from (users: memory, a file, or stdin), and `Db.source` reports it for the
+control socket's `list sources` (section 8): `memory`, `stdin`, or a file
+by its canonical path (its `realpath`, or its directory's plus its name
+when it doesn't exist yet). Every call holds one `Io.Mutex`, and returned
+strings are copied to caller-owned memory before unlocking.
 Names match case-insensitively (ASCII), as Windows treats them.
 
 ### Users and passwords
@@ -269,11 +277,28 @@ Examples: [examples/zsmbd.conf](examples/zsmbd.conf) and
 Every lookup checks its file's inode, size, and modification time and
 rereads a changed file (settings follow section 2's reload rule). Writes go
 to a temporary file renamed over the old one. A file that doesn't parse is
-reported once with its line number; until fixed, lookups use its last good
-contents and changes are refused, so a save can't overwrite the hand edit.
-At startup a broken file is fatal. Two processes saving at once can lose a
-change. Share paths and comments can't hold control characters, so every
-value fits on one line.
+reported once as `FILE:LINE: rule`; until fixed, lookups use its last good
+contents and changes are refused with that message and "fix it before
+making changes", so a save can't overwrite the hand edit. At startup a
+broken file is fatal ("cannot open the store: a configuration or users
+file has errors (see above)"). Two processes saving at once can lose a
+change.
+
+Hand edits are checked by the rules changes are.
+[store/names.zig](src/store/names.zig) holds the character-level ones
+(names, absolute control-free share paths, comments), which `parseConf` and
+`parseUsers` apply as they read and [policy/auth.zig](src/policy/auth.zig)'s
+validators call, so the two can't disagree. They live in `store/` because
+its own formats need them (trimmed fields, `#` and `;` comments, `:` and
+tab separators), and `store/` can't import `policy/`. Keys and values can't
+hold control characters either, so every value fits on one line. Whether a
+share's directory exists is checked only when a share is added or changed:
+a hand edit may name a missing one, which TREE_CONNECT then refuses. A bad
+name among `serve --users -`'s lines is a warning naming the line, then
+"expected users-file lines".
+
+**Limit:** the store keeps one problem message (`Db.problem`, which the
+console reports); another failed request in between can replace it.
 
 ---
 
@@ -290,7 +315,8 @@ errors with `auth.describe`.
   all four for `Server.setConfig`, each checked by `normalizeSetting` (a
   hand edit may hold anything): a bad one is logged and refused, so `serve`
   won't start, and a reload keeps the old settings.
-- **Names.** User names are 1–64 UTF-8 characters without `\ / : @ "` or
+- **Names** ([store/names.zig](src/store/names.zig), section 4). User
+  names are 1–64 UTF-8 characters without `\ / : @ "` or
   control characters, not starting with `#` or `;`. Share names are 1–80
   characters without Windows-illegal characters; `IPC$` and `global` are
   reserved. Neither starts or ends with a space. The files trim spaces and
@@ -426,14 +452,25 @@ file, other clients' included. POSIX lacks them, so the server keeps a
 `Node` per file system object with at least one open handle.
 
 - **Identity.** Keyed by device and inode, so every path to one file (case
-  variants, hard links, symlinks inside the share) shares a node. The node
-  records its current path, which `renameNodes` rewrites, for it and
-  everything beneath, after a rename.
+  variants, hard links, symlinks inside the share, other shares, and bind
+  mounts) shares a node. A node has no path: it holds only what the opens
+  share, and `getNode` touches no path.
+- **Paths.** Each `Open` keeps its own: `rel_path`, `path` (the host path,
+  symlinks resolved, always under its tree's root), and, when its own name
+  is a symlink, `link`, the link's host path. `namePath` (the link, else
+  `path`) is what a delete or rename acts on; metadata, notifies, and
+  path-based calls (`statOpen`, `setTimesPath`, `chmodPath`) use the open's
+  own path, in its own tree. A rename on any connection may rewrite them,
+  so once an open is registered they are read and written under the
+  server lock (`openPath`, `relPath`, `isRoot`, `attrsOf`).
 - **Share modes.** CREATE checks the requested access and share access
   against every open on the node; a conflict is `STATUS_SHARING_VIOLATION`.
-- **Delete-pending.** Delete-on-close and `FileDispositionInformation` mark
-  the node; new opens get `STATUS_DELETE_PENDING`, and the last close
-  performs the `unlink` or `rmdir`.
+- **Delete-pending.** Delete-on-close and `FileDispositionInformation` set
+  the node's `delete_path` to the `namePath` of the open that asked, so one
+  hard link's delete removes no other; new opens get
+  `STATUS_DELETE_PENDING`, and the last close removes that name
+  (`removeName`: `unlink`, or `rmdir`, falling back to `unlink` on
+  `ENOTDIR` for a link to a directory). A refused open changes nothing.
 - **Byte-range locks.** Kept as `(offset, length, exclusive, owner)`. LOCK
   checks overlaps with other owners; READ and WRITE check conflicting locks
   of other opens. They bind SMB clients only; local processes don't see
@@ -453,6 +490,10 @@ pending on that directory, or with watch-tree anything beneath it. Paths
 match ignoring ASCII case: they keep each client's spelling, which on a
 case-insensitive file system names one directory many ways, and on a
 case-sensitive one a mismatch costs only a needless re-list.
+
+A rename moves pending notifies by handle, not by path: `dirRenamed` takes
+the volatile IDs of the directory opens whose path moved, and each
+connection's `renameNotifies` points their notifies at the new path.
 
 A connection writes its own completions; another's go into the watcher's
 `outbox`, written by one task per watcher (`drainOutbox`, in the server's
@@ -795,6 +836,19 @@ copy takes for a moment; with a socket per connection, `accept` keeps
 working. libsmbd never changes the limit: `serve` raises it (section 2),
 and an embedder raises it before the first file open.
 
+- **Limit:** a rename made through a path no other open shares (a bind
+  mount, or another share whose root doesn't hold the new path) leaves
+  those opens on the old path: descriptor operations keep working, and
+  path-based ones (a pending delete, attribute changes without a
+  descriptor) fail with "not found" rather than reach another name.
+- **Limit:** if memory runs out when a delete-on-close handle closes while
+  others remain open, the pending delete is dropped; a last close needs no
+  allocation.
+- **Limit:** a directory can't be renamed while anything beneath it is
+  open, in any spelling.
+- **Limit:** an attribute change (times, read-only) through a symlink's
+  handle with no host descriptor goes to the link's target.
+
 Commands:
 
 - **CREATE** parses the request (`CreateRequest`), normalizes the name and
@@ -807,7 +861,7 @@ Commands:
   and registers it on the node, checking share modes and delete-pending in
   the same locked step, so two racing opens can't both pass; overwrite and
   supersede truncate only after that. An attribute-only open of a file the
-  server can't read keeps no descriptor and works from the node's path. On
+  server can't read keeps no descriptor and works from the open's own path. On
   `IPC$`, CREATE opens the `srvsvc` pipe. The response carries times,
   sizes, and attributes from `vfs.Info`. Unimplemented create contexts
   (leases, durable handles, and so on) are ignored, which clients read as
@@ -849,9 +903,19 @@ Commands:
   changes are accepted and ignored. Renames name the target from the share
   root (a nonzero `RootDirectory` is `STATUS_INVALID_PARAMETER`); they
   refuse a target that is a directory or open, and a directory with
-  anything open beneath it. A case-only rename goes through a temporary
-  name, since on a case-insensitive file system Linux's rename(2) between
-  two spellings of one file does nothing. Deleting a non-empty directory
+  anything open beneath it in any spelling. A target that is the same file
+  is a case-only rename only when the names fold equal; another name of it
+  (a hard link, or a symlink to it) is `STATUS_OBJECT_NAME_COLLISION`, or
+  `STATUS_ACCESS_DENIED` with replace-if-exists. A case-only rename goes
+  through a temporary name, since on a case-insensitive file system Linux's
+  rename(2) between two spellings of one file does nothing. A rename
+  updates every open of the file whose `path` or `link` is the old name in
+  any spelling and whose tree holds the new path (`Moves`, its new paths
+  allocated before the host rename): an exact match always moves; another
+  spelling moves only if its old name is gone afterward (after a case-only
+  rename, if the old spelling still answers), decided with `lstat`
+  (`vfs.absent`), so it works on case-sensitive and case-insensitive file
+  systems without guessing. Deleting a non-empty directory
   fails with `STATUS_DIRECTORY_NOT_EMPTY`. The share root can be neither
   renamed nor deleted.
 - **IOCTL** answers validate-negotiate-info, pipe transceive (for `IPC$`),
@@ -884,6 +948,11 @@ share's canonical root:
 - A symbolic link is followed only if its `realpath` stays under the share
   root; otherwise the lookup fails with access denied. Dangling or looping
   links are treated as absent.
+- A final symlink is followed for opening, but delete and rename act on
+  the link itself, as on Windows and in Samba: the open records it as
+  `link` (section 6), `markDelete` skips the read-only and not-empty checks
+  for it, a rename moves the link, and a replacing rename replaces a link
+  at the destination, not its target.
 - A missing intermediate component is `STATUS_OBJECT_PATH_NOT_FOUND`; a
   missing final one is returned as "does not exist yet", for CREATE.
 
@@ -990,8 +1059,13 @@ and style only, `data:` images, same-origin `fetch`, no framing) and
 | `GET`, `PUT`, `DELETE /api/users` | List users (`name`, `has_password`, `ephemeral`); create a user if missing and set its SMB password (`password`, hashed on the server) or clear it (`no_password`); delete one. An empty or absent password is left unchanged, setting and clearing at once is refused, and so are unknown fields. |
 | `GET`, `PUT /api/settings` | Read all settings with defaults and help text; update any subset. |
 
-Validation errors are HTTP 400, and changes to ephemeral entries 409, with
-the CLI's messages.
+Every failure is JSON `{"error"}` with the CLI's messages: 400 for
+validation; 404 for a name not found; 409 for an ephemeral entry, users
+from stdin, or a `serve` reading other files (below); 500 for a store
+error (its message, with file and line, from `Db.problem`) or running out
+of memory; and 502 when `serve` can't be asked or sends an unreadable
+list. A catch-all in `handle` answers anything else. The Set SMB password
+form prefixes errors with "Password not set: ".
 
 ### Reaching `serve`
 
@@ -1010,6 +1084,17 @@ imports `smb/`.
   `serve` answering, they list the files.
 - **Ephemeral entries.** Before a change, the console looks the name up in
   those lists and answers 409 if `serve` marks it ephemeral.
+- **Sources.** Before each change (PUT and DELETE of shares, users, and
+  settings), the console asks `serve` for `list sources` (`control.reach`)
+  and refuses a change it wouldn't read, since it keeps that part in
+  memory, took users from stdin, or reads another file: 409, with
+  `control.elsewhereMessage` ("the running serve took its users from stdin
+  (--users -), not /…/users, so this change wouldn't reach it; use the
+  --users file it was given, or stop it first"). If `serve` answers but
+  can't be asked properly (a garbled reply, a socket owned by another
+  user), the change is refused with 502 ("nothing was changed: …"). With
+  no `serve` answering, or permission denied on the socket, the change
+  goes ahead.
 - **Activity.** `GET /api/activity` passes `list activity`'s line of JSON
   to the page unread; with no `serve`, it answers
   `{"connections":[],"events":[],"stats":{},"smb_running":false}`.
@@ -1088,6 +1173,7 @@ for what only it knows.
   list users     -> list N, then N lines
   list shares    -> list N, then N lines
   list activity  -> list 1, then one line of JSON
+  list sources   -> list 2, then config and users
   ```
 
   `N` after `ok` counts connections dropped. A request names only what
@@ -1096,14 +1182,21 @@ for what only it knows.
   socket as the lines `user list` and `share list` print
   (`control.userLine` and `shareLine`: tab-separated, with `ephemeral` on
   `serve`'s own entries); `parseUserLine` and `parseShareLine` read them
-  back. Clients read counted lines of any length, up to 1 MiB in all
-  (`max_list`). New verbs (a log level, shutdown) would go in `parse` and
+  back. `list sources` answers `config\tPATH|memory` and
+  `users\tPATH|memory|stdin`, each path canonical (section 4); a path with
+  a control character is `err a store file's path has control
+  characters`, and `parseSourceLine` accepts only those forms. Clients
+  read counted lines of any length, up to 1 MiB in all (`max_list`). New verbs (a log level, shutdown) would go in `parse` and
   `Hooks`.
 - **Lifetime.** The listener serves requests one at a time in an `std.Io`
   task. `Listener.stop` cancels it (after the request in progress), removes
   the socket file, closes the socket, and frees the listener.
-- **CLI.** After `share`, `user`, and `set` it sends the matching line,
-  printing only a count of dropped connections or a refusal.
+- **CLI.** Before `share`, `user`, and `set` change a file, it checks
+  `list sources` as the console does, exiting 1 on a refusal (with
+  "--socket none skips asking" when `serve` couldn't be asked); read-only
+  commands don't ask (`get` reads the file the command names). After, it
+  sends the matching line, printing only a count of dropped connections or
+  a refusal.
 
 ### Browser UI ([`index.html`](src/web/index.html), partly written)
 
@@ -1146,7 +1239,10 @@ Rules that keep this deadlock-free:
 2. No socket I/O happens under `Server.mutex`. `dirChanged` and the
    activity view copy what they need, take references, and unlock first.
 3. Only a connection's own task touches its sessions, trees, and opens, so
-   it reads them without locking; others see the watch rows.
+   it reads them without locking; others see the watch rows. The
+   exception is an open's paths (`rel_path`, `path`, `link`), which a
+   rename on any connection may rewrite: once registered, they are read
+   and written under `Server.mutex`.
 
 Each SMB connection is a task in the server's `Io.Group` (section 6), on
 `std.Io.Threaded` a pooled OS thread. Its lifetime is reference-counted,
@@ -1176,8 +1272,8 @@ callback).
   request, not a crash.
 - Each connection task catches every error at its top, logs one event, and
   tears down; one misbehaving client can't take down the process.
-- Admin API handlers return JSON errors with HTTP status codes; unexpected
-  errors close only that HTTP connection.
+- Admin API handlers answer every failure with a JSON error and an HTTP
+  status (section 8); only a failed write closes the HTTP connection.
 
 ---
 
@@ -1206,14 +1302,19 @@ cover and why.
   MS-NLMP 4.2.4 NTLMv2 vectors; the store (comment-keeping edits, the users
   file's mode, outside edits, broken files, ephemeral entries); the file
   commands against a temporary directory (share modes, delete-on-close,
-  locks, path escapes, server-side copy, the open and lock limits, and
+  locks, path escapes, server-side copy, the open and lock limits, symlink
+  deletes and renames, renames moving other handles (every spelling's, on
+  a case-insensitive file system), hard links across shares, and
   teardown); the request loop (frame limits, compounds, credits, the
   fail-closed signature check, the sign-in deadline); the handshake
   (NEGOTIATE contexts and the preauth hash, the SMB1 upgrade, SESSION_SETUP
   against an in-test NTLMv2 client, TREE_CONNECT for read-only shares,
   `IPC$`, and anonymous sessions, and tightened settings); the control
-  socket (requests, replies, list lines, a live listener, and silent peers
-  at both ends); the console's API over a socket (bearer sessions); and
+  socket (requests, replies, list and source lines, a live listener, and
+  silent peers at both ends); refusing changes a running `serve` wouldn't
+  read, from the CLI and the console; the console's API over a socket
+  (bearer sessions, and an answer for every failure); hand-edit checks
+  naming file and line; and
   the lifecycle (a TCP client accepted by `start`, dropped by `stop`, and
   refused afterward, and per-host counting). libsmbd's tests (all
   of `smb/` and `shared/`) build from [src/smbd.zig](src/smbd.zig) in a
@@ -1280,7 +1381,8 @@ libsmbd, are in [DEVELOPMENT.md](DEVELOPMENT.md).
 
 | Check | Result |
 |---|---|
-| Unit tests | 147, passing, across zsmbd's and libsmbd's binaries; every parser fuzzed. |
+| Unit tests | 164, passing on macOS, across zsmbd's and libsmbd's binaries; libsmbd's also on Linux (96 passing, 1 skipped: the case-insensitive rename test); every parser fuzzed. |
+
 | C interface | [smoke.c](test/c/smoke.c) passes against the static library, and once by hand against the shared one; the header compiles as C99 and C++17. |
 | `zsmbt` | 169 tests, passing on macOS, Fedora, and Alpine (aarch64). |
 | Linux interop | [run.sh](test/interop/run.sh): 34 tests, passing on Fedora (aarch64, locally) and in CI on Fedora and Alpine. |

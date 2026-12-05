@@ -66,9 +66,9 @@ pub const Spec = struct {
     /// Users-file text, one login per line (stdin). `file` names it in
     /// error messages.
     pub fn addText(s: *Spec, file: []const u8, text: []const u8) !void {
-        var recs = store.parseUsers(s.gpa, file, text) catch |e| return if (e == error.OutOfMemory) e else error.InvalidLogin;
+        // The parser checks names as `user add` does, logging file:line.
+        var recs = store.parseUsers(s.gpa, null, file, text) catch |e| return if (e == error.OutOfMemory) e else error.InvalidLogin;
         defer store.freeUserRecs(s.gpa, &recs);
-        for (recs.items) |r| try auth.validateUserName(r.name);
         for (recs.items) |r| {
             for (s.logins.items) |x| if (std.ascii.eqlIgnoreCase(x.name, r.name)) return error.DuplicateLogin;
             const n = try s.gpa.dupe(u8, r.name);
@@ -132,7 +132,7 @@ test "logins from users-file text" {
     try testing.expectEqual(@as(usize, 2), s.logins.items.len);
     try testing.expect(s.logins.items[0].nt_hash != null and s.logins.items[1].nt_hash == null);
     try testing.expectError(error.InvalidLogin, s.addText("stdin", "art:zz\n"));
-    try testing.expectError(error.InvalidUserName, s.addText("stdin", "a@b:\n"));
+    try testing.expectError(error.InvalidLogin, s.addText("stdin", "a@b:\n"));
     try testing.expectError(error.DuplicateLogin, s.addText("stdin", "HAL:\n"));
 }
 

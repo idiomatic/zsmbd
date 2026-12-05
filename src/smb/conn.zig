@@ -136,7 +136,16 @@ pub const Open = struct {
     fd: vfs.Fd = -1,
     node: ?*state.Node = null,
     /// Share-relative path using '/' separators ("" for the root).
+    /// `rel_path`, `path`, and `link` are the open's own, and a rename on
+    /// any connection may rewrite them (files.zig `moveOpens`): once the
+    /// open is registered, read and write them under the server lock.
     rel_path: []u8,
+    /// Host path of the file or directory, symlinks resolved, beneath the
+    /// tree's root ("" for a pipe): what its metadata and notifies use.
+    path: [:0]u8,
+    /// When the open's own name is a symlink, the link's host path:
+    /// deleting or renaming the open acts on the link (`namePath`).
+    link: ?[:0]u8 = null,
     access: u32,
     share_access: u32,
     create_options: u32,
@@ -152,6 +161,12 @@ pub const Open = struct {
     pipe: ?*rpc.Pipe = null,
     /// Bytes written through the handle, so its CLOSE notifies the directory.
     bytes_written: u64 = 0,
+
+    /// The host path of the open's name, which a delete or rename removes:
+    /// the link, when the name is one, else the file's path.
+    pub fn namePath(o: *const Open) [:0]u8 {
+        return o.link orelse o.path;
+    }
 };
 
 /// A pending CHANGE_NOTIFY request; everything needed to send the completion
@@ -314,14 +329,15 @@ pub const Conn = struct {
         }
     }
 
-    /// Point pending notifies on `old`, or beneath it, at `new`. Called from
-    /// any thread; one whose new path can't be allocated keeps the old.
-    pub fn renameNotifies(c: *Conn, old: []const u8, new: []const u8) void {
+    /// Point pending notifies on the directory opens `ids` (whatever
+    /// spelling they were queued under) at `new`. Called from any thread;
+    /// one whose new path can't be allocated keeps the old.
+    pub fn renameNotifies(c: *Conn, ids: []const u64, new: []const u8) void {
         c.notify_mutex.lockUncancelable(c.srv.io);
         defer c.notify_mutex.unlock(c.srv.io);
         for (c.notifies.items) |*n| {
-            if (!std.mem.eql(u8, n.dir_path, old) and !(std.mem.startsWith(u8, n.dir_path, old) and n.dir_path.len > old.len and n.dir_path[old.len] == '/')) continue;
-            const moved = std.fmt.allocPrintSentinel(c.gpa, "{s}{s}", .{ new, n.dir_path[old.len..] }, 0) catch continue;
+            if (std.mem.indexOfScalar(u64, ids, n.volatile_id) == null) continue;
+            const moved = c.gpa.dupeSentinel(u8, new, 0) catch continue;
             c.gpa.free(n.dir_path);
             n.dir_path = moved;
         }
@@ -1568,15 +1584,18 @@ test "pending notifies follow a renamed directory" {
     defer t.deinit();
     const gpa = testing.allocator;
     const base: Notify = .{ .async_id = 0, .msg_id = 9, .session_id = 7, .tree_id = 3, .volatile_id = 1, .dir_path = undefined, .watch_tree = false, .protection = .none };
-    for ([_][]const u8{ "/srv/a", "/srv/a/sub", "/srv/ab" }) |p| {
+    // By handle, whatever the spelling: 1 and 2 are the renamed
+    // directory's opens; 3 is another directory's, spelled alike.
+    for ([_][]const u8{ "/srv/a", "/srv/A", "/srv/a" }, [_]u64{ 1, 2, 3 }) |p, id| {
         var n = base;
+        n.volatile_id = id;
         n.dir_path = try gpa.dupeSentinel(u8, p, 0);
         _ = try t.conn.queueNotify(n);
     }
-    t.conn.renameNotifies("/srv/a", "/srv/b");
+    t.conn.renameNotifies(&.{ 1, 2 }, "/srv/b");
     try testing.expectEqualStrings("/srv/b", t.conn.notifies.items[0].dir_path);
-    try testing.expectEqualStrings("/srv/b/sub", t.conn.notifies.items[1].dir_path);
-    try testing.expectEqualStrings("/srv/ab", t.conn.notifies.items[2].dir_path);
+    try testing.expectEqualStrings("/srv/b", t.conn.notifies.items[1].dir_path);
+    try testing.expectEqualStrings("/srv/a", t.conn.notifies.items[2].dir_path);
 }
 
 test "a change completes a notify on any spelling of its directory" {

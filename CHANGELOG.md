@@ -29,6 +29,10 @@ the version lives in [build.zig.zon](build.zig.zon), and each release is tagged 
 ### Fixed
 - Resource limits: a connection must sign in, or reach a guest share, within 60 s of connecting; connections count per IPv4 address or IPv6 /64 (256 each); file opens are capped per connection (a quarter of the descriptor limit, 16 to 16,384) and server-wide (keeping a descriptor for every allowed connection), pipe opens at 16 per connection, and byte-range locks at 64 per request, 1,024 per open, and 4,096 per file; closing many opens takes linear time. Past a limit, clients get `STATUS_INSUFFICIENT_RESOURCES`. `serve` raises its soft descriptor limit to the hard one at start.
 - LOCK now needs read or write data access, as on Windows.
+- Deleting or renaming a symlink now acts on the link, not its target, as on Windows and Samba; a rename gives the file's other handles its new name in any spelling; and a hard link reached through two shares is changed only through the share it was opened in. Renaming a file onto another name of itself is a name collision, not a silent change.
+- `zsmbd web` and the CLI could write files a running `serve` doesn't read and report success; they now ask `serve` for its files (`list sources` on the control socket) and refuse such a change.
+- Some console API failures closed the connection without a response; every failure now gets a JSON error, naming the file and line of a broken file.
+- Hand edits to the configuration and users files are checked by the same rules as the CLI, reported as `file:line`.
 - Turning `signing_required` on now drops every connection that negotiated without it, and refuses guests on shares even on connections opened before the change. Turning `encrypt` on now refuses a session whose sign-in straddled the change.
 - The control socket no longer crashes a Debug build when a peer goes silent: its 2 s timeouts go through `std.Io`.
 - Web console sessions travel in an `Authorization: Bearer` header the page keeps in `sessionStorage` (per tab), not a cookie, which browsers would also send to other servers on `localhost`.

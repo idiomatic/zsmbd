@@ -290,7 +290,7 @@ $("smb-form").addEventListener("submit", async (ev) => {
     $("smb-pw").value = $("smb-pw2").value = "";
     show(msg, "SMB password set.", "ok");
   } catch (e) {
-    show(msg, e.message, "err");
+    show(msg, "Password not set: " + e.message, "err");
   }
 });
 

@@ -244,7 +244,17 @@ pub const Admin = struct {
 
     // ------------------------------------------------------------ request handling
 
+    /// Answers one request. Every failure gets a response, so the page
+    /// shows what went wrong rather than "Failed to fetch"; only a broken
+    /// connection (or the console stopping) ends one unanswered.
     fn handle(a: *Admin, req: *http.Server.Request) !void {
+        a.handleOrFail(req) catch |e| switch (e) {
+            error.WriteFailed, error.Canceled => return e,
+            else => return a.respondFailure(req, e),
+        };
+    }
+
+    fn handleOrFail(a: *Admin, req: *http.Server.Request) !void {
         var arena_state = std.heap.ArenaAllocator.init(a.gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -419,6 +429,54 @@ pub const Admin = struct {
         return false;
     }
 
+    /// Whether a change to `part` reaches the running `serve` (or none
+    /// runs); if not, answers 409 (it reads that part elsewhere) or 502
+    /// (it couldn't be asked) and returns false, before anything changes.
+    fn reaches(a: *Admin, req: *http.Server.Request, arena: Allocator, part: db_mod.Part) !bool {
+        const path = a.control orelse return true;
+        const mine = try a.db.source(arena, part);
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        switch (control.reach(a.io, arena, path, part, mine, &buf)) {
+            .same, .no_server, .denied => return true,
+            .elsewhere => |theirs| {
+                var msg: [2 * std.fs.max_path_bytes + 256]u8 = undefined;
+                try respondError(req, .conflict, control.elsewhereMessage(&msg, part, theirs, mine));
+            },
+            .failed => |why| try respondError(req, .bad_gateway, try std.fmt.allocPrint(arena, "nothing was changed: the running serve couldn't be asked which files it reads ({s})", .{why})),
+        }
+        return false;
+    }
+
+    /// The response to a failure a handler didn't answer itself.
+    fn respondFailure(a: *Admin, req: *http.Server.Request, e: anyerror) !void {
+        switch (e) {
+            error.BadReply => return respondError(req, .bad_gateway, "the running serve sent a list the console can't read"),
+            error.OutOfMemory => return respondError(req, .internal_server_error, "the console ran out of memory"),
+            error.Store, error.Ephemeral, error.NoUserStore, error.NameTaken, error.NotFound => return a.respondStoreError(req, e),
+            else => {
+                std.log.warn("admin request failed: {s}", .{@errorName(e)});
+                return respondError(req, .internal_server_error, @errorName(e));
+            },
+        }
+    }
+
+    /// A refused change: 409 for an entry that can't change, 404 for one
+    /// that isn't there, 500 for a file that can't be read, parsed, or
+    /// written (with the store's message, which names the file and line),
+    /// else 400.
+    fn respondStoreError(a: *Admin, req: *http.Server.Request, e: anyerror) !void {
+        if (e == error.OutOfMemory) return e;
+        const status: http.Status = switch (e) {
+            error.Ephemeral, error.NoUserStore => .conflict,
+            error.NotFound => .not_found,
+            error.Store => .internal_server_error,
+            else => .bad_request,
+        };
+        var buf: [db_mod.Problem.max]u8 = undefined;
+        const problem = if (e == error.Store) a.db.problem(&buf) else "";
+        return respondError(req, status, if (problem.len > 0) problem else auth.describe(e));
+    }
+
     // ------------------------------------------------------------ API
 
     fn activity(a: *Admin, req: *http.Server.Request, arena: Allocator) !void {
@@ -452,9 +510,10 @@ pub const Admin = struct {
         auth.validateShareName(in.name) catch |e| return respondError(req, .bad_request, auth.describe(e));
         auth.validateSharePath(arena, in.path) catch |e| return respondError(req, .bad_request, auth.describe(e));
         auth.validateComment(in.comment) catch |e| return respondError(req, .bad_request, auth.describe(e));
-        if (try a.ephemeralShare(arena, in.name)) return respondStoreError(req, error.Ephemeral);
+        if (try a.ephemeralShare(arena, in.name)) return a.respondStoreError(req, error.Ephemeral);
+        if (!try a.reaches(req, arena, .config)) return;
         a.db.putShare(.{ .name = in.name, .path = in.path, .comment = in.comment, .read_only = in.read_only, .guest_ok = in.guest_ok }) catch |e|
-            return respondStoreError(req, e);
+            return a.respondStoreError(req, e);
         // Tightening revokes access clients already have, so they reconnect
         // under the new rules; relaxing changes apply to new connections.
         const disconnected = a.tell("share {s}", .{in.name});
@@ -463,8 +522,9 @@ pub const Admin = struct {
 
     fn deleteShare(a: *Admin, req: *http.Server.Request, arena: Allocator, query: []const u8) !void {
         const name = try queryParam(arena, query, "name") orelse return respondError(req, .bad_request, "missing name");
-        if (try a.ephemeralShare(arena, name)) return respondStoreError(req, error.Ephemeral);
-        if (!(a.db.deleteShare(name) catch |e| return respondStoreError(req, e))) return respondError(req, .not_found, "no such share");
+        if (try a.ephemeralShare(arena, name)) return a.respondStoreError(req, error.Ephemeral);
+        if (!try a.reaches(req, arena, .config)) return;
+        if (!(a.db.deleteShare(name) catch |e| return a.respondStoreError(req, e))) return respondError(req, .not_found, "no such share");
         const disconnected = a.tell("share {s}", .{name});
         return respondJson(req, arena, .{ .ok = true, .disconnected = disconnected });
     }
@@ -485,12 +545,13 @@ pub const Admin = struct {
         if (in.no_password and pw != null) return respondError(req, .bad_request, "a password can't be both set and cleared");
         // Everything that can be refused is, before the first change, so a
         // refused request changes nothing.
-        if (try a.ephemeralUser(arena, in.name)) return respondStoreError(req, error.Ephemeral);
-        const existing = try a.db.findUser(arena, in.name);
+        if (try a.ephemeralUser(arena, in.name)) return a.respondStoreError(req, error.Ephemeral);
+        const existing = a.db.findUser(arena, in.name) catch |e| return a.respondStoreError(req, e);
         if (existing == null) auth.validateUserName(in.name) catch |e| return respondError(req, .bad_request, auth.describe(e));
-        if (existing == null) auth.addUser(a.db, in.name) catch |e| return respondStoreError(req, e);
-        if (in.no_password) auth.clearPassword(a.gpa, a.db, in.name) catch |e| return respondStoreError(req, e);
-        if (pw) |p| auth.setPassword(a.gpa, a.db, in.name, p) catch |e| return respondStoreError(req, e);
+        if (!try a.reaches(req, arena, .users)) return;
+        if (existing == null) auth.addUser(a.db, in.name) catch |e| return a.respondStoreError(req, e);
+        if (in.no_password) auth.clearPassword(a.gpa, a.db, in.name) catch |e| return a.respondStoreError(req, e);
+        if (pw) |p| auth.setPassword(a.gpa, a.db, in.name, p) catch |e| return a.respondStoreError(req, e);
         // Losing the password ends the user's SMB connections.
         if (in.no_password) _ = a.tell("user {s}", .{in.name});
         return respondJson(req, arena, .{ .ok = true });
@@ -498,10 +559,11 @@ pub const Admin = struct {
 
     fn deleteUser(a: *Admin, req: *http.Server.Request, arena: Allocator, query: []const u8) !void {
         const name = try queryParam(arena, query, "name") orelse return respondError(req, .bad_request, "missing name");
-        if (try a.ephemeralUser(arena, name)) return respondStoreError(req, error.Ephemeral);
+        if (try a.ephemeralUser(arena, name)) return a.respondStoreError(req, error.Ephemeral);
+        if (!try a.reaches(req, arena, .users)) return;
         auth.deleteUser(a.db, name) catch |e| switch (e) {
             error.NotFound => return respondError(req, .not_found, "no such user"),
-            else => return respondStoreError(req, e),
+            else => return a.respondStoreError(req, e),
         };
         _ = a.tell("user {s}", .{name});
         return respondJson(req, arena, .{ .ok = true });
@@ -511,7 +573,7 @@ pub const Admin = struct {
         const Out = struct { key: []const u8, value: []const u8, default: []const u8, kind: []const u8, help: []const u8 };
         var out: [auth.settings.len]Out = undefined;
         for (auth.settings, &out) |s, *o| {
-            const v = try a.db.getSetting(arena, s.key);
+            const v = a.db.getSetting(arena, s.key) catch |e| return a.respondStoreError(req, e);
             o.* = .{ .key = s.key, .value = v orelse s.default, .default = s.default, .kind = @tagName(s.kind), .help = s.help };
         }
         return respondJson(req, arena, &out);
@@ -534,21 +596,12 @@ pub const Admin = struct {
                 return respondError(req, .bad_request, try std.fmt.allocPrint(arena, "{s}: {s}", .{ e.key_ptr.*, auth.describe(err) }));
             try values.append(arena, .{ .key = e.key_ptr.*, .value = v });
         }
-        for (values.items) |kv| try a.db.setSetting(kv.key, kv.value);
+        if (!try a.reaches(req, arena, .config)) return;
+        for (values.items) |kv| a.db.setSetting(kv.key, kv.value) catch |e| return a.respondStoreError(req, e);
         _ = a.tell("settings", .{});
         return respondJson(req, arena, .{ .ok = true });
     }
 };
-
-/// A refused change: 409 for an entry that can't change, else 400.
-fn respondStoreError(req: *http.Server.Request, e: anyerror) !void {
-    if (e == error.OutOfMemory) return e;
-    const status: http.Status = switch (e) {
-        error.Ephemeral, error.NoUserStore => .conflict,
-        else => .bad_request,
-    };
-    return respondError(req, status, auth.describe(e));
-}
 
 const json_headers = [_]http.Header{
     .{ .name = "content-type", .value = "application/json" },
@@ -817,4 +870,147 @@ fn readBody(r: *Io.Reader, head: []const u8) ![]const u8 {
     };
     r.toss(head.len);
     return r.take(len);
+}
+
+/// A console on files in a temporary directory, beside a stand-in `serve`
+/// on a real control socket, with one kept-alive connection to send
+/// requests on.
+const TestConsole = struct {
+    tmp: std.testing.TmpDir,
+    db: Db,
+    admin: Admin,
+    sock_buf: [std.fs.max_path_bytes]u8,
+    listener: *control.Listener,
+    http_listener: net.Server,
+    client: net.Stream,
+    task: Io.Future(void),
+    wbuf: [2048]u8,
+    rbuf: [8192]u8,
+    w: net.Stream.Writer,
+    r: net.Stream.Reader,
+    session: Token,
+
+    /// The stand-in `serve`: settings and shares from /etc/zsmbd.conf,
+    /// users from stdin, and one share whose name a hand edit gave a tab.
+    const Serve = struct {
+        fn share(_: ?*anyopaque, _: []const u8) usize {
+            return 0;
+        }
+        fn settings(_: ?*anyopaque) void {}
+        fn kick(_: ?*anyopaque, _: u64) bool {
+            return false;
+        }
+        fn users(_: ?*anyopaque, gpa: Allocator) anyerror![]db_mod.User {
+            return gpa.alloc(db_mod.User, 0);
+        }
+        fn shares(_: ?*anyopaque, gpa: Allocator) anyerror![]db_mod.Share {
+            const out = try gpa.alloc(db_mod.Share, 1);
+            errdefer gpa.free(out);
+            out[0] = try (db_mod.Share{ .name = "da\tta", .path = "/srv" }).dupe(gpa);
+            return out;
+        }
+        fn activity(_: ?*anyopaque, gpa: Allocator) anyerror![]u8 {
+            return gpa.dupe(u8, "{}\n");
+        }
+        fn source(_: ?*anyopaque, gpa: Allocator, part: db_mod.Part) anyerror!db_mod.Source {
+            return switch (part) {
+                .config => .{ .file = try gpa.dupe(u8, "/etc/zsmbd.conf") },
+                .users => .stdin,
+            };
+        }
+        const hooks: control.Hooks = .{ .share = share, .user = share, .settings = settings, .kick = kick, .users = users, .shares = shares, .activity = activity, .source = source };
+    };
+
+    fn init(t: *TestConsole) !void {
+        const gpa = std.testing.allocator;
+        const io = std.testing.io;
+        t.tmp = std.testing.tmpDir(.{});
+        errdefer t.tmp.cleanup();
+        var dbuf: [std.fs.max_path_bytes]u8 = undefined;
+        const dir = dbuf[0..try t.tmp.dir.realPath(io, &dbuf)];
+        var cbuf: [std.fs.max_path_bytes]u8 = undefined;
+        var ubuf: [std.fs.max_path_bytes]u8 = undefined;
+        t.db = try Db.openAt(gpa, io, .{
+            .config = try std.fmt.bufPrint(&cbuf, "{s}/c.conf", .{dir}),
+            .users = .{ .file = try std.fmt.bufPrint(&ubuf, "{s}/users", .{dir}) },
+        });
+        errdefer t.db.close();
+        const sock = try std.fmt.bufPrint(&t.sock_buf, "{s}/c.sock", .{dir});
+        if (sock.len > control.max_path) return error.SkipZigTest;
+        t.listener = try control.Listener.start(gpa, io, sock, Serve.hooks);
+        errdefer t.listener.stop();
+        t.admin = .{ .gpa = gpa, .io = io, .db = &t.db, .control = sock };
+        errdefer t.admin.deinit();
+        // A running console, for its token, served on a socket of the
+        // test's own.
+        try t.admin.start(try net.IpAddress.parse("127.0.0.1", 0));
+        var link_buf: [128]u8 = undefined;
+        const link = t.admin.signInLink(&link_buf).?;
+        const sign_in = link[std.mem.indexOf(u8, link, "#token=").? + 7 ..];
+        t.session = (try t.admin.signIn(sign_in)).?;
+        t.http_listener = try (try net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{});
+        t.client = try t.http_listener.socket.address.connect(io, .{ .mode = .stream });
+        t.admin.conns.store(1, .release);
+        t.task = try io.concurrent(Admin.connMain, .{ &t.admin, try t.http_listener.accept(io) });
+        t.w = t.client.writer(io, &t.wbuf);
+        t.r = t.client.reader(io, &t.rbuf);
+    }
+
+    fn deinit(t: *TestConsole) void {
+        const io = std.testing.io;
+        t.client.close(io);
+        t.task.await(io);
+        t.http_listener.deinit(io);
+        t.admin.deinit();
+        t.listener.stop();
+        t.db.close();
+        t.tmp.cleanup();
+    }
+
+    /// Sends one request; returns its status (`HTTP/1.1 200`) and body,
+    /// valid until the next request.
+    fn request(t: *TestConsole, method: []const u8, target: []const u8, body: []const u8) !struct { status: [12]u8, body: []const u8 } {
+        try t.w.interface.print("{s} {s} HTTP/1.1\r\nHost: localhost\r\nX-Zsmbd: 1\r\nAuthorization: Bearer {s}\r\nContent-Length: {d}\r\n\r\n{s}", .{ method, target, &t.session, body.len, body });
+        try t.w.interface.flush();
+        const head = try readHead(&t.r.interface);
+        const status = head[0..12].*;
+        return .{ .status = status, .body = try readBody(&t.r.interface, head) };
+    }
+};
+
+test "the console refuses a change that wouldn't reach serve, and answers every failure" {
+    const saved = std.testing.log_level;
+    std.testing.log_level = .err;
+    defer std.testing.log_level = saved;
+    var t: TestConsole = undefined;
+    try t.init();
+    defer t.deinit();
+
+    // serve takes its users from stdin: a user written to the console's
+    // file would never sign in.
+    const add = try t.request("PUT", "/api/users", "{\"name\":\"hal\"}");
+    try std.testing.expectEqualStrings("HTTP/1.1 409", &add.status);
+    try std.testing.expect(std.mem.indexOf(u8, add.body, "from stdin (--users -)") != null);
+    try std.testing.expectEqual(null, try t.db.findUser(std.testing.allocator, "hal"));
+    // Its settings come from another file.
+    const set = try t.request("PUT", "/api/settings", "{\"workgroup\":\"HOME\"}");
+    try std.testing.expectEqualStrings("HTTP/1.1 409", &set.status);
+    try std.testing.expect(std.mem.indexOf(u8, set.body, "from /etc/zsmbd.conf, not ") != null);
+    try std.testing.expectEqual(null, try t.db.getSetting(std.testing.allocator, "workgroup"));
+
+    // A list serve sends that doesn't parse is a 502, not a dropped
+    // connection.
+    const list = try t.request("GET", "/api/shares", "");
+    try std.testing.expectEqualStrings("HTTP/1.1 502", &list.status);
+
+    // Without a serve, a file with errors is a 500 naming its line.
+    t.admin.control = null;
+    try t.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "c.conf", .data = "workgroup = HOME\nbogus\n" });
+    const broken = try t.request("PUT", "/api/settings", "{\"workgroup\":\"PERIHELION\"}");
+    try std.testing.expectEqualStrings("HTTP/1.1 500", &broken.status);
+    try std.testing.expect(std.mem.indexOf(u8, broken.body, "c.conf:2: expected `key = value`") != null);
+    try std.testing.expect(std.mem.indexOf(u8, broken.body, "see above") == null);
+    // And with no serve to ask, changes go to the files.
+    const ok = try t.request("PUT", "/api/users", "{\"name\":\"hal\"}");
+    try std.testing.expectEqualStrings("HTTP/1.1 200", &ok.status);
 }

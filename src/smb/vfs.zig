@@ -214,6 +214,12 @@ fn lstatPath(path: [:0]const u8) Error!Info {
     return lstatAt(c.AT.FDCWD, path.ptr);
 }
 
+/// Whether nothing is at `path` (a final symlink is something).
+pub fn absent(path: [:0]const u8) bool {
+    _ = lstatPath(path) catch |e| return e == error.NotFound;
+    return false;
+}
+
 fn statFlags(dirfd: Fd, name: [*:0]const u8, flags: u32) Error!Info {
     if (is_linux) {
         var st: std.os.linux.Statx = undefined;
@@ -536,10 +542,25 @@ pub fn normalize(gpa: Allocator, smb_path: []const u8) PathError![]u8 {
 pub const Resolved = struct {
     /// Absolute host path (symlinks inside the share resolved).
     path: [:0]u8,
+    /// When the last component is a symlink, the link's own host path
+    /// (`path` is then its target's): deleting or renaming the name acts
+    /// on the link, as Windows and Samba do.
+    link: ?[:0]u8 = null,
     info: ?Info,
+
+    pub fn deinit(r: Resolved, gpa: Allocator) void {
+        gpa.free(r.path);
+        if (r.link) |l| gpa.free(l);
+    }
+
+    /// The directory entry the name is: the link itself, or the file.
+    pub fn entry(r: Resolved) [:0]const u8 {
+        return r.link orelse r.path;
+    }
 };
 
-fn underRoot(root: []const u8, p: []const u8) bool {
+/// Whether host path `p` is `root` or beneath it.
+pub fn underRoot(root: []const u8, p: []const u8) bool {
     if (std.mem.eql(u8, root, "/")) return true;
     if (!std.mem.startsWith(u8, p, root)) return false;
     return p.len == root.len or p[root.len] == '/';
@@ -587,8 +608,10 @@ pub fn resolve(gpa: Allocator, root: []const u8, rel: []const u8) Error!Resolved
         const last = it.peek() == null;
         const next = try resolveEntry(gpa, root, cur, comp, last);
         gpa.free(cur);
-        cur = next.path;
         if (last) return next;
+        // A directory reached through a link is named by its own path.
+        if (next.link) |l| gpa.free(l);
+        cur = next.path;
         const i = next.info orelse return error.PathNotFound;
         if (i.kind != .dir) return error.PathNotFound;
     }
@@ -597,7 +620,8 @@ pub fn resolve(gpa: Allocator, root: []const u8, rel: []const u8) Error!Resolved
 
 /// The entry `name` of directory `dir`, matched case-insensitively when
 /// no exact match exists, and followed when it is a symlink that stays in
-/// the share. The returned path is the caller's.
+/// the share (keeping the link's own path in `link`). The returned paths
+/// are the caller's.
 fn resolveEntry(gpa: Allocator, root: []const u8, dir: [:0]const u8, name: []const u8, last: bool) Error!Resolved {
     var path = try joinZ(gpa, dir, name);
     errdefer gpa.free(path);
@@ -617,10 +641,9 @@ fn resolveEntry(gpa: Allocator, root: []const u8, dir: [:0]const u8, name: []con
     if (i.kind != .symlink) return .{ .path = path, .info = i };
     // A dangling or looping link is absent: it can't be opened.
     const target = realpath(gpa, path) catch return if (last) error.NotFound else error.PathNotFound;
-    gpa.free(path);
-    path = target;
-    if (!underRoot(root, path)) return error.AccessDenied;
-    return .{ .path = path, .info = try statPath(path) };
+    errdefer gpa.free(target);
+    if (!underRoot(root, target)) return error.AccessDenied;
+    return .{ .path = target, .link = path, .info = try statPath(target) };
 }
 
 pub fn basename(p: []const u8) []const u8 {

@@ -19,6 +19,8 @@ const fail = tf.fail;
 const trim = tf.trim;
 const Change = db.Change;
 const User = db.User;
+const names = @import("names.zig");
+const Problem = tf.Problem;
 
 pub const UserRec = struct {
     name: []u8,
@@ -35,10 +37,10 @@ pub const Users = struct {
     /// blank lines, and order. Holds hashes: wiped when replaced.
     text: []u8 = &.{},
 
-    pub fn open(gpa: Allocator, io: Io, path: []const u8) Error!*Users {
+    pub fn open(gpa: Allocator, io: Io, path: []const u8, report: ?*Problem) Error!*Users {
         const u = try gpa.create(Users);
         // Once `file` is open, `close` frees `u` too.
-        u.* = .{ .gpa = gpa, .file = File.open(gpa, io, path) catch |e| {
+        u.* = .{ .gpa = gpa, .file = File.open(gpa, io, path, report) catch |e| {
             gpa.destroy(u);
             return e;
         } };
@@ -71,7 +73,7 @@ pub const Users = struct {
     fn refresh(u: *Users) Error!void {
         const f = if (u.file) |*f| f else return;
         const text = try f.changed() orelse return;
-        if (parseUsers(u.gpa, f.path, text)) |users| {
+        if (parseUsers(u.gpa, &f.parse_error, f.path, text)) |users| {
             u.clear();
             u.users = users;
             freeSecret(u.gpa, u.text);
@@ -81,7 +83,7 @@ pub const Users = struct {
         } else |e| {
             freeSecret(u.gpa, text);
             if (e == error.OutOfMemory) return e;
-            f.broken = true;
+            f.markBroken();
         }
     }
 
@@ -214,8 +216,10 @@ pub fn freeUsers(gpa: Allocator, users: *std.ArrayList(UserRec)) void {
     users.deinit(gpa);
 }
 
-/// Parses users-file text; `file` names it in error messages.
-pub fn parseUsers(gpa: Allocator, file: []const u8, text: []const u8) Error!std.ArrayList(UserRec) {
+/// Parses users-file text; `file` names it in error messages, which go to
+/// `p` too. Names are checked by the store's rules (names.zig), as policy
+/// checks every change, so a hand edit can't load what `user add` refuses.
+pub fn parseUsers(gpa: Allocator, p: ?*Problem, file: []const u8, text: []const u8) Error!std.ArrayList(UserRec) {
     var users: std.ArrayList(UserRec) = .empty;
     errdefer freeUsers(gpa, &users);
     var it = std.mem.splitScalar(u8, text, '\n');
@@ -229,18 +233,19 @@ pub fn parseUsers(gpa: Allocator, file: []const u8, text: []const u8) Error!std.
         var count: usize = 0;
         var fields = std.mem.splitScalar(u8, l, ':');
         while (fields.next()) |x| : (count += 1) {
-            if (count == 3) return fail("{s}:{d}: expected name:nt_hash", .{ file, n });
+            if (count == 3) return fail(p, "{s}:{d}: expected name:nt_hash", .{ file, n });
             f[count] = trim(x);
         }
-        if (count < 2 or f[0].len == 0) return fail("{s}:{d}: expected name:nt_hash", .{ file, n });
+        if (count < 2 or f[0].len == 0) return fail(p, "{s}:{d}: expected name:nt_hash", .{ file, n });
+        names.userName(f[0]) catch |e| return fail(p, "{s}:{d}: {s}", .{ file, n, names.describe(e) });
         var nt: ?[16]u8 = null;
         if (f[1].len != 0) {
             var h: [16]u8 = undefined;
-            if (f[1].len != 32) return fail("{s}:{d}: nt_hash is 32 hex digits", .{ file, n });
-            _ = std.fmt.hexToBytes(&h, f[1]) catch return fail("{s}:{d}: nt_hash is 32 hex digits", .{ file, n });
+            if (f[1].len != 32) return fail(p, "{s}:{d}: nt_hash is 32 hex digits", .{ file, n });
+            _ = std.fmt.hexToBytes(&h, f[1]) catch return fail(p, "{s}:{d}: nt_hash is 32 hex digits", .{ file, n });
             nt = h;
         }
-        for (users.items) |u| if (std.ascii.eqlIgnoreCase(u.name, f[0])) return fail("{s}:{d}: user {s} appears twice", .{ file, n, f[0] });
+        for (users.items) |u| if (std.ascii.eqlIgnoreCase(u.name, f[0])) return fail(p, "{s}:{d}: user {s} appears twice", .{ file, n, f[0] });
         const name = try gpa.dupe(u8, f[0]);
         errdefer gpa.free(name);
         try users.append(gpa, .{ .name = name, .nt_hash = nt });
@@ -263,7 +268,7 @@ test "users file round trip and outside edits" {
     defer tmp.cleanup();
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     // The directory is created when missing.
-    const u = try Users.open(testing.allocator, testing.io, try tmpPath(&tmp, &buf, "etc/users"));
+    const u = try Users.open(testing.allocator, testing.io, try tmpPath(&tmp, &buf, "etc/users"), null);
     defer u.close();
 
     const h: [16]u8 = @splat(0xab);
@@ -320,9 +325,10 @@ test "in memory, users change and nothing is written" {
 test "fuzz: users file parsing" {
     try @import("../shared/fuzz.zig").run({}, struct {
         fn one(_: void, in: []const u8) !void {
-            var users = parseUsers(testing.allocator, "fuzz.users", in) catch return;
+            var users = parseUsers(testing.allocator, null, "fuzz.users", in) catch return;
             defer freeUsers(testing.allocator, &users);
-            for (users.items) |u| try testing.expect(u.name.len > 0);
+            // What loads passes the rules `user add` is checked by.
+            for (users.items) |u| try names.userName(u.name);
         }
     }.one, &.{ "# h\nhal:00112233445566778899aabbccddeeff\nadmin:\n", "art:00112233445566778899AABBCCDDEEFF:$a\n" });
 }
@@ -335,10 +341,19 @@ test "a file that doesn't parse fails to open" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var buf: [std.fs.max_path_bytes]u8 = undefined;
-    for ([_][]const u8{ "hal:nothex\n", "hal\n", "hal:::\n", ":00112233445566778899aabbccddeeff\n" }) |text| {
+    for ([_][]const u8{ "hal:nothex\n", "hal\n", "hal:::\n", ":00112233445566778899aabbccddeeff\n", "h\tal:\n", "a@b:\n", "\x1b[2Jhal:\n" }) |text| {
         try tmp.dir.writeFile(testing.io, .{ .sub_path = "users", .data = text });
-        try testing.expectError(error.Store, Users.open(testing.allocator, testing.io, try tmpPath(&tmp, &buf, "users")));
+        try testing.expectError(error.Store, Users.open(testing.allocator, testing.io, try tmpPath(&tmp, &buf, "users"), null));
     }
+}
+
+test "a hand-edited name is checked as user add checks it, naming the line" {
+    const saved = std.testing.log_level;
+    std.testing.log_level = .err;
+    defer std.testing.log_level = saved;
+    var p: Problem = .{};
+    try testing.expectError(error.Store, parseUsers(testing.allocator, &p, "u", "# team\nhal:\nh\tal:\n"));
+    try testing.expectStringStartsWith(p.text(), "u:3: user names are");
 }
 
 test "rewrites keep comments, blank lines, and order" {
@@ -358,7 +373,7 @@ test "rewrites keep comments, blank lines, and order" {
         \\
     });
     var buf: [std.fs.max_path_bytes]u8 = undefined;
-    const u = try Users.open(testing.allocator, testing.io, try tmpPath(&tmp, &buf, "users"));
+    const u = try Users.open(testing.allocator, testing.io, try tmpPath(&tmp, &buf, "users"), null);
     defer u.close();
     const h: [16]u8 = @splat(0xab);
     try u.putUser("art", .{ .set = h });

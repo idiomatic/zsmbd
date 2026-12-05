@@ -151,7 +151,7 @@ const Serving = struct {
     srv: *smbd.Server,
 
     fn hooks(s: *Serving) control.Hooks {
-        return .{ .ctx = s, .share = share, .user = user, .settings = settings, .kick = kick, .users = users, .shares = shares, .activity = activity };
+        return .{ .ctx = s, .share = share, .user = user, .settings = settings, .kick = kick, .users = users, .shares = shares, .activity = activity, .source = source };
     }
 
     fn from(ctx: ?*anyopaque) *Serving {
@@ -195,6 +195,12 @@ const Serving = struct {
 
     fn shares(ctx: ?*anyopaque, gpa: Allocator) anyerror![]store.Share {
         return from(ctx).c.db.listShares(gpa);
+    }
+
+    /// Resolved at each request, as the CLI and console resolve theirs, so
+    /// a file created or moved since the start compares alike.
+    fn source(ctx: ?*anyopaque, gpa: Allocator, part: store.Part) anyerror!store.Source {
+        return from(ctx).c.db.source(gpa, part);
     }
 
     /// One line of JSON, which the web console passes to its page unread.

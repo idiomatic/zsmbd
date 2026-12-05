@@ -33,21 +33,14 @@ accepted as a limit (noted where it applies, with why).
 
 From the 2026-12-04 code review, security audit, and documentation audit
 of `12a4687` (covering `facf08e..12a4687`), with the 2026-11-29 findings
-still open, less those fixed since (the High, and the security Mediums
-but `Node.path`); most severe first. Line numbers are as of `12a4687`.
+still open, less those fixed since (the High and every Medium, and the
+Lows fixed with them); most severe first. Line numbers are as of
+`12a4687`.
 "Reproduced" means run (a scratch test or build); the rest were read
 from code.
 
 #### Security: SMB clients
 
-* **Low–medium.** `Node.path` is the last opener's path
-  ([server.zig](src/smb/server.zig) `getNode`), used by
-  delete-on-close, rename, `setTimesPath`, `chmodPath`, and
-  `statOpen`: with hard links or bind mounts across shares, a client
-  acts on the other share's path, even a read-only one. `getNode`
-  rewrites it before the sharing and delete-pending checks
-  ([files.zig:499](src/smb/files.zig:499)), so even a refused open moves
-  it. Keep the path per open, or check it is under the tree's root.
 * **Low.** Copy chunk charges credits for the IOCTL's size, not the
   data ([files.zig:1558](src/smb/files.zig:1558),
   [conn.zig:619](src/smb/conn.zig:619)): one 4 MiB frame asks for about
@@ -141,43 +134,19 @@ from code.
 
 #### Bugs: SMB
 
-* **Medium.** Deleting or renaming a symlink acts on its target
-  ([vfs.zig:617](src/smb/vfs.zig:617), [files.zig:636](src/smb/files.zig:636),
-  [files.zig:1351](src/smb/files.zig:1351)): `resolve` replaces the
-  link's path with the target's, so delete-on-close unlinks the target
-  and leaves the link dangling, and a rename moves the target. Windows
-  and Samba act on the link. Fix: `lstat` the open's own name before a
-  delete or rename and refuse a symlink, or keep the link's own path
-  per open. (Reproduced.)
-* **Medium.** On case-insensitive host file systems a node's path keeps
-  its latest opener's spelling, and `renameNodes` rewrites paths by
-  exact prefix, so renaming `foo` leaves a node opened as `FOO/x` with a
-  stale path, used by delete-pending `unlink`, `setTimesPath`,
-  `chmodPath`, and descriptor-less `statOpen`. A rename also updates
-  only the renaming handle's `rel_path`, so the node's other handles
-  (perhaps another connection's) report the old name. `renameNotifies`
-  ([conn.zig:308](src/smb/conn.zig:308)) matches exactly too, so a
-  notify queued under another spelling doesn't follow a renamed
-  directory. Key on `(dev, ino)`, or canonicalize the spelling in
-  `resolve`; match notifies with `eqlFold` and `underFold`.
 * **Low.** A CREATE of an existing file with delete-on-close that fails
   after registering deletes the file ([files.zig:411](src/smb/files.zig:411)):
   `delete_on_close` is set first and `closeOpen` honors it. Set it after
   the last fallible step. (Reproduced.)
-* **Low.** Out of memory at the last close drops a pending delete
-  ([files.zig:633](src/smb/files.zig:633)): the path copy fails before
-  the unlink. Unlink `n.path` first. (Reproduced.)
+* **Low.** Out of memory when a delete-on-close handle closes while
+  others remain open drops the pending delete (a last close no longer
+  allocates). Copy the name without allocating, or keep a spare.
 * **Low.** A replacing rename checks the target is not open under one
   lock hold and renames under another
   ([files.zig:1452](src/smb/files.zig:1452), [files.zig:1463](src/smb/files.zig:1463)),
   and a target that appears meanwhile is replaced unchecked; the
   replaced file's node then names the renamed file. Re-check under the
   lock just before `vfs.rename`.
-* **Low.** A same-inode target is treated as a case-only rename
-  ([files.zig:1442](src/smb/files.zig:1442)): renaming `a.txt` onto its
-  hard link `b.txt` replaces `b.txt` without ReplaceIfExists, and a
-  symlink target misplaces the file. Treat it as case-only only when
-  the names fold equal.
 * **Low.** The case-only rename's temporary name is predictable and its
   first step overwrites ([files.zig:1489](src/smb/files.zig:1489)
   `renameCase`). Use `vfs.renameNew` and retry on `Exists`.
@@ -218,27 +187,6 @@ from code.
 
 #### Bugs: zsmbd
 
-* **Medium.** The console and CLI can edit files `serve` doesn't read:
-  they show `serve`'s lists but write their own `--config` and
-  `--users` ([server.zig:396](src/web/server.zig:396),
-  [cli.zig:306](src/cli.zig:306)), so with `serve` on `--users -`, a
-  new user is written, reported as success, and never appears or signs
-  in. Fix: have `serve` report its sources (a `list sources` reply) and
-  refuse (409, exit 1) or warn on a mismatch. (Reproduced.)
-* **Medium.** Some console API errors get no HTTP response
-  ([server.zig:176](src/web/server.zig:176)): store errors in
-  `putSettings`, `getSettings`, the list fallbacks, and `findUser`, and
-  `error.BadReply`, propagate, and `connMain` closes the socket, so the
-  page sees only "Failed to fetch". Route them through
-  `respondStoreError`, answer the rest with a JSON 500 or 502, and keep
-  a catch-all that responds. (Reproduced.)
-* **Low.** Hand edits skip validation ([textconf.zig:232](src/store/textconf.zig:232),
-  [textusers.zig:218](src/store/textusers.zig:218)): a tab, escape, or
-  other control character, a relative path, or a reserved name is
-  loaded as is; a tab in a comment or name breaks `parseShareLine` and
-  with it every console share or user request, and `share list` prints
-  escape sequences to the terminal. Run the policy validators on load,
-  reporting `file:line`. (Reproduced.)
 * **Low.** Each edit replaces the file
   ([textfile.zig:72](src/store/textfile.zig:72)), taking the editor's
   owner, a fixed mode, and replacing a symlink; `sudo zsmbd user passwd`
@@ -254,11 +202,6 @@ from code.
 * **Low.** Read-only commands create a mistyped path's directories
   ([textfile.zig:35](src/store/textfile.zig:35)); create them only on
   write. (Reproduced.)
-* **Low.** A broken file ends with `cannot open the store: Store`
-  ([main.zig:67](src/main.zig:67)), and the console's 400 says "see
-  above" about a terminal the page can't see
-  ([auth.zig:36](src/policy/auth.zig:36)). Name the file and line.
-  (Reproduced.)
 * **Low.** `settings` always replies `ok 0`
   ([control.zig:130](src/control/control.zig:130)), so the CLI and
   console never report drops from turning on `encrypt` or
@@ -289,8 +232,6 @@ from code.
 * **Info.** zsmbt's run directory reveals half the random password
   ([test/torture/main.zig:159](test/torture/main.zig:159)); draw them
   separately.
-* **Info.** [store.zig:6](src/store/store.zig:6) says the SMB and web
-  threads share the mutex; the console is now another process.
 
 #### Docs
 
@@ -324,7 +265,7 @@ from code.
 #### Tests
 
 * Untested: allocation failure in `dispatch` beyond CREATE and
-  QUERY_DIRECTORY; a second handle across a rename; `max_notifies`;
+  QUERY_DIRECTORY; `max_notifies`;
   `writeFrame`'s timeout drop; `setConfig`'s tightening end to end;
   "unlink under the lock"; `renameCase`'s rollback; and each finding
   above marked reproduced (the scratch tests are a start).

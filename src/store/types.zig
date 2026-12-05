@@ -54,6 +54,26 @@ pub const Share = struct {
     }
 };
 
+/// The store's two parts: settings with shares, and users.
+pub const Part = enum { config, users };
+
+/// Where a part of the store comes from.
+pub const Source = union(enum) {
+    /// No file: in memory, ending with the process.
+    memory,
+    /// Users-file lines read from stdin at start (`--users -`).
+    stdin,
+    /// A file, by its canonical absolute path.
+    file: []const u8,
+
+    pub fn eql(a: Source, b: Source) bool {
+        return switch (a) {
+            .memory, .stdin => std.meta.activeTag(a) == std.meta.activeTag(b),
+            .file => |p| b == .file and std.mem.eql(u8, p, b.file),
+        };
+    }
+};
+
 /// How `putUser` treats the stored NT hash.
 pub fn Change(comptime T: type) type {
     return union(enum) { keep, clear, set: T };

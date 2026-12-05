@@ -3,7 +3,8 @@
 //! (textusers.zig); either part lives in memory instead when no file is
 //! given. Ephemeral shares and users (ephemeral.zig) sit beside them: given
 //! to `serve`, never changed, and refused a name a stored entry has. All
-//! access is serialized through a mutex; the SMB and web threads share it.
+//! access is serialized through a mutex, which `serve`'s SMB connections
+//! and control socket share (the web console is a process of its own).
 
 const std = @import("std");
 const Io = std.Io;
@@ -14,6 +15,11 @@ pub const parseBool = textconf.parseBool;
 pub const setting_keys = types.setting_keys;
 const textusers = @import("textusers.zig");
 const ephemeral = @import("ephemeral.zig");
+const tf = @import("textfile.zig");
+pub const names = @import("names.zig");
+pub const Problem = tf.Problem;
+pub const Source = types.Source;
+pub const Part = types.Part;
 
 pub const Error = types.Error;
 pub const Change = types.Change;
@@ -21,6 +27,10 @@ pub const Share = types.Share;
 pub const User = types.User;
 pub const freeShares = types.freeShares;
 pub const freeUsers = types.freeUsers;
+
+pub fn freeSource(gpa: Allocator, s: Source) void {
+    if (s == .file) gpa.free(s.file);
+}
 pub const userLine = textusers.formatLine;
 pub const parseUsers = textusers.parseUsers;
 pub const UserRec = textusers.UserRec;
@@ -32,6 +42,9 @@ pub const Db = struct {
     /// Null when users come from stdin (`--users -`): every user is ephemeral.
     users: ?*textusers.Users,
     ephemeral: ephemeral.Ephemeral = .{},
+    /// The last problem's message (guarded by `mutex`); on the heap, so the
+    /// files' pointers to it survive the Db's moves.
+    last_problem: *Problem,
     mutex: Io.Mutex = .init,
     io: Io,
 
@@ -55,14 +68,17 @@ pub const Db = struct {
     };
 
     pub fn openAt(gpa: Allocator, io: Io, loc: Location) Error!Db {
-        const conf = if (loc.config) |p| try textconf.Conf.open(gpa, io, p) else try textconf.Conf.memory(gpa);
+        const last = try gpa.create(Problem);
+        errdefer gpa.destroy(last);
+        last.* = .{};
+        const conf = if (loc.config) |p| try textconf.Conf.open(gpa, io, p, last) else try textconf.Conf.memory(gpa, last);
         errdefer conf.close();
         const users: ?*textusers.Users = switch (loc.users) {
             .memory => try textusers.Users.memory(gpa),
-            .file => |p| try textusers.Users.open(gpa, io, p),
+            .file => |p| try textusers.Users.open(gpa, io, p, last),
             .stdin => null,
         };
-        return .{ .gpa = gpa, .conf = conf, .users = users, .io = io };
+        return .{ .gpa = gpa, .conf = conf, .users = users, .io = io, .last_problem = last };
     }
 
     /// Everything in memory (tests, and `serve` given no files).
@@ -74,6 +90,31 @@ pub const Db = struct {
         db.ephemeral.deinit(db.gpa);
         db.conf.close();
         if (db.users) |u| u.close();
+        db.gpa.destroy(db.last_problem);
+    }
+
+    /// The message of the last `error.Store` (file and line, for a file
+    /// that doesn't parse), copied into `buf`; empty if none. Another
+    /// caller's failure in between replaces it.
+    pub fn problem(db: *Db, buf: []u8) []const u8 {
+        db.mutex.lockUncancelable(db.io);
+        defer db.mutex.unlock(db.io);
+        const t = db.last_problem.text();
+        const n = @min(buf.len, t.len);
+        @memcpy(buf[0..n], t[0..n]);
+        return buf[0..n];
+    }
+
+    /// Where `part` comes from, a file by its canonical path (allocated
+    /// with `gpa`, as `freeSource` frees it).
+    pub fn source(db: *Db, gpa: Allocator, part: Part) Error!Source {
+        db.mutex.lockUncancelable(db.io);
+        defer db.mutex.unlock(db.io);
+        const f = switch (part) {
+            .config => if (db.conf.file) |*f| f else return .memory,
+            .users => if (db.users) |u| (if (u.file) |*f| f else return .memory) else return .stdin,
+        };
+        return .{ .file = try f.canonical(gpa) };
     }
 
     // ------------------------------------------------------------ ephemeral entries
@@ -250,6 +291,37 @@ test "ephemeral entries are listed, can't change, and can't take a stored name" 
     // Stored entries still change.
     try testing.expect(try db.deleteShare("kept"));
     try testing.expect(try db.deleteUser("hal"));
+}
+
+test "sources name each part's file by its canonical path" {
+    const saved = std.testing.log_level;
+    std.testing.log_level = .err;
+    defer std.testing.log_level = saved;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(testing.io, &buf)];
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    // A roundabout name for a file not yet written.
+    const roundabout = try std.fmt.bufPrint(&pbuf, "{s}/sub/../c.conf", .{dir});
+    try tmp.dir.createDirPath(testing.io, "sub");
+    var db = try Db.openAt(testing.allocator, testing.io, .{ .config = roundabout, .users = .stdin });
+    defer db.close();
+    const c = try db.source(testing.allocator, .config);
+    defer freeSource(testing.allocator, c);
+    var want: [std.fs.max_path_bytes]u8 = undefined;
+    try testing.expectEqualStrings(try std.fmt.bufPrint(&want, "{s}/c.conf", .{dir}), c.file);
+    try testing.expect((try db.source(testing.allocator, .users)) == .stdin);
+    var mem = try Db.memory(testing.allocator, testing.io);
+    defer mem.close();
+    try testing.expect((try mem.source(testing.allocator, .config)) == .memory);
+    try testing.expect((try mem.source(testing.allocator, .users)) == .memory);
+
+    // A file that doesn't parse: its problem names file and line.
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "c.conf", .data = "bogus\n" });
+    try testing.expectError(error.Store, db.setSetting("workgroup", "X"));
+    var pb: [Problem.max]u8 = undefined;
+    try testing.expect(std.mem.indexOf(u8, db.problem(&pb), "c.conf:1: expected") != null);
 }
 
 test "users from stdin are the only users, and none can change" {

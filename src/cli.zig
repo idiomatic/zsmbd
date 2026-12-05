@@ -140,6 +140,7 @@ fn setCmd(c: *Cli) !void {
     const raw = try c.need();
     if (c.next() != null) return error.Usage;
     const value = try auth.normalizeSetting(key, raw);
+    try reaches(c, .config);
     try c.db.setSetting(key, value);
     tell(c, "settings", "");
 }
@@ -218,19 +219,23 @@ fn userCmd(c: *Cli) !void {
     const login = try c.need();
     if (c.next() != null) return error.Usage;
     if (std.mem.eql(u8, sub, "add")) {
+        try reaches(c, .users);
         if (try c.db.findUser(c.gpa, login)) |u| {
             c.gpa.free(u.name);
             return error.UserExists;
         }
         try auth.addUser(c.db, login);
     } else if (std.mem.eql(u8, sub, "nopasswd")) {
+        try reaches(c, .users);
         try auth.clearPassword(c.gpa, c.db, login);
     } else if (std.mem.eql(u8, sub, "passwd")) {
+        try reaches(c, .users);
         c.gpa.free((try c.db.findUser(c.gpa, login) orelse return error.NotFound).name);
         const pw = try readPassword(c);
         defer freeSecret(c, pw);
         try auth.setPassword(c.gpa, c.db, login, pw);
     } else if (std.mem.eql(u8, sub, "del")) {
+        try reaches(c, .users);
         try auth.deleteUser(c.db, login);
     } else return error.Usage;
     tell(c, "user", login);
@@ -274,9 +279,11 @@ fn shareCmd(c: *Cli) !void {
         const shares = try c.db.listShares(c.gpa);
         defer db_mod.freeShares(c.gpa, shares);
         for (shares) |s| if (std.ascii.eqlIgnoreCase(s.name, name)) return error.ShareExists;
+        try reaches(c, .config);
         try c.db.putShare(.{ .name = name, .path = path });
     } else if (std.mem.eql(u8, sub, "del")) {
         if (c.next() != null) return error.Usage;
+        try reaches(c, .config);
         if (!try c.db.deleteShare(name)) return error.NotFound;
     } else {
         // Changes to one option of an existing share.
@@ -295,6 +302,7 @@ fn shareCmd(c: *Cli) !void {
         else if (std.mem.eql(u8, sub, "guest")) share.guest_ok = true //
         else if (std.mem.eql(u8, sub, "noguest")) share.guest_ok = false //
         else return error.Usage;
+        try reaches(c, .config);
         try c.db.putShare(share);
     }
     tell(c, "share", name);
@@ -317,6 +325,29 @@ fn listFromServe(c: *Cli, what: control.List) !bool {
         .failed => |why| std.debug.print("zsmbd: warning: a running server wasn't asked ({s}); its ephemeral entries aren't shown\n", .{why}),
     }
     return false;
+}
+
+/// Refuses (exit 1) a change to `part` that a running `serve` on this
+/// socket wouldn't see: it reads that part from another file, stdin, or
+/// memory, while this command writes its own file. Without a `serve`, the
+/// change goes to the file, for the next one to read.
+fn reaches(c: *Cli, part: db_mod.Part) !void {
+    const path = c.control orelse return;
+    const mine = try c.db.source(c.gpa, part);
+    defer db_mod.freeSource(c.gpa, mine);
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    switch (control.reach(c.io, c.gpa, path, part, mine, &buf)) {
+        .same, .no_server, .denied => {},
+        .elsewhere => |theirs| {
+            var msg: [2 * std.fs.max_path_bytes + 256]u8 = undefined;
+            std.debug.print("zsmbd: {s}\n", .{control.elsewhereMessage(&msg, part, theirs, mine)});
+            return error.Reported;
+        },
+        .failed => |why| {
+            std.debug.print("zsmbd: nothing was changed: the running serve couldn't be asked which files it reads ({s}); --socket none skips asking\n", .{why});
+            return error.Reported;
+        },
+    }
 }
 
 /// Tells a running `serve` on this store (through its control socket) about
@@ -451,4 +482,63 @@ test "share add refuses an existing share" {
     try testing.expectEqual(@as(usize, 1), shares.len);
     try testing.expectEqualStrings("/tmp", shares[0].path);
     try testing.expect(shares[0].read_only);
+}
+
+test "a change a running serve wouldn't read is refused; one it reads goes through" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = dbuf[0..try tmp.dir.realPath(io, &dbuf)];
+    var ubuf: [std.fs.max_path_bytes]u8 = undefined;
+    const users = try std.fmt.bufPrint(&ubuf, "{s}/users", .{dir});
+    var sbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const sock = try std.fmt.bufPrint(&sbuf, "{s}/users.sock", .{dir});
+    if (sock.len > control.max_path) return error.SkipZigTest;
+    // The users file, named the long way round, as a CLI given `./users`
+    // in another directory would.
+    var rbuf: [std.fs.max_path_bytes]u8 = undefined;
+    var db = try Db.openAt(gpa, io, .{ .users = .{ .file = try std.fmt.bufPrint(&rbuf, "{s}/./users", .{dir}) } });
+    defer db.close();
+
+    // A stand-in serve reading users from `Serve.users`.
+    const Serve = struct {
+        var from: db_mod.Source = .stdin;
+        fn n(_: ?*anyopaque, _: []const u8) usize {
+            return 0;
+        }
+        fn settings(_: ?*anyopaque) void {}
+        fn kick(_: ?*anyopaque, _: u64) bool {
+            return false;
+        }
+        fn listUsers(_: ?*anyopaque, g: Allocator) anyerror![]db_mod.User {
+            return g.alloc(db_mod.User, 0);
+        }
+        fn listShares(_: ?*anyopaque, g: Allocator) anyerror![]db_mod.Share {
+            return g.alloc(db_mod.Share, 0);
+        }
+        fn activity(_: ?*anyopaque, g: Allocator) anyerror![]u8 {
+            return g.dupe(u8, "{}\n");
+        }
+        fn source(_: ?*anyopaque, g: Allocator, part: db_mod.Part) anyerror!db_mod.Source {
+            if (part == .config) return .memory;
+            return if (from == .file) .{ .file = try g.dupe(u8, from.file) } else from;
+        }
+    };
+    const l = try control.Listener.start(gpa, io, sock, .{ .share = Serve.n, .user = Serve.n, .settings = Serve.settings, .kick = Serve.kick, .users = Serve.listUsers, .shares = Serve.listShares, .activity = Serve.activity, .source = Serve.source });
+    defer l.stop();
+
+    var buf: [256]u8 = undefined;
+    var w: Io.Writer = .fixed(&buf);
+    var c: Cli = .{ .gpa = gpa, .io = io, .db = &db, .out = &w, .args = &.{ "add", "hal" }, .control = sock };
+    try testing.expectError(error.Reported, userCmd(&c));
+    try testing.expectEqual(null, try db.findUser(gpa, "hal"));
+
+    Serve.from = .{ .file = users };
+    c.pos = 0;
+    try userCmd(&c);
+    const hal = (try db.findUser(gpa, "hal")).?;
+    gpa.free(hal.name);
 }

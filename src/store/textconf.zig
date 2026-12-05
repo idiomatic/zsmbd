@@ -24,6 +24,9 @@ const fail = tf.fail;
 const trim = tf.trim;
 const Share = db.Share;
 
+const names = @import("names.zig");
+const Problem = tf.Problem;
+
 const Setting = struct { key: []u8, value: []u8 };
 
 /// Settings and shares in one configuration file.
@@ -34,11 +37,13 @@ pub const Conf = struct {
     text: []u8 = &.{},
     settings: std.ArrayList(Setting) = .empty,
     shares: std.ArrayList(Share) = .empty,
+    /// Where problems are reported (the store's).
+    report: ?*Problem = null,
 
-    pub fn open(gpa: Allocator, io: Io, path: []const u8) Error!*Conf {
+    pub fn open(gpa: Allocator, io: Io, path: []const u8, report: ?*Problem) Error!*Conf {
         const c = try gpa.create(Conf);
         // Once `file` is open, `close` frees `c` too.
-        c.* = .{ .gpa = gpa, .file = File.open(gpa, io, path) catch |e| {
+        c.* = .{ .gpa = gpa, .report = report, .file = File.open(gpa, io, path, report) catch |e| {
             gpa.destroy(c);
             return e;
         } };
@@ -49,9 +54,9 @@ pub const Conf = struct {
     }
 
     /// Settings and shares that live only in memory, starting empty.
-    pub fn memory(gpa: Allocator) Allocator.Error!*Conf {
+    pub fn memory(gpa: Allocator, report: ?*Problem) Allocator.Error!*Conf {
         const c = try gpa.create(Conf);
-        c.* = .{ .gpa = gpa };
+        c.* = .{ .gpa = gpa, .report = report };
         return c;
     }
 
@@ -80,17 +85,17 @@ pub const Conf = struct {
     fn refresh(c: *Conf) Error!void {
         const f = if (c.file) |*f| f else return;
         const text = try f.changed() orelse return;
-        if (c.install(text)) {
+        if (c.install(text, &f.parse_error)) {
             f.broken = false;
         } else |e| {
             c.gpa.free(text);
             if (e == error.OutOfMemory) return e;
-            f.broken = true;
+            f.markBroken();
         }
     }
 
     /// Parse `text` (taking ownership on success) as the new configuration.
-    fn install(c: *Conf, text: []u8) Error!void {
+    fn install(c: *Conf, text: []u8, p: ?*Problem) Error!void {
         const gpa = c.gpa;
         var settings: std.ArrayList(Setting) = .empty;
         var shares: std.ArrayList(Share) = .empty;
@@ -103,7 +108,7 @@ pub const Conf = struct {
             for (shares.items) |x| x.free(gpa);
             shares.deinit(gpa);
         }
-        try parseConf(gpa, if (c.file) |f| f.path else "settings", text, &settings, &shares);
+        try parseConf(gpa, p, if (c.file) |f| f.path else "settings", text, &settings, &shares);
         c.clear();
         c.text = text;
         c.settings = settings;
@@ -119,7 +124,7 @@ pub const Conf = struct {
     /// Install edited text: parse it, then write it.
     fn commit(c: *Conf, ed: *Editor) Error!void {
         const text = try ed.text();
-        c.install(text) catch |e| {
+        c.install(text, c.report) catch |e| {
             c.gpa.free(text);
             return e;
         };
@@ -209,7 +214,12 @@ pub fn parseBool(v: []const u8) ?bool {
     return null;
 }
 
-fn parseConf(gpa: Allocator, file: []const u8, text: []const u8, settings: *std.ArrayList(Setting), shares: *std.ArrayList(Share)) Error!void {
+/// Parses configuration text; `file` names it in error messages, which go
+/// to `p` too. Names, paths, comments, and setting values are checked by
+/// the store's rules (names.zig), as policy checks every change, so a hand
+/// edit can't load what the CLI or console would refuse; a share's
+/// directory may be missing (an unmounted disk) without breaking the file.
+fn parseConf(gpa: Allocator, prob: ?*Problem, file: []const u8, text: []const u8, settings: *std.ArrayList(Setting), shares: *std.ArrayList(Share)) Error!void {
     var share: ?*Share = null;
     // The line of `share`'s header, for an error about the whole section.
     var share_line: usize = 0;
@@ -219,40 +229,45 @@ fn parseConf(gpa: Allocator, file: []const u8, text: []const u8, settings: *std.
         n += 1;
         switch (classify(raw)) {
             .blank => {},
-            .bad => return fail("{s}:{d}: expected `key = value` or `[share]`", .{ file, n }),
+            .bad => return fail(prob, "{s}:{d}: expected `key = value` or `[share]`", .{ file, n }),
             .header => |name| {
-                if (share) |sh| if (sh.path.len == 0) return fail("{s}:{d}: share [{s}] has no path", .{ file, share_line, sh.name });
+                if (share) |sh| if (sh.path.len == 0) return fail(prob, "{s}:{d}: share [{s}] has no path", .{ file, share_line, sh.name });
                 if (isGlobal(name)) {
                     share = null;
                     continue;
                 }
-                if (name.len == 0) return fail("{s}:{d}: empty share name", .{ file, n });
-                for (shares.items) |x| if (std.ascii.eqlIgnoreCase(x.name, name)) return fail("{s}:{d}: share [{s}] appears twice", .{ file, n, name });
+                names.shareName(name) catch |e| return fail(prob, "{s}:{d}: {s}", .{ file, n, names.describe(e) });
+                for (shares.items) |x| if (std.ascii.eqlIgnoreCase(x.name, name)) return fail(prob, "{s}:{d}: share [{s}] appears twice", .{ file, n, name });
                 const sh = try shares.addOne(gpa);
                 sh.* = .{ .name = &.{}, .path = &.{}, .comment = &.{} };
                 sh.name = try gpa.dupe(u8, name);
                 share = sh;
                 share_line = n;
             },
-            .pair => |p| if (share) |sh| {
+            .pair => |p| if (names.hasControl(p.key)) {
+                return fail(prob, "{s}:{d}: control characters aren't allowed", .{ file, n });
+            } else if (share) |sh| {
                 if (std.mem.eql(u8, p.key, "path")) {
+                    names.sharePath(p.value) catch |e| return fail(prob, "{s}:{d}: {s}", .{ file, n, names.describe(e) });
                     // Copy before freeing, so a failed copy leaves no freed slice.
                     const v = try gpa.dupe(u8, p.value);
                     gpa.free(sh.path);
                     sh.path = v;
                 } else if (std.mem.eql(u8, p.key, "comment")) {
+                    names.comment(p.value) catch |e| return fail(prob, "{s}:{d}: {s}", .{ file, n, names.describe(e) });
                     const v = try gpa.dupe(u8, p.value);
                     gpa.free(sh.comment);
                     sh.comment = v;
                 } else if (std.mem.eql(u8, p.key, "read_only") or std.mem.eql(u8, p.key, "guest_ok")) {
-                    const v = parseBool(p.value) orelse return fail("{s}:{d}: {s} is yes or no", .{ file, n, p.key });
+                    const v = parseBool(p.value) orelse return fail(prob, "{s}:{d}: {s} is yes or no", .{ file, n, p.key });
                     if (p.key[0] == 'r') sh.read_only = v else sh.guest_ok = v;
-                } else return fail("{s}:{d}: unknown share option `{s}`", .{ file, n, p.key });
+                } else return fail(prob, "{s}:{d}: unknown share option `{s}`", .{ file, n, p.key });
             } else {
                 // A misspelled setting would be silently ignored otherwise.
                 for (db.setting_keys) |k| {
                     if (std.mem.eql(u8, k, p.key)) break;
-                } else return fail("{s}:{d}: unknown setting `{s}`", .{ file, n, p.key });
+                } else return fail(prob, "{s}:{d}: unknown setting `{s}`", .{ file, n, p.key });
+                if (names.hasControl(p.value)) return fail(prob, "{s}:{d}: control characters aren't allowed", .{ file, n });
                 const old = for (settings.items) |*x| {
                     if (std.mem.eql(u8, x.key, p.key)) break x;
                 } else null;
@@ -269,7 +284,7 @@ fn parseConf(gpa: Allocator, file: []const u8, text: []const u8, settings: *std.
             },
         }
     }
-    if (share) |sh| if (sh.path.len == 0) return fail("{s}:{d}: share [{s}] has no path", .{ file, share_line, sh.name });
+    if (share) |sh| if (sh.path.len == 0) return fail(prob, "{s}:{d}: share [{s}] has no path", .{ file, share_line, sh.name });
 }
 
 // ---------------------------------------------------------------- editing
@@ -336,7 +351,7 @@ const Editor = struct {
     }
 
     fn sectionOf(ed: *Editor, name: []const u8) Error!Range {
-        return ed.section(name) orelse fail("share [{s}] can't be written to this file", .{name});
+        return ed.section(name) orelse fail(null, "share [{s}] can't be written to this file", .{name});
     }
 
     fn addSection(ed: *Editor, name: []const u8) Error!Range {
@@ -446,7 +461,7 @@ test "settings and shares keep hand edits" {
         \\
     });
     var buf: [std.fs.max_path_bytes]u8 = undefined;
-    const c = try Conf.open(testing.allocator, testing.io, try tmpPath(&tmp, &buf, "zsmbd.conf"));
+    const c = try Conf.open(testing.allocator, testing.io, try tmpPath(&tmp, &buf, "zsmbd.conf"), null);
     defer c.close();
 
     const wg = (try c.getSetting(testing.allocator, "workgroup")).?;
@@ -506,7 +521,14 @@ test "fuzz: configuration parsing and editing" {
             var settings: std.ArrayList(Setting) = .empty;
             var shares: std.ArrayList(Share) = .empty;
             defer freeParsed(gpa, &settings, &shares);
-            parseConf(gpa, "fuzz.conf", in, &settings, &shares) catch return;
+            parseConf(gpa, null, "fuzz.conf", in, &settings, &shares) catch return;
+            // What loads passes the rules every change is checked by.
+            for (shares.items) |x| {
+                try names.shareName(x.name);
+                try names.sharePath(x.path);
+                try names.comment(x.comment);
+            }
+            for (settings.items) |x| try testing.expect(!names.hasControl(x.value));
             // Anything that parses still parses after zsmbd's edits, and
             // the edits take effect.
             var ed = try Editor.init(gpa, in);
@@ -520,7 +542,7 @@ test "fuzz: configuration parsing and editing" {
             var s2: std.ArrayList(Setting) = .empty;
             var sh2: std.ArrayList(Share) = .empty;
             defer freeParsed(gpa, &s2, &sh2);
-            try parseConf(gpa, "edited.conf", text, &s2, &sh2);
+            try parseConf(gpa, null, "edited.conf", text, &s2, &sh2);
             const found = for (sh2.items) |x| {
                 if (std.ascii.eqlIgnoreCase(x.name, "hal")) break std.mem.eql(u8, x.path, "/srv/hal");
             } else false;
@@ -542,11 +564,11 @@ test "a file that doesn't parse fails to open" {
     defer tmp.cleanup();
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "zsmbd.conf", .data = "not a setting\n" });
     var buf: [std.fs.max_path_bytes]u8 = undefined;
-    try testing.expectError(error.Store, Conf.open(testing.allocator, testing.io, try tmpPath(&tmp, &buf, "zsmbd.conf")));
+    try testing.expectError(error.Store, Conf.open(testing.allocator, testing.io, try tmpPath(&tmp, &buf, "zsmbd.conf"), null));
 }
 
 test "in memory, changes apply and nothing is written" {
-    const c = try Conf.memory(testing.allocator);
+    const c = try Conf.memory(testing.allocator, null);
     defer c.close();
     try c.setSetting("workgroup", "HOME");
     try c.putShare(.{ .name = "docs", .path = "/srv/docs", .read_only = true });
@@ -566,7 +588,7 @@ test "a share the file can't hold is an error, not a crash" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var buf: [std.fs.max_path_bytes]u8 = undefined;
-    const c = try Conf.open(testing.allocator, testing.io, try tmpPath(&tmp, &buf, "zsmbd.conf"));
+    const c = try Conf.open(testing.allocator, testing.io, try tmpPath(&tmp, &buf, "zsmbd.conf"), null);
     defer c.close();
     try testing.expectError(error.Store, c.putShare(.{ .name = "global", .path = "/tmp" }));
     try testing.expectError(error.Store, c.putShare(.{ .name = " docs", .path = "/tmp" }));
@@ -593,13 +615,59 @@ test "errors name their line, and unknown settings are errors" {
     for ([_][]const u8{ "encrpyt = yes\n", "[data]\ncomment = x\n\n[pub]\npath = /srv\n" }) |text| {
         var p: Parsed = .{};
         defer p.deinit();
-        try testing.expectError(error.Store, parseConf(gpa, "c", text, &p.settings, &p.shares));
+        try testing.expectError(error.Store, parseConf(gpa, null, "c", text, &p.settings, &p.shares));
     }
     var p: Parsed = .{};
     defer p.deinit();
-    try parseConf(gpa, "c", "encrypt = on\n[data]\npath = /srv\nread_only = off\n", &p.settings, &p.shares);
+    try parseConf(gpa, null, "c", "encrypt = on\n[data]\npath = /srv\nread_only = off\n", &p.settings, &p.shares);
     try testing.expectEqual(@as(?bool, true), parseBool(p.settings.items[0].value));
     try testing.expect(!p.shares.items[0].read_only);
+}
+
+test "hand edits are checked as changes are, naming file and line" {
+    const saved = std.testing.log_level;
+    std.testing.log_level = .err;
+    defer std.testing.log_level = saved;
+    const gpa = testing.allocator;
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "[da\tta]\npath = /srv\n", "c:1: share names are" },
+        .{ "[IPC$]\npath = /srv\n", "c:1: IPC$ and global are reserved" },
+        .{ "[data]\npath = srv\n", "c:2: the share path must be absolute" },
+        .{ "[data]\npath = /srv\ncomment = a\tb\n", "c:3: share comments are" },
+        .{ "\n[data]\npath = /srv\ncomment = \x1b[2J\n", "c:4: share comments are" },
+        .{ "\n[data]\npath = /srv\nco\x1bmment = x\n", "c:4: control characters" },
+        .{ "workgroup = HO\x1bME\n", "c:1: control characters" },
+    }) |case| {
+        var settings: std.ArrayList(Setting) = .empty;
+        var shares: std.ArrayList(Share) = .empty;
+        defer freeParsed(gpa, &settings, &shares);
+        var p: Problem = .{};
+        try testing.expectError(error.Store, parseConf(gpa, &p, "c", case[0], &settings, &shares));
+        try testing.expectStringStartsWith(p.text(), case[1]);
+    }
+    // A share's directory may be missing: the file still loads.
+    var settings: std.ArrayList(Setting) = .empty;
+    var shares: std.ArrayList(Share) = .empty;
+    defer freeParsed(gpa, &settings, &shares);
+    try parseConf(gpa, null, "c", "[usb]\npath = /Volumes/skynet/not/mounted\n", &settings, &shares);
+}
+
+test "a broken file's refusals name its line" {
+    const saved = std.testing.log_level;
+    std.testing.log_level = .err;
+    defer std.testing.log_level = saved;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    var p: Problem = .{};
+    const path = try tmpPath(&tmp, &buf, "zsmbd.conf");
+    const c = try Conf.open(testing.allocator, testing.io, path, &p);
+    defer c.close();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "zsmbd.conf", .data = "workgroup = HOME\n[a\tb]\npath = /srv\n" });
+    try testing.expectError(error.Store, c.setSetting("workgroup", "PERIHELION"));
+    var want: [std.fs.max_path_bytes + 64]u8 = undefined;
+    try testing.expectStringStartsWith(p.text(), try std.fmt.bufPrint(&want, "{s}:2: share names are", .{path}));
+    try testing.expect(std.mem.endsWith(u8, p.text(), "; fix it before making changes"));
 }
 
 test "parsing frees what it made at every allocation failure" {
@@ -619,7 +687,7 @@ test "parsing frees what it made at every allocation failure" {
                 for (shares.items) |x| x.free(gpa);
                 shares.deinit(gpa);
             }
-            try parseConf(gpa, "c", "workgroup = A\nworkgroup = B\n[data]\npath = /a\npath = /b\ncomment = x\ncomment = y\n", &settings, &shares);
+            try parseConf(gpa, null, "c", "workgroup = A\nworkgroup = B\n[data]\npath = /a\npath = /b\ncomment = x\ncomment = y\n", &settings, &shares);
             const copy = try shares.items[0].dupe(gpa);
             copy.free(gpa);
         }

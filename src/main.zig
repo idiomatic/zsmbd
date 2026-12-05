@@ -65,7 +65,8 @@ pub fn main(init: std.process.Init) !void {
     };
     var db: Db = undefined;
     if (!no_store) db = Db.openAt(gpa, io, loc) catch |e| {
-        std.log.err("cannot open the store: {s}", .{@errorName(e)});
+        // The store logged what it was (a file's line, for one that doesn't parse).
+        std.log.err("cannot open the store: {s}", .{auth.describe(e)});
         std.process.exit(1);
     };
     defer if (!no_store) db.close();
@@ -136,5 +137,6 @@ test {
     _ = @import("web/server.zig");
     _ = @import("control/control.zig");
     _ = @import("store/store.zig");
+    _ = @import("store/names.zig");
     // libsmbd's own tests run in its test binary (smbd.zig).
 }

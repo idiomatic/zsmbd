@@ -47,14 +47,22 @@ pub const Lock = struct {
     }
 };
 
-/// A file system object that has at least one open handle.
+/// A file system object that has at least one open handle: the state its
+/// opens share. It has no path: each open keeps its own (`Open.path`),
+/// since hard links, bind mounts, and spellings name one file many ways.
 pub const Node = struct {
     key: NodeKey,
-    path: [:0]u8,
     is_dir: bool,
     opens: std.ArrayList(*Open) = .empty,
     locks: std.ArrayList(Lock) = .empty,
-    delete_pending: bool = false,
+    /// A delete is pending: the host path of the name to remove at the
+    /// last close, that of the open that asked (`Open.namePath`), so one
+    /// hard link's delete removes no other.
+    delete_path: ?[:0]u8 = null,
+
+    pub fn deletePending(n: *const Node) bool {
+        return n.delete_path != null;
+    }
 };
 
 pub const Event = struct {
@@ -797,21 +805,12 @@ pub const Server = struct {
 
     // ------------------------------------------------------------ nodes (caller holds lock)
 
-    pub fn getNode(srv: *Server, key: NodeKey, path: []const u8, is_dir: bool) !*Node {
+    pub fn getNode(srv: *Server, key: NodeKey, is_dir: bool) !*Node {
         const gop = try srv.nodes.getOrPut(srv.gpa, key);
-        if (gop.found_existing) {
-            const n = gop.value_ptr.*;
-            if (!std.mem.eql(u8, n.path, path)) {
-                const np = try srv.gpa.dupeSentinel(u8, path, 0);
-                srv.gpa.free(n.path);
-                n.path = np;
-            }
-            return n;
-        }
+        if (gop.found_existing) return gop.value_ptr.*;
         errdefer srv.nodes.removeByPtr(gop.key_ptr);
         const n = try srv.gpa.create(Node);
-        errdefer srv.gpa.destroy(n);
-        n.* = .{ .key = key, .path = try srv.gpa.dupeSentinel(u8, path, 0), .is_dir = is_dir };
+        n.* = .{ .key = key, .is_dir = is_dir };
         gop.value_ptr.* = n;
         return n;
     }
@@ -821,29 +820,17 @@ pub const Server = struct {
         _ = srv.nodes.remove(n.key);
         n.opens.deinit(srv.gpa);
         n.locks.deinit(srv.gpa);
-        srv.gpa.free(n.path);
+        if (n.delete_path) |p| srv.gpa.free(p);
         srv.gpa.destroy(n);
     }
 
-    /// After a rename, update paths of the node and of nodes beneath it.
-    pub fn renameNodes(srv: *Server, old: []const u8, new: []const u8) void {
-        var it = srv.nodes.valueIterator();
-        while (it.next()) |np| {
-            const n = np.*;
-            if (std.mem.eql(u8, n.path, old) or (std.mem.startsWith(u8, n.path, old) and n.path.len > old.len and n.path[old.len] == '/')) {
-                const updated = std.fmt.allocPrintSentinel(srv.gpa, "{s}{s}", .{ new, n.path[old.len..] }, 0) catch continue;
-                srv.gpa.free(n.path);
-                n.path = updated;
-            }
-        }
-    }
-
-    /// A directory moved from `old` to `new`: pending CHANGE_NOTIFYs on it
-    /// or beneath it, on every connection, follow it.
-    pub fn dirRenamed(srv: *Server, old: []const u8, new: []const u8) void {
+    /// Directory opens `ids` (volatile IDs, unique server-wide) moved to
+    /// `new`: their pending CHANGE_NOTIFYs, on every connection, follow.
+    pub fn dirRenamed(srv: *Server, ids: []const u64, new: []const u8) void {
+        if (ids.len == 0) return;
         const conns = srv.refConns() orelse return;
         defer srv.unrefConns(conns);
-        for (conns) |c| c.renameNotifies(old, new);
+        for (conns) |c| c.renameNotifies(ids, new);
     }
 
     /// Notify connections with CHANGE_NOTIFY requests pending on `dir_path`

@@ -27,7 +27,8 @@ tool, and four settings, all with working defaults.
   (AES-128-GCM or AES-128-CCM).
 - NTLMv2 with local users; no domain or Kerberos.
 - Shares confined to their directory: `..` is rejected, and symlinks are
-  followed only inside the share.
+  followed only inside the share; deleting or renaming one acts on the
+  link, not its target, as on Windows and in Samba.
 - State in two plain-text files you can edit, diff, and keep in version
   control, or in memory for a single run.
 - Admin web console and JSON API on localhost, signed in to with a link.
@@ -151,7 +152,21 @@ Each command needs the file it changes: `user` commands need `--users
 FILE`, `share`, `get`, and `set` need `--config FILE`, and `web` needs
 both. `hash` opens no file. Commands reach a running `serve` through its
 [control socket](#control-socket), so give them the files (or `--socket`)
-that `serve` was given.
+that `serve` was given. Before a change, they ask a running `serve` which
+files it reads and refuse (exit 1) one it wouldn't see:
+
+```
+zsmbd: the running serve took its users from
+stdin (--users -), not /srv/users, so this
+change wouldn't reach it; use the --users file
+it was given, or stop it first
+```
+
+If `serve` answers but can't be asked properly (a garbled reply, or a
+socket owned by another user), nothing changes ("nothing was changed:
+…"; `--socket none` skips asking). With no `serve` answering, or no
+permission on its socket, the change goes to the file. Commands that only
+read, such as `get`, don't ask.
 
 A mistyped command, or one missing its file, prints its synopsis and
 exits 2; other failures exit 1. Passwords come from stdin, one per line,
@@ -209,7 +224,9 @@ and drops the connections a tightening change shuts out. While `serve`
 runs, the console lists its shares and users ([ephemeral](#ephemeral-shares-and-logins)
 ones included, which it refuses to change), and its JSON API also gives
 the live activity and can disconnect a client; with no `serve` answering,
-it lists its files and has no activity.
+it lists its files and has no activity. Like the CLI, it refuses a change
+a running `serve` wouldn't read (HTTP 409), or couldn't be asked about
+(502); every failure of its JSON API is `{"error": "…"}`.
 
 In the Shares panel, turning Read-only on or Allow guests off disconnects
 the share's connections, after a confirmation giving the count. The Set
@@ -250,9 +267,10 @@ example, by unmounting and mounting the share again).
 
 The socket takes one request line per connection: `share NAME`, `user
 NAME`, and `settings` (re-read that part of the files), `kick ID` (drop a
-connection), and `list users`, `list shares`, and `list activity` (one
-line of JSON). It replies `ok N` (N connections dropped), `err TEXT`, or
-`list N` and then N lines. `user list` and `share list` use it, and the
+connection), and `list users`, `list shares`, `list activity` (one line
+of JSON), and `list sources` (where `serve` keeps its settings and shares,
+and its users: a file's absolute path, `memory`, or `stdin`). It replies
+`ok N` (N connections dropped), `err TEXT`, or `list N` and then N lines. `user list` and `share list` use it, and the
 [web console](#web-console) uses all of it. With no server running, the
 CLI says nothing about it.
 
@@ -278,9 +296,14 @@ defaults.
 | `--config FILE --users FILE` | FILE | FILE |
 
 Every command takes the same flags. Hand edits apply without a restart
-(settings excepted); a file that doesn't parse is reported with its line
-number. Examples: [examples/zsmbd.conf](examples/zsmbd.conf) and
+(settings excepted) and are checked by the rules the CLI applies (names,
+absolute share paths, no control characters); a file that breaks one is
+reported as `FILE:LINE: rule`, and changes are refused until it's fixed.
+A hand-edited share may name a directory that doesn't exist yet; clients
+can't connect to it until it does. Examples:
+[examples/zsmbd.conf](examples/zsmbd.conf) and
 [examples/users](examples/users).
+
 
 **Configuration file:** `key = value` settings, then a `[name]` section
 per share with `path`, `comment`, `read_only`, and `guest_ok`. Whole lines

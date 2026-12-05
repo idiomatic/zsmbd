@@ -145,6 +145,26 @@ C, `smbd_hardware_aes()`) reports whether a build has hardware AES.
 Release archives name the CPUs above (`apple_m1` and
 `x86_64_v3+aes+pclmul` on macOS).
 
+## Files
+
+- **Symlinks** are followed only when their target stays in the share.
+  Deleting or renaming a symlink acts on the link, not its target, as on
+  Windows and in Samba; a replacing rename replaces a link at the
+  destination, not its target.
+- **Renames** give every handle of the renamed name its new name, other
+  clients' included, in any spelling where the file system folds case;
+  pending change notifications on a renamed directory follow it.
+- **Several names for one file** (hard links, shares that overlap, bind
+  mounts) share its share modes, locks, and delete-pending, but each
+  handle deletes and renames only its own name.
+- **Limit:** a rename through a path no other handle shares (a bind mount,
+  or another share whose root doesn't hold the new path) leaves those
+  handles on the old path: reads and writes keep working, but a pending
+  delete or a change of attributes without a descriptor fails with "not
+  found" rather than reach another name.
+- **Limit:** an attribute change (times, read-only) through a symlink's
+  handle with no descriptor goes to the link's target.
+
 ## Limits
 
 A client must sign in (or reach a guest share) within 60 s of connecting,
