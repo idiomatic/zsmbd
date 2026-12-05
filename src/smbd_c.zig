@@ -133,12 +133,11 @@ fn hostNtHash(ctx: ?*anyopaque, name: []const u8) smbd.Error!?[16]u8 {
     return if (rc > 0) hash else null;
 }
 
-fn hostLog(ctx: ?*anyopaque, level: smbd.Level, conn_id: u64, kind: []const u8, msg: []const u8) void {
+fn hostLog(ctx: ?*anyopaque, level: smbd.Level, conn_id: u64, kind: smbd.EventKind, msg: []const u8) void {
     const h = handleOf(ctx);
     const f = h.host.log orelse return;
-    var kb: [32]u8 = undefined;
     var mb: [256]u8 = undefined;
-    f(h.host.ctx, @backingInt(level), conn_id, cString(&kb, kind), cString(&mb, msg));
+    f(h.host.ctx, @backingInt(level), conn_id, @tagName(kind), cString(&mb, msg));
 }
 
 /// `s`, truncated to fit `buf`, with a NUL.
@@ -239,8 +238,8 @@ export fn smbd_new(host: ?*const CHost, cfg: ?*const CConfig) ?*Handle {
 export fn smbd_set_config(h: ?*Handle, cfg: ?*const CConfig) c_int {
     const s = h orelse return EINVAL;
     const c = config(cfg orelse return EINVAL) orelse return EINVAL;
-    s.srv.setConfig(c) catch return ENOMEM;
-    return OK;
+    const dropped = s.srv.setConfig(c) catch return ENOMEM;
+    return @intCast(@min(dropped, std.math.maxInt(c_int)));
 }
 
 export fn smbd_listen(h: ?*Handle, addr: ?[*:0]const u8, port: u16) c_int {
@@ -332,28 +331,27 @@ export fn smbd_kick(h: ?*Handle, conn_id: u64) bool {
 export fn smbd_get_stats(h: ?*Handle, out: ?*CStats) c_int {
     const s = h orelse return EINVAL;
     const o = out orelse return EINVAL;
-    const st = &s.srv.stats;
-    s.srv.lock();
-    const now = s.srv.conns.items.len;
-    s.srv.unlock();
+    const n = s.srv.countersNow();
     o.* = .{
-        .connections_now = now,
-        .connections_total = st.connections_total.load(.monotonic),
-        .bytes_in = st.bytes_in.load(.monotonic),
-        .bytes_out = st.bytes_out.load(.monotonic),
-        .data_read = st.data_read.load(.monotonic),
-        .data_written = st.data_written.load(.monotonic),
-        .requests = st.requests.load(.monotonic),
-        .logon_failures = st.logon_failures.load(.monotonic),
+        .connections_now = n.connections_now,
+        .connections_total = n.connections_total,
+        .bytes_in = n.bytes_in,
+        .bytes_out = n.bytes_out,
+        .data_read = n.data_read,
+        .data_written = n.data_written,
+        .requests = n.requests,
+        .logon_failures = n.logon_failures,
     };
     return OK;
 }
 
 export fn smbd_activity_json(h: ?*Handle) ?[*:0]u8 {
     const s = h orelse return null;
+    var a = s.srv.activity(gpa) catch return null;
+    defer a.deinit();
     var aw: Io.Writer.Allocating = .init(gpa);
     defer aw.deinit();
-    s.srv.writeActivity(gpa, &aw.writer) catch return null;
+    smbd.writeActivityJson(&a, &aw.writer) catch return null;
     const out = aw.toOwnedSliceSentinel(0) catch return null;
     return out.ptr;
 }

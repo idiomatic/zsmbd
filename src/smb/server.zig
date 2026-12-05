@@ -2,7 +2,7 @@
 //! (`start`, `adopt`, `stop`), configuration snapshot, live connection
 //! registry, the table of open file nodes (share modes, delete-pending,
 //! byte-range locks), an activity log ring, and the view of who is signed in
-//! to what (`writeActivity`).
+//! to what (`activity`, a snapshot; activity_json.zig serializes it).
 
 const std = @import("std");
 const Io = std.Io;
@@ -15,6 +15,7 @@ const Level = host_mod.Level;
 const conn_mod = @import("conn.zig");
 const Conn = conn_mod.Conn;
 const Open = conn_mod.Open;
+const activity_json = @import("activity_json.zig");
 
 /// The settings a host chooses. `setConfig` copies them.
 pub const Config = struct {
@@ -81,7 +82,72 @@ pub const Event = struct {
 };
 
 /// What an event is about, as the activity view and the host's log name it.
-pub const EventKind = enum { smb, auth, tree, share, user };
+pub const EventKind = host_mod.EventKind;
+
+/// The counters at one moment.
+pub const Counters = struct {
+    connections_now: u64 = 0,
+    connections_total: u64 = 0,
+    bytes_in: u64 = 0,
+    bytes_out: u64 = 0,
+    data_read: u64 = 0,
+    data_written: u64 = 0,
+    requests: u64 = 0,
+    logon_failures: u64 = 0,
+};
+
+/// The activity view at one moment (`Server.activity`): the server, its
+/// connections with their sessions and trees, the event log (oldest
+/// first), and the counters. Past `Server.max_activity_rows`, sessions
+/// and trees are left out: each connection's `sessions_omitted` and each
+/// session's `trees_omitted` count them (a left-out session's trees
+/// aside), and `truncated` says whether any were. Everything is in
+/// `arena`; free it with `deinit`.
+pub const Activity = struct {
+    arena: std.heap.ArenaAllocator,
+    /// The server's NetBIOS name.
+    name: []const u8,
+    /// The port `Server.start` listens on; 0 without one.
+    port: u16,
+    start_ms: i64,
+    now_ms: i64,
+    connections: []Connection,
+    truncated: bool,
+    events: []Event,
+    counters: Counters,
+
+    pub const Connection = struct {
+        id: u64,
+        /// The client's address and port.
+        peer: []const u8,
+        connected_ms: i64,
+        /// Its file, directory, and pipe opens.
+        opens: u32,
+        sessions: []Session,
+        sessions_omitted: u32,
+    };
+
+    pub const Session = struct {
+        id: u64,
+        /// Empty for an anonymous session.
+        user: []const u8,
+        anonymous: bool,
+        since_ms: i64,
+        trees: []Tree,
+        trees_omitted: u32,
+    };
+
+    pub const Tree = struct {
+        id: u32,
+        share: []const u8,
+        read_only: bool,
+        since_ms: i64,
+    };
+
+    pub fn deinit(a: *Activity) void {
+        a.arena.deinit();
+    }
+};
 
 /// One row of the activity view: a valid session or one of its trees. The
 /// rows mirror `Conn.sessions`, which only the connection's thread may read.
@@ -236,14 +302,6 @@ test "log text loses control characters and cut characters" {
     try std.testing.expectEqualStrings("", cleanText(&d));
 }
 
-/// The most bytes `s` takes as a JSON string's contents: `"` and `\`
-/// escaped in two, control characters in six.
-fn jsonLen(s: []const u8) usize {
-    var n: usize = 0;
-    for (s) |b| n += if (b == '"' or b == '\\') 2 else if (b < 0x20 or b == 0x7f) 6 else 1;
-    return n;
-}
-
 /// Take `n` bytes of `room`, if there are that many.
 fn takeRoom(room: *usize, n: usize) bool {
     if (n > room.*) return false;
@@ -293,10 +351,13 @@ pub const Server = struct {
     /// When each host's latest failed logon is answered, for hosts with
     /// one still waiting or in the future (`logonWait`).
     logon_slots: std.ArrayList(LogonSlot) = .empty,
-    /// How long a client may take to send a frame's rest once its length
-    /// came, to send a frame at all after logging off its last session, and
-    /// to take a write (shortened by tests).
+    /// How long a client may take to send a frame at all after logging off
+    /// its last session, and, beyond its size at `frame_rate`, to send a
+    /// frame once its first byte came, or take one written to it
+    /// (shortened by tests).
     io_timeout: Io.Clock.Duration = default_timeout,
+    /// `min_frame_rate`, raised by tests.
+    frame_rate: u64 = min_frame_rate,
     /// How long a client has from accept to sign in or reach a guest share,
     /// whatever it sends meanwhile (shortened by tests).
     signin_timeout: Io.Clock.Duration = default_timeout,
@@ -330,7 +391,7 @@ pub const Server = struct {
         };
         io.random(&srv.guid);
         io.random(&srv.digest_key);
-        try srv.setConfig(cfg);
+        _ = try srv.setConfig(cfg);
         return srv;
     }
 
@@ -420,10 +481,11 @@ pub const Server = struct {
     }
 
     /// Replaces the settings. NEGOTIATE uses them from then on; a session
-    /// keeps the signing rule its NEGOTIATE promised. Fails only if memory
-    /// runs out finding the connections a tightened setting shuts out; the
-    /// settings apply even so.
-    pub fn setConfig(srv: *Server, cfg: Config) Allocator.Error!void {
+    /// keeps the signing rule its NEGOTIATE promised. Returns how many
+    /// connections a tightened setting dropped. Fails only if memory runs
+    /// out, copying the settings (which then don't apply) or finding the
+    /// connections a tightened setting shuts out (they apply even so).
+    pub fn setConfig(srv: *Server, cfg: Config) Allocator.Error!usize {
         const name = try srv.gpa.dupe(u8, cfg.server_name);
         for (name) |*ch| ch.* = std.ascii.toUpper(ch.*);
         // No errdefer: once swapped in, `name` belongs to `srv.cfg`.
@@ -445,6 +507,7 @@ pub const Server = struct {
         defer srv.gpa.free(ids);
         const n = srv.kickAll(ids);
         if (n > 0) srv.log(0, .smb, "settings tightened: {d} connection(s) dropped", .{n});
+        return n;
     }
 
     /// Connections a tightened setting shuts out: with `signing`, those
@@ -522,7 +585,7 @@ pub const Server = struct {
         e.kind = kind;
         const m = cleanText(std.fmt.bufPrint(&e.msg, fmt, args) catch e.msg[0..]);
         e.msg_len = @intCast(m.len);
-        srv.host.log(level, conn_id, @tagName(kind), m);
+        srv.host.log(level, conn_id, kind, m);
         srv.lock();
         defer srv.unlock();
         srv.events[srv.event_head] = e;
@@ -543,6 +606,15 @@ pub const Server = struct {
     /// a slow link to send a frame or sign in, yet frees a stuck slot soon.
     /// A client whose user takes longer at a password prompt reconnects.
     pub const default_timeout: Io.Clock.Duration = .{ .raw = .fromSeconds(60), .clock = .awake };
+
+    /// The slowest a frame may move, in bytes a second, beyond
+    /// `io_timeout`: 16 KiB/s (128 kbit/s) is below any link a client
+    /// sends 4 MiB writes on, and a frame of the largest size
+    /// (`conn.max_frame`, about 4.06 MiB) then has 60 s plus about 260 s,
+    /// some 5.3 min; a small one, about 60 s. A whole frame has one
+    /// deadline, so a peer sending or taking a few bytes at a time can hold
+    /// its connection, and the writes waiting on it, no longer.
+    pub const min_frame_rate = 16 * 1024;
 
     const accept_backoff_ms = 100;
     /// Each connection is a task with its own buffers, so their number is
@@ -683,114 +755,95 @@ pub const Server = struct {
         }
     }
 
-    /// Bytes of session and tree rows `writeActivity` writes at most;
-    /// clients can open far more (64 sessions of 256 trees a connection).
-    /// With every connection (about 200 bytes each) and event (about 500)
-    /// at its longest, the whole view stays under about 720 KiB, within
-    /// the 1 MiB that zsmbd's console reads.
+    /// Bytes of session and tree rows `activity` keeps at most, as
+    /// activity_json.zig writes them; clients can open far more (64
+    /// sessions of 256 trees a connection). With every connection (about
+    /// 200 bytes each) and event (about 500) at its longest, the whole view
+    /// stays under about 720 KiB as JSON, within the 1 MiB that zsmbd's
+    /// console reads.
     pub const max_activity_rows = 256 * 1024;
-    /// What a session row and a tree row take, their names aside
-    /// (`jsonLen`), at most.
-    const session_row_bytes = 128;
-    const tree_row_bytes = 80;
 
-    /// Writes the activity view as JSON for the admin console: the server,
-    /// its connections with their sessions and trees, the event log (oldest
-    /// first), and the counters. Past `max_activity_rows`, sessions and
-    /// trees are left out: each connection's `sessions_omitted` and each
-    /// session's `trees_omitted` count them (a left-out session's trees
-    /// aside), and `truncated` says whether any were. The caller's `gpa` is
-    /// scratch space.
-    pub fn writeActivity(srv: *Server, gpa: Allocator, w: *Io.Writer) !void {
+    /// The activity view now, allocated with `gpa` (see `Activity`).
+    pub fn activity(srv: *Server, gpa: Allocator) Allocator.Error!Activity {
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        errdefer arena.deinit();
+        const a = arena.allocator();
         const now = srv.nowMs();
         srv.lock();
         defer srv.unlock();
         var open_counts: std.AutoHashMapUnmanaged(u64, u32) = .empty;
-        defer open_counts.deinit(gpa);
         var nodes = srv.nodes.valueIterator();
         while (nodes.next()) |n| for (n.*.opens.items) |o| {
-            const gop = try open_counts.getOrPut(gpa, o.conn.id);
+            const gop = try open_counts.getOrPut(a, o.conn.id);
             gop.value_ptr.* = if (gop.found_existing) gop.value_ptr.* + 1 else 1;
         };
 
-        var j: std.json.Stringify = .{ .writer = w };
-        try j.beginObject();
-        try j.objectField("smb_running");
-        try j.write(true);
-        try j.objectField("server");
-        try j.write(.{ .name = srv.cfg.server_name, .port = srv.smb_port, .start_ms = srv.start_ms, .now_ms = now });
-
         var room: usize = max_activity_rows;
         var truncated = false;
-        try j.objectField("connections");
-        try j.beginArray();
-        for (srv.conns.items) |c| {
-            try j.beginObject();
-            try j.objectField("id");
-            try j.write(c.id);
-            try j.objectField("peer");
-            try j.write(c.peer[0..c.peer_len]);
-            try j.objectField("connected_ms");
-            try j.write(c.connected_ms);
-            try j.objectField("opens");
-            try j.write(open_counts.get(c.id) orelse 0);
-            try j.objectField("sessions");
-            try j.beginArray();
+        const conns = try a.alloc(Activity.Connection, srv.conns.items.len);
+        for (srv.conns.items, conns) |c, *out| {
+            var sessions: std.ArrayList(Activity.Session) = .empty;
             var sessions_omitted: u32 = 0;
             for (srv.watch.items) |s| {
                 if (s.conn_id != c.id or s.row != .session) continue;
-                if (!takeRoom(&room, session_row_bytes + jsonLen(s.row.session.user))) {
+                if (!takeRoom(&room, activity_json.session_row_bytes + activity_json.textBytes(s.row.session.user))) {
                     sessions_omitted += 1;
                     continue;
                 }
-                try j.beginObject();
-                try j.objectField("id");
-                try j.write(s.session_id);
-                try j.objectField("user");
-                try j.write(s.row.session.user);
-                try j.objectField("anonymous");
-                try j.write(s.anonymous());
-                try j.objectField("since_ms");
-                try j.write(s.since_ms);
-                try j.objectField("trees");
-                try j.beginArray();
+                var trees: std.ArrayList(Activity.Tree) = .empty;
                 var trees_omitted: u32 = 0;
                 for (srv.watch.items) |r| {
                     if (r.conn_id != c.id or r.session_id != s.session_id or r.row != .tree) continue;
                     const t = r.row.tree;
-                    if (!takeRoom(&room, tree_row_bytes + jsonLen(t.share))) {
+                    if (!takeRoom(&room, activity_json.tree_row_bytes + activity_json.textBytes(t.share))) {
                         trees_omitted += 1;
                         continue;
                     }
-                    try j.write(.{ .id = t.id, .share = t.share, .read_only = t.read_only, .since_ms = r.since_ms });
+                    try trees.append(a, .{ .id = t.id, .share = try a.dupe(u8, t.share), .read_only = t.read_only, .since_ms = r.since_ms });
                 }
-                try j.endArray();
-                try j.objectField("trees_omitted");
-                try j.write(trees_omitted);
-                try j.endObject();
                 if (trees_omitted > 0) truncated = true;
+                try sessions.append(a, .{
+                    .id = s.session_id,
+                    .user = try a.dupe(u8, s.row.session.user),
+                    .anonymous = s.anonymous(),
+                    .since_ms = s.since_ms,
+                    .trees = trees.items,
+                    .trees_omitted = trees_omitted,
+                });
             }
-            try j.endArray();
-            try j.objectField("sessions_omitted");
-            try j.write(sessions_omitted);
-            try j.endObject();
             if (sessions_omitted > 0) truncated = true;
+            out.* = .{
+                .id = c.id,
+                .peer = try a.dupe(u8, c.peer[0..c.peer_len]),
+                .connected_ms = c.connected_ms,
+                .opens = open_counts.get(c.id) orelse 0,
+                .sessions = sessions.items,
+                .sessions_omitted = sessions_omitted,
+            };
         }
-        try j.endArray();
-        try j.objectField("truncated");
-        try j.write(truncated);
 
-        try j.objectField("events");
-        try j.beginArray();
+        const events = try a.alloc(Event, srv.event_count);
         const first = (srv.event_head + srv.events.len - srv.event_count) % srv.events.len;
-        for (0..srv.event_count) |k| {
-            const e = &srv.events[(first + k) % srv.events.len];
-            try j.write(.{ .time_ms = e.time_ms, .conn_id = e.conn_id, .kind = e.kindStr(), .msg = e.msgStr() });
-        }
-        try j.endArray();
+        for (events, 0..) |*e, k| e.* = srv.events[(first + k) % srv.events.len];
+        const name = try a.dupe(u8, srv.cfg.server_name);
 
-        try j.objectField("stats");
-        try j.write(.{
+        // The arena is copied out last, once nothing more is allocated.
+        return .{
+            .arena = arena,
+            .name = name,
+            .port = srv.smb_port,
+            .start_ms = srv.start_ms,
+            .now_ms = now,
+            .connections = conns,
+            .truncated = truncated,
+            .events = events,
+            .counters = srv.counters(),
+        };
+    }
+
+    /// The counters now. Caller holds the lock.
+    fn counters(srv: *Server) Counters {
+        return .{
             .connections_now = srv.conns.items.len,
             .connections_total = srv.stats.connections_total.load(.monotonic),
             .bytes_in = srv.stats.bytes_in.load(.monotonic),
@@ -799,8 +852,14 @@ pub const Server = struct {
             .data_written = srv.stats.data_written.load(.monotonic),
             .requests = srv.stats.requests.load(.monotonic),
             .logon_failures = srv.stats.logon_failures.load(.monotonic),
-        });
-        try j.endObject();
+        };
+    }
+
+    /// The counters now.
+    pub fn countersNow(srv: *Server) Counters {
+        srv.lock();
+        defer srv.unlock();
+        return srv.counters();
     }
 
     /// IDs of the connections whose rights on `share` the share as it is now
@@ -1095,29 +1154,39 @@ test "the activity view lists connections, sessions, trees, and events" {
     t.srv.watchTree(c.id, 7, 3, "data", "/srv/data", true);
     try t.srv.admitSession(c.id, 8, "", @splat(0), false);
     t.srv.log(c.id, .auth, "hal logged on from {s}", .{"HAL9000"});
+    _ = t.srv.stats.bytes_in.fetchAdd(68, .monotonic);
+    try testing.expectEqual(@as(usize, 0), try t.srv.setConfig(.{ .server_name = "hal9000" }));
 
-    var aw: Io.Writer.Allocating = .init(testing.allocator);
-    defer aw.deinit();
-    try t.srv.writeActivity(testing.allocator, &aw.writer);
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, aw.written(), .{});
-    defer parsed.deinit();
-    const root = parsed.value.object;
-    try testing.expect(root.get("smb_running").?.bool);
-    const conn = root.get("connections").?.array.items[0].object;
-    try testing.expectEqualStrings(peer, conn.get("peer").?.string);
-    try testing.expectEqual(@as(i64, 5), conn.get("connected_ms").?.integer);
-    const sessions = conn.get("sessions").?.array.items;
+    var a = try t.srv.activity(testing.allocator);
+    defer a.deinit();
+    try testing.expectEqualStrings("HAL9000", a.name);
+    try testing.expectEqual(@as(u16, 445), a.port);
+    try testing.expect(a.now_ms >= a.start_ms);
+    try testing.expect(!a.truncated);
+    try testing.expectEqual(@as(usize, 1), a.connections.len);
+    const conn = a.connections[0];
+    try testing.expectEqual(c.id, conn.id);
+    try testing.expectEqualStrings(peer, conn.peer);
+    try testing.expectEqual(@as(i64, 5), conn.connected_ms);
+    try testing.expectEqual(@as(u32, 0), conn.opens);
+    try testing.expectEqual(@as(u32, 0), conn.sessions_omitted);
+    const sessions = conn.sessions;
     try testing.expectEqual(@as(usize, 2), sessions.len);
-    try testing.expectEqualStrings("hal", sessions[0].object.get("user").?.string);
-    try testing.expect(!sessions[0].object.get("anonymous").?.bool and sessions[1].object.get("anonymous").?.bool);
-    const tree = sessions[0].object.get("trees").?.array.items[0].object;
-    try testing.expectEqualStrings("data", tree.get("share").?.string);
-    try testing.expect(tree.get("read_only").?.bool);
-    try testing.expectEqual(@as(usize, 0), sessions[1].object.get("trees").?.array.items.len);
-    const event = root.get("events").?.array.items[0].object;
-    try testing.expectEqualStrings("auth", event.get("kind").?.string);
-    try testing.expectEqualStrings("hal logged on from HAL9000", event.get("msg").?.string);
-    try testing.expectEqual(@as(i64, 1), root.get("stats").?.object.get("connections_now").?.integer);
+    try testing.expectEqual(@as(u64, 7), sessions[0].id);
+    try testing.expectEqualStrings("hal", sessions[0].user);
+    try testing.expect(!sessions[0].anonymous and sessions[1].anonymous);
+    try testing.expectEqual(@as(usize, 1), sessions[0].trees.len);
+    const tree = sessions[0].trees[0];
+    try testing.expectEqual(@as(u32, 3), tree.id);
+    try testing.expectEqualStrings("data", tree.share);
+    try testing.expect(tree.read_only);
+    try testing.expectEqual(@as(usize, 0), sessions[1].trees.len);
+    try testing.expectEqual(@as(usize, 1), a.events.len);
+    try testing.expectEqual(EventKind.auth, a.events[0].kind);
+    try testing.expectEqualStrings("hal logged on from HAL9000", a.events[0].msgStr());
+    try testing.expectEqual(@as(u64, 1), a.counters.connections_now);
+    try testing.expectEqual(@as(u64, 68), a.counters.bytes_in);
+    // The snapshot is a copy: the rows can go while it is read.
 
     // Trees, sessions, and finally the connection drop their rows.
     t.srv.unwatchTree(c.id, 7, 3);
@@ -1125,6 +1194,8 @@ test "the activity view lists connections, sessions, trees, and events" {
     try testing.expectEqual(@as(usize, 1), t.srv.watch.items.len);
     t.srv.removeConn(c);
     try testing.expectEqual(@as(usize, 0), t.srv.watch.items.len);
+    try testing.expectEqualStrings("hal", sessions[0].user);
+    try testing.expectEqualStrings("data", tree.share);
 }
 
 test "the event log is written oldest first after it wraps" {
@@ -1132,15 +1203,12 @@ test "the event log is written oldest first after it wraps" {
     try t.init();
     defer t.deinit();
     for (0..t.srv.events.len + 3) |i| t.srv.log(1, .smb, "event {d}", .{i});
-    var aw: Io.Writer.Allocating = .init(testing.allocator);
-    defer aw.deinit();
-    try t.srv.writeActivity(testing.allocator, &aw.writer);
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, aw.written(), .{});
-    defer parsed.deinit();
-    const events = parsed.value.object.get("events").?.array.items;
+    var a = try t.srv.activity(testing.allocator);
+    defer a.deinit();
+    const events = a.events;
     try testing.expectEqual(t.srv.events.len, events.len);
-    try testing.expectEqualStrings("event 3", events[0].object.get("msg").?.string);
-    try testing.expectEqualStrings("event 514", events[events.len - 1].object.get("msg").?.string);
+    try testing.expectEqualStrings("event 3", events[0].msgStr());
+    try testing.expectEqualStrings("event 514", events[events.len - 1].msgStr());
 }
 
 test "which connections a changed share leaves stale" {
@@ -1306,20 +1374,18 @@ test "the activity view stays bounded however many trees clients open" {
     for (0..10_000) |i| t.srv.watchTree(c.id, 7, @intCast(i + 1), &long_name, "/srv/data", false);
     try t.srv.admitSession(c.id, 8, "art", @splat(0), false);
 
+    var a = try t.srv.activity(gpa);
+    defer a.deinit();
     var aw: Io.Writer.Allocating = .init(gpa);
     defer aw.deinit();
-    try t.srv.writeActivity(gpa, &aw.writer);
+    try activity_json.write(&a, &aw.writer);
     try testing.expect(aw.written().len < Server.max_activity_rows + 4096);
-    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, aw.written(), .{});
-    defer parsed.deinit();
-    const root = parsed.value.object;
-    try testing.expect(root.get("truncated").?.bool);
-    const conn = root.get("connections").?.array.items[0].object;
-    const sessions = conn.get("sessions").?.array.items;
-    const first = sessions[0].object;
-    const shown = first.get("trees").?.array.items.len;
+    try testing.expect(a.truncated);
+    const conn = a.connections[0];
+    const first = conn.sessions[0];
+    const shown = first.trees.len;
     try testing.expect(shown > 1000);
-    try testing.expectEqual(@as(i64, 10_000), @as(i64, @intCast(shown)) + first.get("trees_omitted").?.integer);
+    try testing.expectEqual(@as(usize, 10_000), shown + first.trees_omitted);
     // The second session either fits or is counted.
-    try testing.expectEqual(@as(i64, 1), @as(i64, @intCast(sessions.len - 1)) + conn.get("sessions_omitted").?.integer);
+    try testing.expectEqual(@as(usize, 1), conn.sessions.len - 1 + conn.sessions_omitted);
 }

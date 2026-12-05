@@ -32,72 +32,20 @@ accepted as a limit (noted where it applies, with why).
 ### Review findings
 
 From the 2026-12-04 code review, security audit, and documentation audit
-of `12a4687` (covering `facf08e..12a4687`), with the 2026-11-29 findings
-still open, less those fixed since (all but those below); most severe
-first. Line numbers are as of
-`12a4687`.
-"Reproduced" means run (a scratch test or build); the rest were read
-from code.
+of `12a4687` (covering `facf08e..12a4687`), with the 2026-11-29 findings:
+none open. Each was fixed, or accepted as a decision or `Limit:` in
+[AGENTS.md](AGENTS.md) (event kinds as strings in C, a CANCEL verified
+only when signed, the console's per-host cap on loopback, and file system
+calls outside `std.Io`).
 
-#### Security: SMB clients
+### Root descriptor per tree
 
-* **Info.** Paths are re-walked from `AT_FDCWD`, so a local user with
-  write access to a share can swap in a symlink and, with `serve` as
-  root, escape it (CVE-2021-20316 class); use `openat2(RESOLVE_BENEATH)`
-  on Linux and `O_NOFOLLOW_ANY` on macOS ([SECURITY.md](SECURITY.md)
-  Known gaps).
-
-#### Security: local and web
-
-* **Low.** `serve` keeps root after binding port 445
-  ([serve.zig:45](src/serve.zig:45)): SMB parsing runs as root, users'
-  file access is root's inside a share, a share may be `/`, and the
-  console token amounts to root on the host ([SECURITY.md](SECURITY.md)
-  Known gaps). Run with `CAP_NET_BIND_SERVICE` or an adopted socket, or
-  drop to a configured user after binding.
-* **Info.** `x86_64_v2+aes+avx` releases SIGILL on AVX-less NAS CPUs
-  (Goldmont, Tremont); a generic x86_64 archive would serve them at
-  software-AES speed.
-
-#### Bugs: SMB
-
-
-#### Bugs: zsmbd
-
-* **Low.** `settings` always replies `ok 0`
-  ([control.zig:130](src/control/control.zig:130)), so the CLI and
-  console never report drops from turning on `encrypt` or
-  `signing_required` (the CLI's `tell` now names `settings` as the
-  subject). Have `setConfig` and `Hooks.settings` return the count.
-
-#### Docs
-
-
-#### Design
-
-* **Stringly typed:** `Server.writeActivity` carries the web API's
-  schema into libsmbd; return an `Activity` snapshot for `serve` to
-  serialize onto the control socket (`list activity`, which
-  `zsmbd web` passes on unread), and `smbd_activity_json` stays JSON
-  for C hosts, an exception in [AGENTS.md](AGENTS.md).
-* **Boolean blindness:** event kinds reach the C callback as strings
-  (`Host.log` and [smbd.h](include/smbd.h) keep them, for embedders).
-* **Waiting outside `std.Io`:** all file I/O in
-  [vfs.zig](src/smb/vfs.zig) (no cancellation; only opens, reads, and
-  writes retry on `EINTR`).
-* **Timeouts are per operation** ([timed.zig](src/shared/timed.zig)) once
-  a connection has signed in: a peer taking a few bytes every 59 s holds
-  its connection, and its own `write_mutex`, for good. Bounded per
-  address; record a `Limit:` or add per-frame deadlines.
-* Case folding is ASCII only (`é` and `É` differ).
-
-#### Tests
-
-* Untested: allocation failure in `dispatch` beyond CREATE and
-  QUERY_DIRECTORY; `max_notifies`;
-  `writeFrame`'s timeout drop; `setConfig`'s tightening end to end;
-  "unlink under the lock"; `renameCase`'s rollback; and each finding
-  above marked reproduced (the scratch tests are a start).
+Every CREATE walks the share's root from `/` before the client's name,
+about two system calls per root component (opening a file three levels
+down under a root five deep takes 21 calls, up from 5 before the
+confinement walk). Keep one root descriptor per tree, opened at
+TREE_CONNECT, and walk from it; a share moved or removed then needs its
+descriptor replaced when its tree is reconciled.
 
 ### Browser UI
 

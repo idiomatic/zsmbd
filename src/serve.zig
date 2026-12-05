@@ -15,19 +15,27 @@ const smbd = @import("smbd.zig");
 const cli = @import("cli.zig");
 const Cli = cli.Cli;
 const shutdown = @import("shutdown.zig");
+const runas = @import("runas.zig");
+const TextFile = @import("store/textfile.zig").File;
 
 pub fn run(c: *Cli) !void {
     var smb_addr: []const u8 = cli.defaultSmbPort(std.c.geteuid());
     var spec: ephemeral.Spec = .init(c.gpa);
     defer spec.deinit();
+    var user_arg: ?[]const u8 = null;
     while (c.next()) |opt| {
         if (std.mem.eql(u8, opt, "--smb"))
             smb_addr = try c.need()
         else if (std.mem.eql(u8, opt, "--share"))
             spec.addShare(try c.need()) catch |e| return badSpec(opt, e)
+        else if (std.mem.eql(u8, opt, "--user"))
+            user_arg = try c.need()
         else
             return error.Usage;
     }
+    var name_buf: [256]u8 = undefined;
+    // The account to become once root's work is done; null to stay.
+    const drop_to: ?runas.Account = if (user_arg) |n| try dropTarget(n, &name_buf) else null;
     if (c.db.users == null) {
         const buf = try c.gpa.alloc(u8, max_stdin + 1);
         defer cli.freeSecret(c, buf);
@@ -45,25 +53,35 @@ pub fn run(c: *Cli) !void {
     var srv: smbd.Server = try .init(c.gpa, c.io, storeHost(c.db), smbConfig(settings));
     defer srv.deinit();
     var listener = saddr.listen(c.io, .{ .reuse_address = true }) catch |e| {
-        std.log.err("cannot listen for SMB on {f}: {s} (ports below 1024 need root; try --smb 4450)", .{ saddr, @errorName(e) });
+        std.log.err("cannot listen for SMB on {f}: {s}{s}", .{ saddr, @errorName(e), cli.listenHint(e, saddr.getPort()) });
         return e;
     };
     defer listener.deinit(c.io);
     // The bound address: port 0 becomes a real one (zsmbt reads it here).
     std.log.info("zsmbd: SMB on {f} as {s}", .{ listener.socket.address, srv.cfg.server_name });
-    if (!smbd.hardware_aes) std.log.warn("this build has no AES instructions (CPU {s}), so signing and encryption are slow; if this CPU has them, rebuild with -Dcpu=native", .{@import("builtin").cpu.model.name});
+    if (!smbd.hardware_aes) std.log.warn("this build has no hardware AES (CPU {s}), so signing and encryption are slow; on a CPU with AES-NI and AVX (or ARM's Crypto Extension), use a release archive without -compat or build with -Dcpu=native", .{@import("builtin").cpu.model.name});
 
     var sv: Serving = .{ .c = c, .srv = &srv };
-    sv.warnGuestShares();
 
     var control_socket: ?*control.Listener = null;
     if (c.control) |path| {
         if (control.Listener.start(c.gpa, c.io, path, sv.hooks())) |l| {
             control_socket = l;
             std.log.info("zsmbd: control socket {s}", .{path});
+            // Made as root, beside the files (in a directory NAME may not
+            // write), then given to NAME, whose CLI and console use it.
+            if (drop_to) |a| giveSocket(path, a);
         } else |e| std.log.warn("no control socket at {s}: {s}; CLI changes reach clients on their next connection", .{ path, @errorName(e) });
     }
     defer if (control_socket) |l| l.stop();
+
+    // Everything above needed root; nothing below does.
+    if (drop_to) |a| {
+        try dropPrivileges(a);
+        try checkStoreReadable(c, a);
+    } else if (std.c.geteuid() == 0) warnRoot();
+
+    sv.warnGuestShares();
     try shutdown.install();
     try srv.start(&listener);
     var watcher = c.io.concurrent(stopOnSignal, .{ c.io, &srv }) catch |e| {
@@ -75,6 +93,104 @@ pub fn run(c: *Cli) !void {
     // opens closed.
     watcher.await(c.io);
     std.log.info("zsmbd: stopped", .{});
+}
+
+// ---------------------------------------------------------------- --user
+
+/// The account `--user NAME` names, when `serve` must become it; null
+/// when it already is (a no-op). Exit 2 for a NAME of the wrong form, else
+/// exit 1 (an unknown user, or another user without root).
+fn dropTarget(name: []const u8, buf: []u8) !?runas.Account {
+    runas.checkName(name) catch |e| {
+        switch (e) {
+            error.Empty => std.debug.print("zsmbd: --user: give a user name\n", .{}),
+            // 0.3's `--user LOGIN:PASSWORD` was a sign-in, not who to run as.
+            error.Login => std.debug.print("zsmbd: --user NAME names the account serve runs as; SMB logins go in --users FILE (since 0.4)\n", .{}),
+        }
+        return error.Usage;
+    };
+    const z = std.fmt.bufPrintSentinel(buf, "{s}", .{name}, 0) catch {
+        std.debug.print("zsmbd: --user: no such user {s}\n", .{name});
+        return error.Reported;
+    };
+    const a = runas.lookup(z) orelse {
+        std.debug.print("zsmbd: --user: no such user {s} (give a user name, not a number)\n", .{name});
+        return error.Reported;
+    };
+    const euid = std.c.geteuid();
+    return switch (runas.plan(euid, a.uid) catch {
+        std.debug.print("zsmbd: --user needs root (serve runs as user ID {d}; omit --user to run as yourself)\n", .{euid});
+        return error.Reported;
+    }) {
+        .drop => a,
+        .stay => null,
+    };
+}
+
+/// Hands the control socket (mode 0600) to `a`, so that `a`'s CLI and
+/// console can connect.
+fn giveSocket(path: []const u8, a: runas.Account) void {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const z = std.fmt.bufPrintSentinel(&buf, "{s}", .{path}, 0) catch return;
+    const rc = std.c.fchownat(std.c.AT.FDCWD, z, a.uid, a.gid, std.c.AT.SYMLINK_NOFOLLOW);
+    if (rc != 0) std.log.warn("control socket {s} not given to {s}: {s}; its CLI and console can't reach serve", .{ path, a.name, @tagName(std.posix.errno(rc)) });
+}
+
+/// Becomes `a`, or exits 1: serve never handles a request as root after
+/// being asked not to.
+fn dropPrivileges(a: runas.Account) error{Reported}!void {
+    runas.dropTo(a) catch |e| {
+        std.log.err("cannot run as {s} (user ID {d}, group ID {d}): {s} failed", .{ a.name, a.uid, a.gid, switch (e) {
+            error.InitGroups => "initgroups",
+            error.SetGid => "setgid",
+            error.SetUid => "setuid",
+            error.NotDropped => "checking the change",
+        } });
+        return error.Reported;
+    };
+    std.log.info("zsmbd: running as {s} (user ID {d}, group ID {d})", .{ a.name, a.uid, a.gid });
+}
+
+/// Checks, as `a`, that the store's files can still be read (and named,
+/// for `list sources`), now and at each re-read; exit 1 if not, rather
+/// than failing at the first sign-in or edit.
+fn checkStoreReadable(c: *Cli, a: runas.Account) error{Reported}!void {
+    if (c.db.conf.file) |*f| try checkReadable(c, f, .config, a);
+    if (c.db.users) |u| if (u.file) |*f| try checkReadable(c, f, .users, a);
+}
+
+fn checkReadable(c: *Cli, f: *const TextFile, part: store.Part, a: runas.Account) error{Reported}!void {
+    const what = switch (part) {
+        .config => "the config file",
+        .users => "the users file (typically owned by it, mode 0600)",
+    };
+    // Through the directory the store opened, as its re-reads go; a file
+    // not there yet is read as empty, and is fine.
+    if (f.dir) |d| {
+        if (d.openFile(c.io, f.name, .{})) |file| file.close(c.io) else |e| switch (e) {
+            error.FileNotFound => {},
+            else => {
+                std.log.err("--user {s}: cannot read {s}: {s}; {s} must be able to read {s}", .{ a.name, f.path, @errorName(e), a.name, what });
+                return error.Reported;
+            },
+        }
+    }
+    const src = c.db.source(c.gpa, part) catch {
+        var buf: [512]u8 = undefined;
+        std.log.err("--user {s}: {s}; {s} must be able to read {s}", .{ a.name, c.db.problem(&buf), a.name, what });
+        return error.Reported;
+    };
+    store.freeSource(c.gpa, src);
+}
+
+/// Warned once, at the start of a root `serve` without `--user`.
+fn warnRoot() void {
+    const how = switch (@import("builtin").os.tag) {
+        .linux => "; or run serve as that user with cap_net_bind_service (setcap, or systemd's AmbientCapabilities)",
+        .macos => "; or run serve as that user: macOS lets any user listen on port 445 of all addresses (0.0.0.0)",
+        else => "",
+    };
+    std.log.warn("serve runs as root, so it handles SMB requests, and users' file access, with root's privileges; give --user NAME to run as NAME once its ports are bound{s}", .{how});
 }
 
 /// Set the soft descriptor limit to the most the process can open, so
@@ -186,13 +302,21 @@ const Serving = struct {
         };
     }
 
-    /// Re-reads the settings; a bad value keeps the old ones.
-    fn settings(ctx: ?*anyopaque) void {
+    /// Re-reads the settings, and drops the clients a tightened one shuts
+    /// out; a bad value keeps the old ones.
+    fn settings(ctx: ?*anyopaque) usize {
         const s = from(ctx);
-        const new = auth.serverSettings(s.c.gpa, s.c.db) catch |e| return std.log.warn("settings not reloaded: {s}", .{@errorName(e)});
+        const new = auth.serverSettings(s.c.gpa, s.c.db) catch |e| {
+            std.log.warn("settings not reloaded: {s}", .{@errorName(e)});
+            return 0;
+        };
         defer new.free(s.c.gpa);
-        s.srv.setConfig(smbConfig(new)) catch |e| return std.log.warn("settings not reloaded: {s}", .{@errorName(e)});
+        const dropped = s.srv.setConfig(smbConfig(new)) catch |e| {
+            std.log.warn("settings not reloaded, or their clients not checked: {s}", .{@errorName(e)});
+            return 0;
+        };
         s.warnGuestShares();
+        return dropped;
     }
 
     fn kick(ctx: ?*anyopaque, id: u64) bool {
@@ -215,9 +339,11 @@ const Serving = struct {
 
     /// One line of JSON, which the web console passes to its page unread.
     fn activity(ctx: ?*anyopaque, gpa: Allocator) anyerror![]u8 {
+        var a = try from(ctx).srv.activity(gpa);
+        defer a.deinit();
         var out: Io.Writer.Allocating = .init(gpa);
         errdefer out.deinit();
-        try from(ctx).srv.writeActivity(gpa, &out.writer);
+        try smbd.writeActivityJson(&a, &out.writer);
         try out.writer.writeByte('\n');
         return out.toOwnedSlice();
     }
@@ -275,9 +401,9 @@ fn hostNtHash(ctx: ?*anyopaque, name: []const u8) smbd.Error!?[16]u8 {
     return hostDb(ctx).ntHash(name) catch |e| hostError(e);
 }
 
-fn hostLog(_: ?*anyopaque, level: smbd.Level, conn_id: u64, kind: []const u8, msg: []const u8) void {
+fn hostLog(_: ?*anyopaque, level: smbd.Level, conn_id: u64, kind: smbd.EventKind, msg: []const u8) void {
     const f = "[{d}] {s}: {s}";
-    const args = .{ conn_id, kind, msg };
+    const args = .{ conn_id, @tagName(kind), msg };
     switch (level) {
         .err => std.log.err(f, args),
         .warn => std.log.warn(f, args),

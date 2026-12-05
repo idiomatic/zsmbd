@@ -112,7 +112,8 @@ pub const Hooks = struct {
     ctx: ?*anyopaque = null,
     share: *const fn (ctx: ?*anyopaque, name: []const u8) usize,
     user: *const fn (ctx: ?*anyopaque, name: []const u8) usize,
-    settings: *const fn (ctx: ?*anyopaque) void,
+    /// Reloads the settings.
+    settings: *const fn (ctx: ?*anyopaque) usize,
     /// Drops one connection; false if there is none with that ID.
     kick: *const fn (ctx: ?*anyopaque, id: u64) bool,
     /// The users and the shares `serve` sees (freed with `store.freeUsers`
@@ -135,10 +136,7 @@ pub fn handle(h: Hooks, gpa: Allocator, line: []const u8) Reply {
     return switch (req) {
         .share => |name| .{ .ok = h.share(h.ctx, name) },
         .user => |name| .{ .ok = h.user(h.ctx, name) },
-        .settings => blk: {
-            h.settings(h.ctx);
-            break :blk .{ .ok = 0 };
-        },
+        .settings => .{ .ok = h.settings(h.ctx) },
         .kick => |id| if (h.kick(h.ctx, id)) .{ .ok = 1 } else .{ .err = "no such connection" },
         .list => |what| .{ .lines = listLines(h, gpa, what) catch |e| return .{ .err = switch (e) {
             error.UnreportablePath => "a store file's path has control characters",
@@ -428,7 +426,75 @@ const Dial = union(enum) {
     failed: []const u8,
 };
 
-/// Connects to the server at `path`, if it's this user's (or root's).
+/// Who owns a file or directory, and its mode (type bits included).
+pub const Owned = struct { uid: u32, mode: u32 };
+
+/// Where a control socket sits: its file, and each directory above it,
+/// from the socket's own up to `/`.
+pub const Place = struct { socket: Owned, dirs: []const Owned };
+
+/// Directories `placeOf` reads above a socket at most; a deeper one isn't
+/// trusted.
+const max_depth = 64;
+
+/// Whether a client running as user `me` trusts a control socket whose
+/// server runs as `peer`, at `place`: its own user's or root's, as `serve`
+/// checks its clients; and, for root, also that of the user who owns the
+/// socket file (`serve --user`, which makes it as root and hands it over),
+/// provided no third user could have put it there: it is a socket of
+/// `peer`'s, and each directory from its own to `/` is root's or
+/// `peer`'s, writable by no group or others (sticky or not).
+pub fn trusts(me: u32, peer: u32, place: ?Place) bool {
+    if (peer == me or peer == 0) return true;
+    if (me != 0) return false;
+    const p = place orelse return false;
+    if (p.socket.uid != peer or p.socket.mode & std.c.S.IFMT != std.c.S.IFSOCK) return false;
+    for (p.dirs) |d| {
+        if (d.uid != 0 and d.uid != peer) return false;
+        if (d.mode & 0o022 != 0) return false;
+    }
+    return p.dirs.len > 0;
+}
+
+/// The owner and mode of `path`, not following a last symlink.
+fn statOwned(path: [*:0]const u8) ?Owned {
+    if (builtin.os.tag == .linux) {
+        const linux = std.os.linux;
+        var st: linux.Statx = undefined;
+        if (linux.errno(linux.statx(linux.AT.FDCWD, path, linux.AT.SYMLINK_NOFOLLOW, .{ .UID = true, .MODE = true, .TYPE = true }, &st)) != .SUCCESS) return null;
+        return .{ .uid = st.uid, .mode = st.mode };
+    }
+    var st: std.c.Stat = undefined;
+    if (std.c.fstatat(std.c.AT.FDCWD, path, &st, std.c.AT.SYMLINK_NOFOLLOW) != 0) return null;
+    return .{ .uid = st.uid, .mode = @intCast(st.mode) };
+}
+
+/// Where the socket at `path` sits, with its directories in `dirs`; null
+/// when any of it can't be read, or it is deeper than `dirs` holds.
+fn placeOf(io: Io, path: []const u8, dirs: []Owned) ?Place {
+    var buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    if (path.len >= buf.len) return null;
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    const socket = statOwned(buf[0..path.len :0]) orelse return null;
+    // The directory's real path, so each one above it is a directory, not
+    // a link.
+    var d = Io.Dir.cwd().openDir(io, std.fs.path.dirname(path) orelse ".", .{}) catch return null;
+    defer d.close(io);
+    var n = d.realPath(io, buf[0 .. buf.len - 1]) catch return null;
+    var count: usize = 0;
+    while (true) {
+        if (count == dirs.len) return null;
+        buf[n] = 0;
+        dirs[count] = statOwned(buf[0..n :0]) orelse return null;
+        count += 1;
+        if (n <= 1) break;
+        n = if (std.mem.lastIndexOfScalar(u8, buf[0..n], '/')) |i| @max(i, 1) else break;
+    }
+    return .{ .socket = socket, .dirs = dirs[0..count] };
+}
+
+/// Connects to the server at `path`, if this user trusts it (`trusts`).
 fn dial(io: Io, path: []const u8) error{Canceled}!Dial {
     const ua = net.UnixAddress.init(path) catch return .{ .failed = "the control path is too long" };
     const stream = ua.connect(io) catch |e| return switch (e) {
@@ -444,7 +510,10 @@ fn dial(io: Io, path: []const u8) error{Canceled}!Dial {
         stream.close(io);
         return .{ .failed = "could not tell who owns the control socket" };
     };
-    if (uid != std.c.geteuid() and uid != 0) {
+    const me = std.c.geteuid();
+    var dirs: [max_depth]Owned = undefined;
+    const place = if (me == 0 and uid != 0) placeOf(io, path, &dirs) else null;
+    if (!trusts(me, uid, place)) {
         stream.close(io);
         return .foreign;
     }
@@ -655,6 +724,8 @@ const Count = struct {
     reloads: usize = 0,
     last: [32]u8 = undefined,
     last_len: usize = 0,
+    /// Its activity is 16 MiB, past any socket buffer.
+    big_activity: bool = false,
 
     fn from(ctx: ?*anyopaque) *Count {
         return @ptrCast(@alignCast(ctx.?));
@@ -675,13 +746,20 @@ const Count = struct {
         c.note(name);
         return 1;
     }
-    fn settings(ctx: ?*anyopaque) void {
+    fn settings(ctx: ?*anyopaque) usize {
         from(ctx).reloads += 1;
+        return 3;
     }
     fn kick(_: ?*anyopaque, id: u64) bool {
         return id == 7;
     }
-    fn activity(_: ?*anyopaque, gpa: Allocator) anyerror![]u8 {
+    fn activity(ctx: ?*anyopaque, gpa: Allocator) anyerror![]u8 {
+        if (from(ctx).big_activity) {
+            const out = try gpa.alloc(u8, 16 << 20);
+            @memset(out, 'x');
+            out[out.len - 1] = '\n';
+            return out;
+        }
         // Longer than any reply buffer, as real activity is.
         return std.fmt.allocPrint(gpa, "{{\"connections\":[],\"pad\":\"{s}\"}}\n", .{@as([4000]u8, @splat('x'))});
     }
@@ -716,13 +794,66 @@ test "requests run the hooks" {
     try testing.expectEqualStrings("docs", c.last[0..c.last_len]);
     try testing.expectEqual(@as(usize, 2), handle(h, testing.allocator, "share Team files").ok);
     try testing.expectEqual(@as(usize, 1), handle(h, testing.allocator, "user art").ok);
-    try testing.expectEqual(@as(usize, 0), handle(h, testing.allocator, "settings").ok);
+    try testing.expectEqual(@as(usize, 3), handle(h, testing.allocator, "settings").ok);
     try testing.expectEqualStrings("unknown command", handle(h, testing.allocator, "reboot").err);
     try testing.expectEqual(@as(usize, 1), handle(h, testing.allocator, "kick 7").ok);
     try testing.expectEqualStrings("no such connection", handle(h, testing.allocator, "kick 8").err);
     try testing.expectEqual(@as(usize, 2), c.shares);
     try testing.expectEqual(@as(usize, 1), c.users);
     try testing.expectEqual(@as(usize, 1), c.reloads);
+}
+
+test "root trusts a socket's owner only where no third user could put it" {
+    const sock: u32 = std.c.S.IFSOCK | 0o600;
+    const root_dir: Owned = .{ .uid = 0, .mode = std.c.S.IFDIR | 0o755 };
+    const smb_dir: Owned = .{ .uid = 70, .mode = std.c.S.IFDIR | 0o700 };
+    const good: Place = .{ .socket = .{ .uid = 70, .mode = sock }, .dirs = &.{ smb_dir, root_dir, root_dir } };
+    // Its own user's and root's, anywhere.
+    try testing.expect(trusts(501, 501, null));
+    try testing.expect(trusts(501, 0, null));
+    try testing.expect(trusts(0, 0, null));
+    // Another user's: a client that isn't root never trusts it.
+    try testing.expect(!trusts(501, 70, good));
+    // Root trusts the socket's owner, in root's or the owner's directories.
+    try testing.expect(trusts(0, 70, good));
+    try testing.expect(!trusts(0, 70, null));
+    try testing.expect(!trusts(0, 70, .{ .socket = good.socket, .dirs = &.{} }));
+    // Not when the server isn't the socket's owner, or it isn't a socket.
+    try testing.expect(!trusts(0, 71, good));
+    try testing.expect(!trusts(0, 70, .{ .socket = .{ .uid = 70, .mode = std.c.S.IFREG | 0o600 }, .dirs = good.dirs }));
+    // Nor when a third user could have put it there: a directory of
+    // theirs, or one others or a group can write, sticky (/tmp) or not.
+    const cases = [_]Owned{
+        .{ .uid = 71, .mode = std.c.S.IFDIR | 0o755 },
+        .{ .uid = 0, .mode = std.c.S.IFDIR | 0o1777 },
+        .{ .uid = 0, .mode = std.c.S.IFDIR | 0o775 },
+        .{ .uid = 70, .mode = std.c.S.IFDIR | 0o757 },
+    };
+    for (cases) |bad| {
+        try testing.expect(!trusts(0, 70, .{ .socket = good.socket, .dirs = &.{ smb_dir, bad, root_dir } }));
+        try testing.expect(!trusts(0, 70, .{ .socket = good.socket, .dirs = &.{ bad, root_dir } }));
+    }
+}
+
+test "a socket's place: its owner, and each directory up to the root" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try tmpSocket(&tmp, &pbuf);
+    if (path.len > max_path) return error.SkipZigTest;
+    var dirs: [max_depth]Owned = undefined;
+    try testing.expect(placeOf(testing.io, path, &dirs) == null); // no socket yet
+    var c: Count = .{};
+    const l = try Listener.start(testing.allocator, testing.io, path, c.hooks());
+    defer l.stop();
+    const p = placeOf(testing.io, path, &dirs).?;
+    try testing.expectEqual(@as(u32, std.c.geteuid()), p.socket.uid);
+    try testing.expect(p.socket.mode & std.c.S.IFMT == std.c.S.IFSOCK);
+    try testing.expect(p.dirs.len >= 2);
+    try testing.expectEqual(@as(u32, 0), p.dirs[p.dirs.len - 1].uid); // `/`
+    for (p.dirs) |d| try testing.expect(d.mode & std.c.S.IFMT == std.c.S.IFDIR);
+    // Too deep for the room given.
+    try testing.expect(placeOf(testing.io, path, dirs[0..1]) == null);
 }
 
 test "the socket sits beside the first persistent store" {
@@ -767,7 +898,7 @@ test "a client reaches a listening server; stale sockets are replaced" {
     try testing.expectEqual(@as(usize, 2), (try notify(testing.io, path, "share docs", &nb)).done);
     try testing.expectEqualStrings("docs", c.last[0..c.last_len]);
     try testing.expectEqual(@as(usize, 1), (try notify(testing.io, path, "user art", &nb)).done);
-    try testing.expectEqual(@as(usize, 0), (try notify(testing.io, path, "settings", &nb)).done);
+    try testing.expectEqual(@as(usize, 3), (try notify(testing.io, path, "settings", &nb)).done);
     try testing.expect((try notify(testing.io, path, "reboot", &nb)) == .refused);
     try testing.expectEqual(@as(usize, 1), (try notify(testing.io, path, "kick 7", &nb)).done);
     const users = (try fetchList(testing.io, testing.allocator, path, .users, &nb)).lines;
@@ -817,8 +948,42 @@ test "a silent client times out, and the server goes on serving" {
     try testing.expectEqualStrings("err bad request\n", got);
 
     var nb: [reply_max]u8 = undefined;
-    try testing.expectEqual(@as(usize, 0), (try notify(testing.io, path, "settings", &nb)).done);
+    try testing.expectEqual(@as(usize, 3), (try notify(testing.io, path, "settings", &nb)).done);
     try testing.expectEqual(@as(usize, 1), c.reloads);
+}
+
+test "a client that stops reading a long reply is cut off at the timeout" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try tmpSocket(&tmp, &pbuf);
+    if (path.len > max_path) return error.SkipZigTest;
+    var c: Count = .{ .big_activity = true };
+    const l = try Listener.start(testing.allocator, testing.io, path, c.hooks());
+    defer l.stop();
+
+    // Asks for the activity, and never reads it.
+    const stuck = try (try net.UnixAddress.init(path)).connect(testing.io);
+    defer stuck.close(testing.io);
+    var wbuf: [32]u8 = undefined;
+    var w = stuck.writer(testing.io, &wbuf);
+    try w.interface.writeAll("list activity\n");
+    try w.interface.flush();
+
+    // The server, which answers one at a time, is free again once its
+    // write's 2 s are up; without that, it would never answer.
+    const start: Io.Clock.Timestamp = .now(testing.io, .awake);
+    var nb: [reply_max]u8 = undefined;
+    while (start.untilNow(testing.io).raw.toSeconds() < 8) {
+        switch (try notify(testing.io, path, "settings", &nb)) {
+            .done => |n| {
+                try testing.expectEqual(@as(usize, 3), n);
+                return;
+            },
+            else => {},
+        }
+    }
+    return error.TestUnexpectedResult;
 }
 
 test "a client gives up on a server that never answers" {

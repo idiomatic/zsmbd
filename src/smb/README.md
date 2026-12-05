@@ -30,7 +30,7 @@ tasks and must be thread-safe:
 |---|---|
 | `listShares(ctx, gpa)` | every share, allocated with `gpa` (libsmbd frees it with `smbd.freeShares`) |
 | `ntHash(ctx, name)` | the user's NT hash (`smbd.ntHash` of the password), or null |
-| `log(ctx, level, conn_id, kind, msg)` | nothing; `kind` (`smb`, `auth`, `tree`, `share`, or `user`) and `msg` last only for the call; `conn_id` 0 is the server |
+| `log(ctx, level, conn_id, kind, msg)` | nothing; `kind` is an `smbd.EventKind` (`.smb`, `.auth`, `.tree`, `.share`, or `.user`), and `msg` lasts only for the call; `conn_id` 0 is the server |
 
 Errors are `smbd.Error`: `OutOfMemory`, or `HostFailed`, which fails the
 request, not the server. Share and user names match case-insensitively.
@@ -70,9 +70,9 @@ task in the server's `Io.Group`.
   `signing_required` (default true), and `encrypt` (default false). A
   session keeps the signing rule it negotiated, but turning
   `signing_required` on drops every client whose NEGOTIATE didn't require
-  signing, and turning `encrypt` on drops every client with a session.
-  `OutOfMemory` may come after the settings applied, if finding those
-  clients ran out of memory.
+  signing, and turning `encrypt` on drops every client with a session;
+  it returns how many it dropped. `OutOfMemory` may come after the
+  settings applied, if finding those clients ran out of memory.
 - `reconcileShare(name, kick)` and `reconcileUser(name)`, called after a
   share or user changes, drop the clients whose access tightened and return
   how many. `kick` (`smbd.Kick`: `.none`, `.writable`, or `.guests`) also
@@ -84,15 +84,17 @@ task in the server's `Io.Group`.
   with the host's error (`listShares` or `ntHash`) or `OutOfMemory`,
   dropping no one.
 - `kick(conn_id)` drops one client.
-- `writeActivity(gpa, writer)` writes the JSON activity view: connections,
-  sessions, trees, the last 512 events, and counters; `stats` holds the
-  counters as atomics. Session and tree rows take at most 256 KiB
-  (`Server.max_activity_rows`; the whole view stays under about 720 KiB);
-  past that they are left out, counted by each connection's
-  `sessions_omitted` and each session's `trees_omitted` (always present, 0
-  when none), and the top-level `truncated` is true.
-- `smbd.Event`'s `kind` is an enum (`smb`, `auth`, `tree`, `share`,
-  `user`); the host's `log` gets its name.
+- `activity(gpa)` returns an `smbd.Activity`, a snapshot in native
+  types: the server, connections with their sessions and trees, the last
+  512 events (`smbd.Event`, its `kind` an `smbd.EventKind`), and
+  `smbd.Counters`; it owns an arena, freed by `deinit()`. Session and
+  tree rows take at most 256 KiB (`Server.max_activity_rows`); past that
+  they are left out, counted by each connection's `sessions_omitted` and
+  each session's `trees_omitted`, and `truncated` is true.
+  `smbd.writeActivityJson(&activity, writer)` writes it as the JSON that
+  zsmbd's console and `smbd_activity_json` give (under about 720 KiB).
+- `countersNow()` returns the `smbd.Counters` alone; `stats` holds them
+  as atomics.
 
 ## From C
 
@@ -127,6 +129,12 @@ smbd_listen(srv, NULL, 4450);
 smbd_free(srv); /* stops, then frees */
 ```
 
+`smbd_set_config` returns how many clients it dropped (>= 0) or a
+negative `SMBD_E*` code, so check it with `>= 0`, not `== SMBD_OK`. The
+`log` callback gets the event kind as a string (`smb`, `auth`, `tree`,
+`share`, or `user`), not Zig's enum, so C hosts need no constants for
+it.
+
 Callbacks run on libsmbd's threads and must be thread-safe. While any
 server exists, libsmbd installs do-nothing SIGIO and SIGPIPE handlers,
 restoring the previous ones after the last. The C interface is unstable
@@ -153,14 +161,36 @@ as the Raspberry Pi 4's, a build that assumes them dies with an illegal
 instruction; build for those with `-Dcpu=native`. `smbd.hardware_aes` (in
 C, `smbd_hardware_aes()`) reports whether a build has hardware AES.
 Release archives name the CPUs above (`apple_m1` and
-`x86_64_v3+aes+pclmul` on macOS).
+`x86_64_v3+aes+pclmul` on macOS). x86_64 CPUs without AVX (Goldmont and
+Tremont, for two) get software AES, GHASH, and SHA-256 at any `-Dcpu`,
+since `std.crypto` uses AES-NI only with AVX, PCLMUL only with AVX, and
+SHA-NI only with AVX2; the x86_64 Linux `-compat` archives, built for
+baseline `x86_64`, are for them.
 
 ## Files
 
-- **Symlinks** are followed only when their target stays in the share.
-  Deleting or renaming a symlink acts on the link, not its target, as on
-  Windows and in Samba; a replacing rename replaces a link at the
-  destination, not its target.
+- **Confinement:** names are walked one component at a time beneath a
+  descriptor for the share root, and later operations on an open re-walk
+  its stored path from `/` following no symlink, so the kernel never
+  walks more than one component: a local user who swaps a directory for
+  a symlink gets the client `STATUS_ACCESS_DENIED`, not a path outside
+  the share. Each walk costs about 2 system calls per component of the
+  root and of the name.
+- **Symlinks** are followed only when their target, worked out lexically
+  (libsmbd reads the link), stays in the share; one leaving it is
+  `STATUS_ACCESS_DENIED`, even when the target doesn't exist. Chains end
+  at 40 links. Deleting or renaming a symlink acts on the link, not its
+  target, as on Windows and in Samba; a replacing rename replaces a link
+  at the destination, not its target (even one leading out of the share,
+  whose target isn't touched).
+- **Limit:** an absolute link target must spell the share root as its
+  canonical path (`/tmp/…` for a share under `/private/tmp` is refused),
+  since targets are checked lexically.
+- **Case:** a name not found as given is matched by Unicode simple case
+  folding ([CaseFolding.txt](../../docs/specifications/CaseFolding.txt)),
+  and `?` matches one code point. **Limit:** NTFS upper-cases each UTF-16
+  unit instead, so the Kelvin sign and `k`, `ẞ` and `ß`, the Ångström sign
+  and `å`, and names beyond the BMP match here but not on Windows.
 - **Renames** give every handle of the renamed name its new name, other
   clients' included, in any spelling where the file system folds case;
   pending change notifications on a renamed directory follow it.
@@ -188,11 +218,28 @@ Release archives name the CPUs above (`apple_m1` and
   found" rather than reach another name.
 - **Limit:** an attribute change (times, read-only) through a symlink's
   handle with no descriptor goes to the link's target.
+- **Limit:** an open's descriptor follows its file or directory if a
+  local user moves it out of the share, as any descriptor does.
+- **Limit:** a read-only change without a descriptor is
+  `STATUS_ACCESS_DENIED` where `fchmodat` can't refuse a symlink (Linux
+  before 6.6 without `/proc`).
+- **Limit:** file system calls bypass `std.Io` (its `File.Stat` lacks the
+  device number, birth time, and allocated size, and it has no
+  `statvfs` or `fpathconf`), so they can't be canceled; each retries on
+  `EINTR`, except `close`.
+- **Limit:** macOS 13's `O_EXEC` (walking a directory with search
+  permission only) is unverified; where it fails with `EINVAL`, the walk
+  opens the directory read-only, which needs read permission.
 
 ## Limits
 
 A client must sign in (or reach a guest share) within 60 s of connecting,
-or it is dropped. Failed logons are answered one per 500 ms per host (an
+or it is dropped. Once a frame's first byte arrives, the whole frame must
+arrive within 60 s (`Server.io_timeout`) plus its size at 16 KiB/s
+(`Server.min_frame_rate`), about 5.3 minutes for the largest; a reply
+frame must be taken as fast; else the client is dropped. A write of over
+2 KiB has a watchdog task that shuts the socket down at its deadline.
+**Limit:** without a task to spare, a write goes unwatched. Failed logons are answered one per 500 ms per host (an
 IPv4 address or IPv6 /64), across all its connections, for at most 1,024
 hosts at once; successes never wait. **Limit:** a host flooding failures
 delays its own later ones, a real user's behind the same NAT too.

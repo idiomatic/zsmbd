@@ -1,7 +1,8 @@
 /*
  * libsmbd's C interface, end to end: a host with one share and
  * one user, an SMB 3.1.1 NEGOTIATE over TCP and over an adopted
- * socket, the activity view, and stop. Run by `zig build test`.
+ * socket, the activity view, tightened settings, and stop. Run
+ * by `zig build test`.
  */
 #include <smbd.h>
 
@@ -38,11 +39,16 @@ static int nt_hash(void *ctx, const char *user,
     return smbd_nt_hash("daisy", hash) == SMBD_OK ? 1 : -1;
 }
 
-static int logged;
+static int logged, odd_kinds;
 
 static void log_line(void *ctx, int level, uint64_t conn_id,
                      const char *kind, const char *msg) {
-    (void)ctx, (void)level, (void)conn_id, (void)kind, (void)msg;
+    static const char *const kinds[] = {"smb", "auth", "tree",
+                                        "share", "user"};
+    (void)ctx, (void)level, (void)conn_id, (void)msg;
+    size_t i = 0;
+    while (i < 5 && strcmp(kind, kinds[i]) != 0) i++;
+    if (i == 5) odd_kinds++;
     logged++;
 }
 
@@ -111,6 +117,7 @@ int main(void) {
     smbd_config cfg;
     smbd_config_init(&cfg);
     cfg.server_name = "perihelion";
+    cfg.signing_required = false;
     CHECK(smbd_new(&host, NULL) == NULL);
     smbd_server *srv = smbd_new(&host, &cfg);
     CHECK(srv != NULL);
@@ -147,6 +154,13 @@ int main(void) {
     CHECK(smbd_share_changed(srv, "docs", 7) == SMBD_EINVAL);
     CHECK(smbd_user_changed(srv, "hal") == 0);
 
+    /* Requiring signing drops both clients, which negotiated
+       while it was optional; again, it drops no one. */
+    CHECK(smbd_set_config(srv, NULL) == SMBD_EINVAL);
+    cfg.signing_required = true;
+    CHECK(smbd_set_config(srv, &cfg) == 2);
+    CHECK(smbd_set_config(srv, &cfg) == 0);
+
     smbd_stop(srv);
     smbd_stop(srv);
     CHECK(smbd_wait(srv) == SMBD_OK);
@@ -154,6 +168,7 @@ int main(void) {
     CHECK(read(fd, &c, 1) == 0); /* dropped */
     CHECK(read(pair[1], &c, 1) == 0);
     CHECK(logged > 0); /* the host's log callback was called */
+    CHECK(odd_kinds == 0);
     CHECK(smbd_get_stats(srv, &st) == SMBD_OK);
     CHECK(st.connections_now == 0);
     CHECK(smbd_listen(srv, "127.0.0.1", 0) == SMBD_ESTOPPED);

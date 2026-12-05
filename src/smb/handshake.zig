@@ -870,6 +870,33 @@ fn ntlmAuthenticate(gpa: Allocator, chal: []const u8, user: []const u8, password
 /// Run both legs for `user` through SPNEGO, starting at message ID `id`.
 /// Returns the final status; `out` holds the final response.
 fn logon(t: *TestConn, id: u64, user: []const u8, password: ?[]const u8, out: *Buf) !u32 {
+    return logonVia(t, id, user, password, out);
+}
+
+/// A client on a socket of a server's own connection: each request goes out
+/// as a frame, and its answer comes back into `out`.
+const Wire = struct {
+    w: *std.Io.Writer,
+    r: *std.Io.Reader,
+
+    fn send(x: Wire, msg: []const u8) !void {
+        var len: [4]u8 = undefined;
+        std.mem.writeInt(u32, &len, @intCast(msg.len), .big);
+        try x.w.writeAll(&len);
+        try x.w.writeAll(msg);
+        try x.w.flush();
+    }
+
+    fn exchange(x: Wire, req: []const u8, out: *Buf) !void {
+        try x.send(req);
+        out.clear();
+        const n = std.mem.readInt(u32, try x.r.takeArray(4), .big);
+        try out.bytes(try x.r.take(n));
+    }
+};
+
+/// `logon` through `link`: a `*TestConn`, or a `Wire`.
+fn logonVia(link: anytype, id: u64, user: []const u8, password: ?[]const u8, out: *Buf) !u32 {
     const gpa = testing.allocator;
     const mech_types = try spnego.mechTypesNtlm(gpa);
     defer gpa.free(mech_types);
@@ -878,7 +905,7 @@ fn logon(t: *TestConn, id: u64, user: []const u8, password: ?[]const u8, out: *B
     defer gpa.free(init_tok);
     const r1 = try setupRequest(gpa, id, 0, 0, init_tok);
     defer gpa.free(r1);
-    _ = try run(t, r1, out);
+    try exchange(link, r1, out);
     if (conn_mod.statusAt(out, 0) != Status.more_processing_required) return conn_mod.statusAt(out, 0);
     const sid = wire.get64(out.items(), 40);
     const chal = try gpa.dupe(u8, (try spnego.parseClientToken(setupToken(out.items()))).mech_token);
@@ -892,8 +919,13 @@ fn logon(t: *TestConn, id: u64, user: []const u8, password: ?[]const u8, out: *B
     defer gpa.free(tok);
     const r2 = try setupRequest(gpa, id + 1, sid, 0, tok);
     defer gpa.free(r2);
-    _ = try run(t, r2, out);
+    try exchange(link, r2, out);
     return conn_mod.statusAt(out, 0);
+}
+
+fn exchange(link: anytype, req: []const u8, out: *Buf) !void {
+    if (@TypeOf(link) == Wire) return link.exchange(req, out);
+    _ = try run(link, req, out);
 }
 
 test "SESSION_SETUP: NTLMv2 through SPNEGO, keys, MICs, and the signed response" {
@@ -1208,7 +1240,7 @@ test "requiring signing shuts guests out of connections that negotiated without 
     const sid = wire.get64(out.items(), 40);
 
     // The setting tightens: the connection is stale, and dropped.
-    try t.srv.setConfig(.{ .server_name = "", .workgroup = "", .signing_required = true });
+    try testing.expectEqual(@as(usize, 1), try t.srv.setConfig(.{ .server_name = "", .workgroup = "", .signing_required = true }));
     const stale = try t.srv.staleOnSettings(gpa, true, false);
     defer gpa.free(stale);
     try testing.expectEqualSlices(u64, &.{t.conn.id}, stale);
@@ -1225,11 +1257,75 @@ test "requiring signing shuts guests out of connections that negotiated without 
 
     // A setting that tightens reports running out of memory finding whom to
     // drop: the name, the workgroup, then the list of connections.
-    try t.srv.setConfig(.{ .server_name = "", .workgroup = "", .signing_required = false });
+    _ = try t.srv.setConfig(.{ .server_name = "", .workgroup = "", .signing_required = false });
     var failing: std.testing.FailingAllocator = .init(gpa, .{ .fail_index = 2 });
     t.srv.gpa = failing.allocator();
     defer t.srv.gpa = gpa;
     try testing.expectError(error.OutOfMemory, t.srv.setConfig(.{ .server_name = "hal9000", .signing_required = true }));
+}
+
+test "tightened settings drop signed-in clients of a running server" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var th: host_mod.TestHost = .{ .gpa = gpa };
+    defer th.deinit();
+    try th.putUser("hal", "daisy");
+    const Server = @import("server.zig").Server;
+    var srv: Server = try .init(gpa, io, th.host(), .{ .server_name = "hal9000", .signing_required = false });
+    defer srv.deinit();
+    const addr: std.Io.net.IpAddress = try .parse("127.0.0.1", 0);
+    var listener = try addr.listen(io, .{});
+    defer listener.deinit(io);
+    try srv.start(&listener);
+    defer {
+        srv.stop();
+        srv.wait() catch {};
+    }
+    const T = struct {
+        /// A client that negotiated (signing optional) and signed in as hal.
+        fn signIn(i: std.Io, l: *std.Io.net.Server, out: *Buf, rb: []u8, wb: []u8) !struct { std.Io.net.Stream, std.Io.net.Stream.Reader } {
+            const stream = try l.socket.address.connect(i, .{ .mode = .stream });
+            errdefer stream.close(i);
+            var r = stream.reader(i, rb);
+            var w = stream.writer(i, wb);
+            const link: Wire = .{ .w = &w.interface, .r = &r.interface };
+            const neg = try negotiateRequest(testing.allocator, 0, &.{0x0311}, sha512_id, &.{proto.Cipher.aes128_gcm}, &.{});
+            defer testing.allocator.free(neg);
+            try link.exchange(neg, out);
+            try testing.expectEqual(Status.success, conn_mod.statusAt(out, 0));
+            try testing.expectEqual(Status.success, try logonVia(link, 1, "hal", "daisy", out));
+            return .{ stream, r };
+        }
+        /// The client sees its connection end, and the server forgets it.
+        fn dropped(r: *std.Io.net.Stream.Reader, s: *Server) !void {
+            try testing.expectError(error.EndOfStream, r.interface.takeByte());
+            for (0..1000) |_| {
+                if (s.countersNow().connections_now == 0) return;
+                try testing.io.sleep(.fromMilliseconds(2), .awake);
+            }
+            return error.TestUnexpectedResult;
+        }
+    };
+    var out = Buf.init(gpa);
+    defer out.deinit();
+    var rb: [64 * 1024]u8 = undefined;
+    var wb: [4096]u8 = undefined;
+
+    // Requiring encryption drops every client with a session.
+    const a, var ra = try T.signIn(io, &listener, &out, &rb, &wb);
+    defer a.close(io);
+    try testing.expectEqual(@as(usize, 1), try srv.setConfig(.{ .server_name = "hal9000", .signing_required = false, .encrypt = true }));
+    try T.dropped(&ra, &srv);
+
+    // Requiring signing drops a client that negotiated while it was
+    // optional, signed in or not.
+    try testing.expectEqual(@as(usize, 0), try srv.setConfig(.{ .server_name = "hal9000", .signing_required = false }));
+    const b, var rb2 = try T.signIn(io, &listener, &out, &rb, &wb);
+    defer b.close(io);
+    try testing.expectEqual(@as(usize, 1), try srv.setConfig(.{ .server_name = "hal9000", .signing_required = true }));
+    try T.dropped(&rb2, &srv);
+    // Nothing tighter: nobody to drop.
+    try testing.expectEqual(@as(usize, 0), try srv.setConfig(.{ .server_name = "hal9000", .signing_required = true }));
 }
 
 test "a client that only echoes is dropped at its sign-in deadline" {

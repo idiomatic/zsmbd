@@ -381,6 +381,104 @@ web_readonly_drops_mount() {
     echo "$out" | grep -q '"disconnected":1' && sleep 1 && ! touch "$M/ro3"
 }
 
+# ---- serve --user: root binds port 445, then runs as $AS
+
+AS=nobody
+U="$W/as"
+
+# ZU ARGS: zsmbd on $U's files.
+ZU() { "$BIN" --config "$U/zsmbd.conf" --users "$U/users" "$@"; }
+
+# as_user COMMAND...: COMMAND as $AS, with $AS's groups.
+as_user() {
+    setpriv --reuid="$AS" --regid="$(id -g "$AS")" --init-groups "$@"
+}
+
+root_serve_warns() {
+    grep -q "serve runs as root" "$W/server.log"
+}
+
+start_as_user() {
+    # Port 445, which only root may bind; then $AS. An ephemeral share,
+    # which only serve knows, shows whether the CLI reached it.
+    "$BIN" --config "$U/zsmbd.conf" --users "$U/users" serve \
+        --smb 127.0.0.1:445 --user "$AS" --share "eph:$U/data" \
+        >"$W/as.log" 2>&1 &
+    SP=$!
+    n=0
+    until grep -qF "zsmbd: running as $AS" "$W/as.log" 2>/dev/null; do
+        n=$((n + 1))
+        if [ $n -gt 100 ] || ! kill -0 "$SP" 2>/dev/null; then
+            echo "zsmbd --user did not start:"
+            cat "$W/as.log"
+            exit 1
+        fi
+        sleep 0.1
+    done
+}
+
+# Every thread's real, effective, saved, and file-system IDs are $AS's,
+# and no capability is left.
+as_user_ids() {
+    uid=$(id -u "$AS")
+    gid=$(id -g "$AS")
+    ok=1
+    for s in /proc/"$SP"/task/*/status; do
+        grep -E '^(Uid|Gid|CapEff|CapPrm):' "$s"
+        grep -qE "^Uid:[[:space:]]+$uid[[:space:]]+$uid[[:space:]]+$uid[[:space:]]+$uid\$" "$s" || ok=0
+        grep -qE "^Gid:[[:space:]]+$gid[[:space:]]+$gid[[:space:]]+$gid[[:space:]]+$gid\$" "$s" || ok=0
+        grep -qE '^CapEff:[[:space:]]+0+$' "$s" || ok=0
+    done
+    [ $ok = 1 ] && ! grep -q "serve runs as root" "$W/as.log"
+}
+
+as_user_owns_new_files() {
+    cd "$W/local" || return 1
+    smbclient //127.0.0.1/data -p 445 -U "hal%$PW" -m SMB3_11 -c "put tiny.txt new.txt" &&
+        ls -ln "$U/data/new.txt" &&
+        [ "$(stat -c %u:%g "$U/data/new.txt")" = "$(id -u "$AS"):$(id -g "$AS")" ]
+}
+
+as_user_cli_reaches_socket() {
+    ls -ln "$U/zsmbd.conf.sock"
+    out=$(as_user "$BIN" --config "$U/zsmbd.conf" --users "$U/users" share list 2>&1)
+    echo "$out"
+    echo "$out" | grep -q '^eph' && [ "$(stat -c %u "$U/zsmbd.conf.sock")" = "$(id -u "$AS")" ]
+}
+
+as_user_stops() {
+    kill "$SP"
+    wait "$SP"
+    st=$?
+    SP=
+    [ "$st" -eq 0 ]
+}
+
+# A users file $AS can't read fails at startup, with exit status 1.
+as_user_unreadable_users_fails() {
+    chown root "$U/users"
+    ZU --socket none serve --smb 127.0.0.1:0 --user "$AS" </dev/null >"$W/as2.log" 2>&1
+    st=$?
+    chown "$AS" "$U/users"
+    cat "$W/as2.log"
+    [ "$st" -eq 1 ] && grep -q "cannot read $U/users" "$W/as2.log"
+}
+
+as_user_needs_root() {
+    out=$(as_user "$BIN" serve --smb 127.0.0.1:0 --user root </dev/null 2>&1)
+    st=$?
+    echo "$out"
+    [ "$st" -eq 1 ] && echo "$out" | grep -q -- "--user needs root"
+}
+
+# 0.3's --user LOGIN:PASSWORD is a usage error, with a hint.
+as_user_login_refused() {
+    out=$("$BIN" serve --user hal:secret </dev/null 2>&1)
+    st=$?
+    echo "$out"
+    [ "$st" -eq 2 ] && echo "$out" | grep -q -- "SMB logins go in --users FILE"
+}
+
 # ---------------------------------------------------------------- run
 
 mkdir -p "$W/data" "$W/ro" "$W/pub" "$W/mnt" "$W/local"
@@ -412,6 +510,7 @@ t wrong-password-refused wrong_password_refused
 t read-only-share-denies-writes read_only_share_denies_writes
 t guest-warning-logged guest_warning_logged
 t guests-refused-while-signing-required guests_refused_while_signing_required
+t root-serve-warns root_serve_warns
 t parallel-100-sessions parallel_100
 t web-sign-in-with-printed-token web_sign_in_with_printed_token
 t web-lists-serve-shares web_lists_serve_shares
@@ -482,6 +581,24 @@ t no-guest-warning-when-signing-off no_guest_warning_when_signing_off
 echo "== stopping"
 stop_server
 t web-stops-cleanly web_stops_cleanly
+
+echo "== serve --user $AS"
+# $AS reaches its own files through $W.
+chmod 711 "$W"
+mkdir -p "$U/data"
+chown "$AS" "$U/data"
+printf '[data]\npath = %s\n' "$U/data" >"$U/zsmbd.conf"
+cp "$W/users" "$U/users"
+chown "$AS" "$U/users"
+chmod 600 "$U/users"
+t as-user-login-refused as_user_login_refused
+t as-user-needs-root as_user_needs_root
+t as-user-unreadable-users-fails as_user_unreadable_users_fails
+start_as_user
+t as-user-ids as_user_ids
+t as-user-owns-new-files as_user_owns_new_files
+t as-user-cli-reaches-socket as_user_cli_reaches_socket
+t as-user-stops as_user_stops
 
 echo
 echo "$npass passed, $nfail failed, $nskip skipped"

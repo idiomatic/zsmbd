@@ -755,8 +755,8 @@ pub const Admin = struct {
         }
         if (!try a.reaches(req, arena, .config)) return;
         for (values.items) |kv| a.db.setSetting(kv.key, kv.value) catch |e| return a.respondStoreError(req, e);
-        _ = try a.tell("settings", .{});
-        return respondJson(req, arena, .{ .ok = true });
+        const disconnected = try a.tell("settings", .{});
+        return respondJson(req, arena, .{ .ok = true, .disconnected = disconnected });
     }
 };
 
@@ -1164,7 +1164,10 @@ const TestConsole = struct {
             _ = from(ctx).user_calls.fetchAdd(1, .acq_rel);
             return 1;
         }
-        fn settings(_: ?*anyopaque) void {}
+        /// A settings reload drops two connections.
+        fn settings(_: ?*anyopaque) usize {
+            return 2;
+        }
         fn kick(_: ?*anyopaque, _: u64) bool {
             return false;
         }
@@ -1358,6 +1361,10 @@ test "a new password ends the user's SMB sessions" {
     try std.testing.expectEqualStrings("HTTP/1.1 200", &(try t.request("PUT", "/api/users", "{\"name\":\"hal\"}")).status);
     try std.testing.expectEqual(@as(usize, 2), t.serve.user_calls.load(.acquire));
     try std.testing.expectEqualStrings("HTTP/1.1 200", &(try t.request("PUT", "/api/users", "{\"name\":\"hal\",\"no_password\":true}")).status);
+    // A settings change reports the connections serve dropped.
+    const set = try t.request("PUT", "/api/settings", "{\"encrypt\":true}");
+    try std.testing.expectEqualStrings("HTTP/1.1 200", &set.status);
+    try std.testing.expectEqualStrings("{\"ok\":true,\"disconnected\":2}", set.body);
     try std.testing.expectEqual(@as(usize, 3), t.serve.user_calls.load(.acquire));
 }
 

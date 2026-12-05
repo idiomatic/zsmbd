@@ -45,6 +45,11 @@ pub const Kick = enum {
 
 pub const Level = enum { err, warn, info };
 
+/// What an event is about: SMB connections and requests, sign-ins, tree
+/// connects, share changes, and user changes. C hosts get its name
+/// (`@tagName`) as a string.
+pub const EventKind = enum { smb, auth, tree, share, user };
+
 /// Called from any connection thread, so each function must be thread-safe.
 pub const Host = struct {
     ctx: ?*anyopaque,
@@ -58,9 +63,9 @@ pub const Host = struct {
         /// matched case-insensitively; null when the user has no SMB
         /// password or doesn't exist.
         ntHash: *const fn (ctx: ?*anyopaque, name: []const u8) Error!?[16]u8,
-        /// One event; `conn_id` 0 is the server itself. `kind` and `msg`
-        /// last only for the call.
-        log: *const fn (ctx: ?*anyopaque, level: Level, conn_id: u64, kind: []const u8, msg: []const u8) void,
+        /// One event; `conn_id` 0 is the server itself. `msg` lasts only
+        /// for the call.
+        log: *const fn (ctx: ?*anyopaque, level: Level, conn_id: u64, kind: EventKind, msg: []const u8) void,
     };
 
     pub fn listShares(h: Host, gpa: Allocator) Error![]Share {
@@ -69,7 +74,7 @@ pub const Host = struct {
     pub fn ntHash(h: Host, name: []const u8) Error!?[16]u8 {
         return h.vtable.ntHash(h.ctx, name);
     }
-    pub fn log(h: Host, level: Level, conn_id: u64, kind: []const u8, msg: []const u8) void {
+    pub fn log(h: Host, level: Level, conn_id: u64, kind: EventKind, msg: []const u8) void {
         h.vtable.log(h.ctx, level, conn_id, kind, msg);
     }
 };
@@ -128,5 +133,5 @@ pub const TestHost = struct {
         return null;
     }
 
-    fn log_(_: ?*anyopaque, _: Level, _: u64, _: []const u8, _: []const u8) void {}
+    fn log_(_: ?*anyopaque, _: Level, _: u64, _: EventKind, _: []const u8) void {}
 };

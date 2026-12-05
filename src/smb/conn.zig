@@ -475,15 +475,21 @@ pub const Conn = struct {
         }
     }
 
-    /// The timeout for each socket operation reading a frame's rest or
-    /// writing one: `Server.io_timeout`, or until the client is established,
-    /// whichever ends first of that (from now) and the sign-in deadline.
-    fn opTimeout(c: *const Conn) Io.Timeout {
+    /// When a frame of `len` bytes (its length field included) begun at
+    /// `start` (on `Server.io_timeout`'s clock) must be whole, read or
+    /// written: `Server.io_timeout` later, plus its size at
+    /// `Server.frame_rate`; or, until the client is established, the
+    /// sign-in deadline if that comes first. One deadline for the whole
+    /// frame, so a peer trickling bytes can't keep it going.
+    fn frameDeadline(c: *const Conn, start: Io.Clock.Timestamp, len: usize) Io.Clock.Timestamp {
         const io = c.srv.io;
-        const pending = c.pendingDeadline() orelse return .{ .duration = c.srv.io_timeout };
-        const own: Io.Clock.Timestamp = .fromNow(io, c.srv.io_timeout);
+        const rate: u128 = @max(c.srv.frame_rate, 1);
+        const ns: u128 = @as(u128, len) * std.time.ns_per_s / rate;
+        const transfer: Io.Clock.Duration = .{ .raw = .fromNanoseconds(@intCast(ns)), .clock = start.clock };
+        const own = start.addDuration(c.srv.io_timeout).addDuration(transfer);
+        const pending = c.pendingDeadline() orelse return own;
         const by = pending.toClock(io, own.clock);
-        return .{ .deadline = if (by.compare(.lt, own)) by else own };
+        return if (by.compare(.lt, own)) by else own;
     }
 
     /// The sign-in deadline, while the client is not yet established.
@@ -511,10 +517,12 @@ pub const Conn = struct {
         std.mem.writeInt(u32, &frame, @intCast(total), .big);
         c.write_mutex.lockUncancelable(io);
         defer c.write_mutex.unlock(io);
+        const by = c.frameDeadline(.now(io, c.srv.io_timeout.clock), total + 4);
         var wbuf: [4096]u8 = undefined;
-        var w: TimedWriter = .init(c.stream, io, &wbuf, c.opTimeout());
-        // A client that won't take a write in time is dropped: its socket
-        // is shut down, which ends its own task's read.
+        var w: TimedWriter = .init(c.stream, io, &wbuf, .{ .deadline = by });
+        // A client that won't take the whole frame in time is dropped: its
+        // socket is shut down (by the writer's watchdog, for a large one),
+        // which ends its own task's read.
         errdefer c.stream.shutdown(io, .both) catch {};
         errdefer if (w.err) |e| if (e == error.Timeout) c.srv.log(c.id, .smb, "dropped: a write timed out", .{});
         try w.interface.writeAll(&frame);
@@ -734,11 +742,19 @@ pub fn serve(c: *Conn) void {
             }
             r.timeout = .{ .deadline = by };
         } else r.timeout = if (mayIdle(c)) .none else .{ .duration = c.srv.io_timeout };
+        // Idle until the next frame's first byte; from then on, the frame
+        // has its deadline: first for its length, then for the rest.
+        r.interface.fill(1) catch |e| {
+            if (e != error.EndOfStream) c.srv.log(c.id, .smb, "dropped while reading: {s}", .{r.errName(e)});
+            return;
+        };
+        const start: Io.Clock.Timestamp = .now(io, c.srv.io_timeout.clock);
+        r.timeout = .{ .deadline = c.frameDeadline(start, 4) };
         const n = readFrameLen(&r.interface) catch |e| {
             if (e != error.EndOfStream) c.srv.log(c.id, .smb, "dropped while reading: {s}", .{r.errName(e)});
             return;
         };
-        r.timeout = c.opTimeout();
+        r.timeout = .{ .deadline = c.frameDeadline(start, 4 + @as(usize, n)) };
         const frame = readFrameBody(&r.interface, c.gpa, n) catch |e| {
             if (e != error.EndOfStream) c.srv.log(c.id, .smb, "dropped while reading: {s}", .{r.errName(e)});
             return;
@@ -1873,7 +1889,7 @@ test "a request that fails midway answers with just the error body" {
         var t: TestConn = undefined;
         try t.init();
         defer t.deinit();
-        try t.srv.setConfig(.{ .server_name = "hal9000", .workgroup = "perihelion" });
+        _ = try t.srv.setConfig(.{ .server_name = "hal9000", .workgroup = "perihelion" });
         var once: FailOnce = .{ .child = gpa, .at = i };
         t.conn.gpa = once.allocator();
         defer t.conn.gpa = gpa;
@@ -1890,6 +1906,279 @@ test "a request that fails midway answers with just the error body" {
         errors += 1;
     }
     try testing.expect(errors > 2);
+}
+
+/// A file request's body: `fixed`, then `tail`.
+fn fidBody(b: *Buf, fixed: []const u8, tail: []const u8) !void {
+    b.clear();
+    try b.bytes(fixed);
+    try b.bytes(tail);
+}
+
+/// A request on the test's file (with data) or, with `dir`, its share's
+/// root, whose FileId goes at `fid_at` in `body`; and the status it gets
+/// with memory to spare.
+const OomCase = struct { cmd: Command, dir: bool = false, status: u32 = Status.success, fid_at: usize = 8, body: []const u8 };
+
+/// One request of each file command and info class.
+fn oomCases(gpa: Allocator) ![]OomCase {
+    var list: std.ArrayList(OomCase) = .empty;
+    errdefer {
+        for (list.items) |x| gpa.free(x.body);
+        list.deinit(gpa);
+    }
+    var b: Buf = .init(gpa);
+    defer b.deinit();
+    const Add = struct {
+        fn one(l: *std.ArrayList(OomCase), g: Allocator, x: *Buf, c: OomCase) !void {
+            const body = try g.dupe(u8, x.items());
+            errdefer g.free(body);
+            var case = c;
+            case.body = body;
+            try l.append(g, case);
+        }
+    };
+    var fixed: [64]u8 = @splat(0);
+    // READ 16 bytes at 2; WRITE "dave" at 4; FLUSH; LOCK one range.
+    wire.put16(&fixed, 0, 49);
+    wire.put32(&fixed, 4, 16);
+    wire.put64(&fixed, 8, 2);
+    try fidBody(&b, fixed[0..49], "");
+    try Add.one(&list, gpa, &b, .{ .cmd = .read, .fid_at = 16, .body = undefined });
+    @memset(&fixed, 0);
+    wire.put16(&fixed, 0, 49);
+    wire.put16(&fixed, 2, hdr + 48);
+    wire.put32(&fixed, 4, 4);
+    wire.put64(&fixed, 8, 4);
+    try fidBody(&b, fixed[0..48], "dave");
+    try Add.one(&list, gpa, &b, .{ .cmd = .write, .fid_at = 16, .body = undefined });
+    @memset(&fixed, 0);
+    wire.put16(&fixed, 0, 24);
+    try fidBody(&b, fixed[0..24], "");
+    try Add.one(&list, gpa, &b, .{ .cmd = .flush, .body = undefined });
+    @memset(&fixed, 0);
+    wire.put16(&fixed, 0, 48);
+    wire.put16(&fixed, 2, 1);
+    wire.put64(&fixed, 24, 0);
+    wire.put64(&fixed, 32, 8);
+    wire.put32(&fixed, 40, proto.LockFlags.exclusive | proto.LockFlags.fail_immediately);
+    try fidBody(&b, fixed[0..48], "");
+    try Add.one(&list, gpa, &b, .{ .cmd = .lock, .body = undefined });
+    // IOCTL: a resume key.
+    @memset(&fixed, 0);
+    wire.put16(&fixed, 0, 57);
+    wire.put32(&fixed, 4, proto.Fsctl.srv_request_resume_key);
+    wire.put32(&fixed, 24, hdr + 56);
+    wire.put32(&fixed, 44, 64);
+    wire.put32(&fixed, 48, 1);
+    try fidBody(&b, fixed[0..56], "");
+    try Add.one(&list, gpa, &b, .{ .cmd = .ioctl, .body = undefined });
+    // QUERY_INFO: all, the file system's full size, security.
+    for ([_][2]u8{ .{ proto.InfoType.file, proto.FileInfo.all }, .{ proto.InfoType.filesystem, proto.FsInfo.full_size }, .{ proto.InfoType.security, 0 } }) |q| {
+        @memset(&fixed, 0);
+        wire.put16(&fixed, 0, 41);
+        fixed[2] = q[0];
+        fixed[3] = q[1];
+        wire.put32(&fixed, 4, 4096);
+        wire.put32(&fixed, 16, 7);
+        try fidBody(&b, fixed[0..40], "");
+        try Add.one(&list, gpa, &b, .{ .cmd = .query_info, .fid_at = 24, .body = undefined });
+    }
+    // SET_INFO: end of file, times, and a rename.
+    const target = "moved.txt";
+    var data: Buf = .init(gpa);
+    defer data.deinit();
+    for ([_]u8{ proto.FileInfo.end_of_file, proto.FileInfo.basic, proto.FileInfo.rename }) |class| {
+        data.clear();
+        switch (class) {
+            proto.FileInfo.end_of_file => try data.u64_(3),
+            proto.FileInfo.basic => {
+                try data.zeros(8);
+                try data.u64_(proto.unixToNt(1_000_000_000, 0));
+                try data.u64_(proto.unixToNt(1_000_000_000, 0));
+                try data.zeros(16);
+            },
+            else => {
+                try data.zeros(16);
+                try data.u32_(@intCast(wire.utf16Len(target)));
+                _ = try data.utf16(target);
+            },
+        }
+        @memset(&fixed, 0);
+        wire.put16(&fixed, 0, 33);
+        fixed[2] = proto.InfoType.file;
+        fixed[3] = class;
+        wire.put32(&fixed, 4, @intCast(data.len()));
+        wire.put16(&fixed, 8, hdr + 32);
+        try fidBody(&b, fixed[0..32], data.items());
+        try Add.one(&list, gpa, &b, .{ .cmd = .set_info, .fid_at = 16, .body = undefined });
+    }
+    // On the directory: a listing and a CHANGE_NOTIFY, which pends.
+    @memset(&fixed, 0);
+    wire.put16(&fixed, 0, 33);
+    fixed[2] = proto.FileInfo.id_both_directory;
+    wire.put16(&fixed, 24, hdr + 32);
+    wire.put16(&fixed, 26, 2);
+    wire.put32(&fixed, 28, 4096);
+    try fidBody(&b, fixed[0..32], "*\x00");
+    try Add.one(&list, gpa, &b, .{ .cmd = .query_directory, .dir = true, .body = undefined });
+    @memset(&fixed, 0);
+    wire.put16(&fixed, 0, 32);
+    wire.put32(&fixed, 4, 4096);
+    wire.put32(&fixed, 24, 0x17);
+    try fidBody(&b, fixed[0..32], "");
+    try Add.one(&list, gpa, &b, .{ .cmd = .change_notify, .dir = true, .status = Status.pending, .body = undefined });
+    // And CLOSE, last.
+    @memset(&fixed, 0);
+    wire.put16(&fixed, 0, 24);
+    try fidBody(&b, fixed[0..24], "");
+    try Add.one(&list, gpa, &b, .{ .cmd = .close, .body = undefined });
+    return list.toOwnedSlice(gpa);
+}
+
+/// A CREATE request's body for `name` (a directory with `dir`).
+fn createBody(b: *Buf, name: []const u8, dir: bool) !void {
+    b.clear();
+    try b.u16_(57);
+    try b.zeros(22);
+    try b.u32_(if (dir) proto.Access.read_data else proto.Access.file_all);
+    try b.u32_(0);
+    try b.u32_(7);
+    try b.u32_(if (dir) 1 else 3); // open; open-if
+    try b.u32_(if (dir) proto.CreateOptions.directory_file else 0);
+    try b.u16_(hdr + 56);
+    try b.u16_(@intCast(wire.utf16Len(name)));
+    try b.u32_(0);
+    try b.u32_(0);
+    _ = try b.utf16(name);
+    if (name.len == 0) try b.u8_(0);
+}
+
+test "each file command survives running out of memory at every allocation" {
+    const gpa = testing.allocator;
+    var setup: Buf = .init(gpa);
+    defer setup.deinit();
+    var f: Buf = .init(gpa);
+    defer f.deinit();
+    var counts: [2]usize = .{ 0, 0 };
+    var dropped: usize = 0;
+    // The cases' bodies, built once; each round writes its own handles in.
+    const cases = try oomCases(gpa);
+    defer {
+        for (cases) |x| gpa.free(x.body);
+        gpa.free(cases);
+    }
+    for (cases) |case| {
+        var i: usize = 0;
+        while (true) : (i += 1) {
+            var t: TestConn = undefined;
+            try t.init();
+            defer t.deinit();
+            var tmp = testing.tmpDir(.{});
+            defer tmp.cleanup();
+            try tmp.dir.writeFile(testing.io, .{ .sub_path = "art.txt", .data = "I'm sorry, Dave." });
+            try testShare(&t, &tmp);
+            t.conn.credits.high = 64;
+            // The file and the share's root, with memory to spare.
+            var fids: [2][16]u8 = undefined;
+            for ([_][]const u8{ "art.txt", "" }, &fids, 0..) |name, *fid, id| {
+                try createBody(&setup, name, name.len == 0);
+                f.clear();
+                var last: ?usize = null;
+                try chainAppend(&f, &last, .create, id, setup.items());
+                var out: Buf = .init(gpa);
+                defer out.deinit();
+                _ = try processChain(t.conn, f.items(), &out);
+                try testing.expectEqual(Status.success, statusAt(&out, 0));
+                fid.* = out.items()[hdr + 64 ..][0..16].*;
+            }
+            const body = try gpa.dupe(u8, case.body);
+            defer gpa.free(body);
+            @memcpy(body[case.fid_at..][0..16], &fids[@intFromBool(case.dir)]);
+            f.clear();
+            var last: ?usize = null;
+            try chainAppend(&f, &last, case.cmd, 2, body);
+            if (case.cmd == .read or case.cmd == .write) wire.put16(f.items(), 6, 1);
+
+            var once: FailOnce = .{ .child = gpa, .at = i };
+            t.conn.gpa = once.allocator();
+            t.srv.gpa = once.allocator();
+            var out: Buf = .init(once.allocator());
+            const ran = processChain(t.conn, f.items(), &out);
+            t.conn.gpa = gpa;
+            t.srv.gpa = gpa;
+            defer {
+                out.gpa = gpa;
+                out.deinit();
+            }
+            if (!once.failed) {
+                _ = try ran;
+                try testing.expectEqual(case.status, statusAt(&out, 0));
+                break;
+            }
+            // Out of memory, the connection drops (as `serve` does when
+            // processing fails), or the request fails with
+            // STATUS_INSUFFICIENT_RESOURCES, or its failure is absorbed
+            // (`counts[0]`).
+            if (ran) |_| {
+                const st = statusAt(&out, 0);
+                if (st != Status.insufficient_resources and st != case.status) {
+                    std.debug.print("{s} at allocation {d}: status 0x{x}\n", .{ @tagName(case.cmd), i, st });
+                    return error.TestUnexpectedResult;
+                }
+                counts[@intFromBool(st == Status.insufficient_resources)] += 1;
+            } else |e| {
+                try testing.expectEqual(error.OutOfMemory, e);
+                dropped += 1;
+            }
+        }
+    }
+    // Failures inside the commands reach the client as a status; those in
+    // the chain's own buffers (its first and last allocations) drop it.
+    try testing.expect(counts[1] > cases.len and dropped > 0);
+}
+
+test "a connection holds at most max_notifies pending notifies" {
+    var t: TestConn = undefined;
+    try t.init();
+    defer t.deinit();
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try testShare(&t, &tmp);
+    t.conn.credits.high = 8;
+    const base: Notify = .{ .async_id = 0, .msg_id = 9, .session_id = 7, .tree_id = 3, .volatile_id = 1, .dir_path = undefined, .watch_tree = false, .protection = .none };
+    for (0..max_notifies) |_| {
+        var n = base;
+        n.dir_path = try gpa.dupeSentinel(u8, "/srv/data", 0);
+        _ = try t.conn.queueNotify(n);
+    }
+    var n = base;
+    n.dir_path = try gpa.dupeSentinel(u8, "/srv/data", 0);
+    try testing.expectError(error.TooManyNotifies, t.conn.queueNotify(n));
+    gpa.free(n.dir_path);
+
+    // A CHANGE_NOTIFY past the limit fails, and keeps nothing.
+    var b: Buf = .init(gpa);
+    defer b.deinit();
+    try createBody(&b, "", true);
+    var f: Buf = .init(gpa);
+    defer f.deinit();
+    var last: ?usize = null;
+    try chainAppend(&f, &last, .create, 0, b.items());
+    var notify: [32]u8 = @splat(0xFF);
+    wire.put16(&notify, 0, 32);
+    wire.put16(&notify, 2, 0);
+    wire.put32(&notify, 4, 4096);
+    wire.put32(&notify, 24, 0x17);
+    wire.put32(&notify, 28, 0);
+    try chainAppend(&f, &last, .change_notify, 1, &notify);
+    var out: Buf = .init(gpa);
+    defer out.deinit();
+    _ = try processChain(t.conn, f.items(), &out);
+    try testing.expectEqual(Status.success, statusAt(&out, 0));
+    try testing.expectEqual(Status.insufficient_resources, statusAt(&out, wire.get32(out.items(), 20)));
+    try testing.expectEqual(@as(usize, max_notifies), t.conn.notifies.items.len);
 }
 
 test "pending notifies follow a renamed directory" {
@@ -2019,6 +2308,99 @@ test "a notify completed in its own compound waits for the interim" {
     const held = t.conn.notifies.items[0];
     try testing.expect(held.held);
     try testing.expectEqual(@as(?u32, Status.notify_cleanup), held.done);
+}
+
+test "a client trickling a frame is dropped at the frame's deadline" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var th: TestHost = .{ .gpa = gpa };
+    defer th.deinit();
+    var srv: Server = try .init(gpa, io, th.host(), .{ .server_name = "hal9000" });
+    defer srv.deinit();
+    // Each byte comes well within `io_timeout`, so only a deadline for the
+    // whole frame ends it (the sign-in deadline is a minute off).
+    srv.io_timeout = .{ .raw = .fromMilliseconds(300), .clock = .awake };
+    srv.frame_rate = 1 << 20;
+    const addr: Io.net.IpAddress = try .parse("127.0.0.1", 0);
+    var listener = try addr.listen(io, .{});
+    defer listener.deinit(io);
+    const client = try listener.socket.address.connect(io, .{ .mode = .stream });
+    defer client.close(io);
+    try srv.adopt(try listener.accept(io));
+    defer {
+        srv.stop();
+        srv.wait() catch {};
+    }
+    const start: Io.Clock.Timestamp = .now(io, .awake);
+    var wbuf: [16]u8 = undefined;
+    var w = client.writer(io, &wbuf);
+    try w.interface.writeAll(&.{ 0, 0, 0, 100 });
+    try w.interface.flush();
+    // A byte every 50 ms would take 5 s; give up after 2.
+    var sent: usize = 0;
+    while (sent < 40) : (sent += 1) {
+        try io.sleep(.fromMilliseconds(50), .awake);
+        w.interface.writeByte(0xFE) catch break;
+        w.interface.flush() catch break;
+    }
+    // Ended, or reset by the bytes sent after the end.
+    var buf: [1]u8 = undefined;
+    var r = client.reader(io, &buf);
+    if (r.interface.takeByte()) |_| return error.TestUnexpectedResult else |e| switch (e) {
+        error.EndOfStream, error.ReadFailed => {},
+    }
+    const took = start.untilNow(io).raw.toMilliseconds();
+    try testing.expect(took >= 250 and took < 1500);
+}
+
+test "a client taking a frame slowly is dropped at the frame's deadline" {
+    var t: TestConn = undefined;
+    try t.init();
+    defer t.deinit();
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const addr: Io.net.IpAddress = try .parse("127.0.0.1", 0);
+    var listener = try addr.listen(io, .{});
+    defer listener.deinit(io);
+    const client = try listener.socket.address.connect(io, .{ .mode = .stream });
+    defer client.close(io);
+    t.conn.stream = try listener.accept(io);
+    defer t.conn.stream.close(io);
+    // 12 MiB, far past the socket buffers, by 325 ms; read at about
+    // 1.3 MB/s, each write makes progress well within `io_timeout`, so
+    // only the frame's deadline ends it.
+    t.srv.io_timeout = .{ .raw = .fromMilliseconds(200), .clock = .awake };
+    t.srv.frame_rate = 96 << 20;
+    const big = try gpa.alloc(u8, 12 << 20);
+    defer gpa.free(big);
+    @memset(big, 0x42);
+    const Slow = struct {
+        fn read(i: Io, s: Io.net.Stream, done: *std.atomic.Value(bool)) usize {
+            var b: [64 * 1024]u8 = undefined;
+            var r = s.reader(i, &.{});
+            var got: usize = 0;
+            while (!done.load(.acquire)) {
+                const n = r.interface.readSliceShort(&b) catch return got;
+                if (n == 0) return got;
+                got += n;
+                i.sleep(.fromMilliseconds(50), .awake) catch return got;
+            }
+            return got;
+        }
+    };
+    var done: std.atomic.Value(bool) = .init(false);
+    var reader = try io.concurrent(Slow.read, .{ io, client, &done });
+    const start: Io.Clock.Timestamp = .now(io, .awake);
+    const res = t.conn.writeFrame(big, null);
+    const took = start.untilNow(io).raw.toMilliseconds();
+    done.store(true, .release);
+    _ = reader.await(io);
+    try testing.expectError(error.WriteFailed, res);
+    try testing.expect(took < 2000);
+    // The socket was shut down: what is left to read ends.
+    var rb: [64 * 1024]u8 = undefined;
+    var r = client.reader(io, &rb);
+    _ = try r.interface.discardRemaining();
 }
 
 /// `msg` sealed in a transform frame for session `sid`.

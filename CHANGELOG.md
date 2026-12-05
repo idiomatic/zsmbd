@@ -6,9 +6,13 @@ the version lives in [build.zig.zon](build.zig.zon), and each release is tagged 
 ## Unreleased
 
 ### Added
+- `serve --user NAME`: started as root, `serve` binds its port, then runs as NAME, so SMB parsing and file access no longer run as root. A root `serve` without it warns.
+- x86_64 Linux `-compat` release archives (glibc and musl) for CPUs without AVX, such as NAS Atoms (Goldmont, Tremont), which the standard archives can't run.
 - `zsmbw`, the client workload ([test/clients](test/clients/README.md)): `zig build clients` cross-compiles it for macOS and Windows guests, where it checks the OS's own SMB client step by step through file APIs; `zsmbw client` also mounts the shares, checks the connection, and runs the OS's copy tools.
 
 ### Changed
+- Case-insensitive name matching folds Unicode case (simple case folding), not just ASCII, and `?` in a pattern matches one character, not one byte.
+- libsmbd: `smbd_set_config` returns the number of connections it dropped (check `>= 0`, not `== SMBD_OK`); in Zig, `Server.setConfig` returns the count, `Server.activity` returns a snapshot that `smbd.writeActivityJson` serializes (replacing `writeActivity`), and `Host.log` takes an `EventKind`.
 - zsmbd is simpler, and several features are gone; the list below says what to do instead. zsmbd now needs no library beyond libc, so a musl build is fully static.
 - The web console is its own process: `zsmbd --config FILE --users FILE web [ADDR:]PORT` runs it in the foreground until Ctrl-C, beside `serve`, which no longer contains it. It works as the CLI does, editing the files and telling `serve` through the control socket, from which it also gets `serve`'s shares, users, and activity (control socket: `kick ID` and `list activity`). It can't manage a part `serve` keeps in memory.
 - The web console signs in with a token, as Jupyter does, instead of web passwords. Each run of `zsmbd web` makes a new one and prints a sign-in link (`http://ADDR/#token=TOKEN`); the token and every session end with the process.
@@ -31,6 +35,11 @@ the version lives in [build.zig.zon](build.zig.zon), and each release is tagged 
 - `serve --web`, `zsmbd web start` and `web stop`, and the control socket's `web start`, `web stop`, and `msg` replies: run `zsmbd web` instead.
 
 ### Fixed
+- A local user who could write inside a share could swap a directory for a symlink between zsmbd's check and its use, reaching outside the share when `serve` ran as root; every operation now walks its path one component at a time through descriptors, and the kernel never follows a symlink.
+- A client that sent a frame a few bytes at a time, or stopped reading a large reply, could hold its connection indefinitely; each frame now has a deadline (60 s plus 16 KiB/s), and every write over 2 KiB, console and control-socket replies included, is cut off at its timeout.
+- `zsmbd set` and the console now report the connections a tightened setting dropped (`settings` replied `ok 0`).
+- Interrupted system calls are retried in every file operation, not just opens, reads, and writes.
+- A failed SMB listen blamed missing root for any error; the hint now fits the error.
 - Resource limits: a connection must sign in, or reach a guest share, within 60 s of connecting; connections count per IPv4 address or IPv6 /64 (256 each); file opens are capped per connection (a quarter of the descriptor limit, 16 to 16,384) and server-wide (keeping a descriptor for every allowed connection), pipe opens at 16 per connection, and byte-range locks at 64 per request, 1,024 per open, and 4,096 per file; closing many opens takes linear time. Past a limit, clients get `STATUS_INSUFFICIENT_RESOURCES`. `serve` raises its soft descriptor limit to the hard one at start.
 - LOCK now needs read or write data access, as on Windows.
 - Deleting or renaming a symlink now acts on the link, not its target, as on Windows and Samba; a rename gives the file's other handles its new name in any spelling; and a hard link reached through two shares is changed only through the share it was opened in. Renaming a file onto another name of itself is a name collision, not a silent change.

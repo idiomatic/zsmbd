@@ -144,13 +144,19 @@ jobs:
     # Each archive names a CPU with hardware AES, which SMB signing and
     # encryption need to be fast (std.crypto picks its AES at compile time,
     # and on x86_64 it uses AES-NI only with AVX): x86_64 from Sandy Bridge
-    # and Bulldozer on, and aarch64 with the Crypto Extension.
+    # and Bulldozer on, and aarch64 with the Crypto Extension. The x86_64
+    # -compat archives are for CPUs without AVX (Atom-class NAS chips such
+    # as Goldmont and Tremont, which those archives would stop with SIGILL):
+    # baseline x86_64, at software-AES speed, which is all std.crypto has
+    # there whatever the -Dcpu.
     strategy:
       matrix:
         include:
           - { runner: ubuntu-latest, arch: x86_64, libc: gnu, image: "fedora:45@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c", cpu: "x86_64_v2+aes+avx+pclmul" }
+          - { runner: ubuntu-latest, arch: x86_64, libc: gnu, variant: "-compat", image: "fedora:45@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c", cpu: "x86_64" }
           - { runner: ubuntu-24.04-arm, arch: aarch64, libc: gnu, image: "fedora:45@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c", cpu: "generic+aes+sha2" }
           - { runner: ubuntu-latest, arch: x86_64, libc: musl, image: "alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf", cpu: "x86_64_v2+aes+avx+pclmul" }
+          - { runner: ubuntu-latest, arch: x86_64, libc: musl, variant: "-compat", image: "alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf", cpu: "x86_64" }
           - { runner: ubuntu-24.04-arm, arch: aarch64, libc: musl, image: "alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf", cpu: "generic+aes+sha2" }
     runs-on: ${{ matrix.runner }}
     steps:
@@ -159,7 +165,7 @@ jobs:
           persist-credentials: false
       - name: Build the archive
         run: |
-          docker run --rm -v "$PWD:/src" -w /src -e ZIG_VERSION -e LIBC=${{ matrix.libc }} -e CPU=${{ matrix.cpu }} ${{ matrix.image }} sh -euc '
+          docker run --rm -v "$PWD:/src" -w /src -e ZIG_VERSION -e LIBC=${{ matrix.libc }} -e CPU=${{ matrix.cpu }} -e VARIANT=${{ matrix.variant }} ${{ matrix.image }} sh -euc '
             if [ "$LIBC" = gnu ]; then
               dnf install -y -q --setopt=install_weak_deps=False curl tar xz gzip gcc
               # Runs on glibc 2.34 or later (RHEL 9, Ubuntu 22.04, Debian 12).
@@ -169,10 +175,10 @@ jobs:
               set --
             fi
             . .github/zig.sh
-            sh .github/dist.sh "$(uname -m)-linux-$LIBC" "$@" -Dcpu="$CPU"'
+            sh .github/dist.sh "$(uname -m)-linux-$LIBC$VARIANT" "$@" -Dcpu="$CPU"'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: dist-${{ matrix.arch }}-linux-${{ matrix.libc }}
+          name: dist-${{ matrix.arch }}-linux-${{ matrix.libc }}${{ matrix.variant }}
           path: dist/*.tar.gz
           if-no-files-found: error
 

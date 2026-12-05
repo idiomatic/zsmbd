@@ -11,7 +11,7 @@ sh test/interop/run.sh            # or: ... PATH/TO/zsmbd
 ```
 
 It needs `smbclient`, `cifs-utils`, `rsync`, `git`, `diff`, `flock`,
-`curl`, and optionally `python3` (the `fcntl` lock test). The server keeps
+`setpriv` (util-linux), `curl`, a `nobody` user, and optionally `python3` (the `fcntl` lock test). The server keeps
 its config and users files in a temporary directory.
 
 | Group | Client | Covers |
@@ -22,8 +22,9 @@ its config and users files in a temporary directory.
 | encryption required | `smbclient` | traffic is encrypted, 20 parallel sessions |
 | signing off | `smbclient` | guests read a guest share, are refused elsewhere, and get no warning |
 | stopping | `kill` | each time the server is stopped (3 times), SIGTERM ends `serve` with status 0 and it removes its control socket; then `zsmbd web` exits 0 |
+| `serve --user nobody` | `smbclient`, CLI as `nobody` | a root `serve` without `--user` warns; with it, on port 445, every thread's user and group IDs are `nobody`'s and no capability is left, a client's new file is `nobody`'s, the CLI as `nobody` lists `serve`'s shares through the socket, and SIGTERM ends it with status 0; an unreadable users file exits 1, `--user root` from `nobody` exits 1, and `--user hal:secret` exits 2 |
 
-38 tests in all (with the kernel group). Each server start waits for
+46 tests in all (with the kernel group). Each server start waits for
 `serve`'s own control-socket line in its log, and the console is started
 as the `zsmbd` process itself, so its stop can be checked.
 
@@ -48,4 +49,4 @@ then a summary, and the server log after a failure; the exit status is 1
 on any failure. Tests written for a fix (`ls -l` and `rm -rf` on a kernel
 mount, and the guest warning) fail on the code before it.
 
-Windows and macOS clients are tested by hand, not here.
+Windows and macOS clients are tested in VMs with [zsmbw](../clients/README.md), not here.

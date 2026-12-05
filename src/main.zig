@@ -129,6 +129,7 @@ fn unknownExit() noreturn {
 test {
     // Not serve.zig, which would pull in libsmbd's tests and fuzz targets.
     _ = @import("cli.zig");
+    _ = @import("runas.zig");
     _ = @import("policy/auth.zig");
     _ = @import("policy/ephemeral.zig");
     _ = @import("store/ephemeral.zig");

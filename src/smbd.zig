@@ -10,7 +10,14 @@ const host = @import("smb/host.zig");
 pub const Server = server.Server;
 pub const Config = server.Config;
 pub const Stats = server.Stats;
+pub const Counters = server.Counters;
 pub const Event = server.Event;
+pub const EventKind = host.EventKind;
+/// `Server.activity`'s snapshot.
+pub const Activity = server.Activity;
+/// Writes an `Activity` as JSON, the shape zsmbd's console and
+/// `smbd_activity_json` give.
+pub const writeActivityJson = @import("smb/activity_json.zig").write;
 pub const Host = host.Host;
 pub const Share = host.Share;
 pub const Kick = host.Kick;
@@ -29,11 +36,14 @@ test {
     _ = @import("smb/auth/ntlm.zig");
     _ = @import("smb/auth/spnego.zig");
     _ = @import("smb/vfs.zig");
+    _ = @import("smb/fold.zig");
     _ = @import("smb/files.zig");
     _ = @import("smb/conn.zig");
     _ = @import("smb/handshake.zig");
     _ = @import("smb/server.zig");
+    _ = @import("smb/activity_json.zig");
     _ = @import("shared/crypto.zig");
     _ = @import("shared/wire.zig");
+    _ = @import("shared/timed.zig");
     _ = @import("shared/wire_fuzz.zig");
 }

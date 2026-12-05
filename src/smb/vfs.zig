@@ -1,19 +1,32 @@
 //! POSIX file system access for SMB: path resolution confined to a share root,
 //! stat → SMB attribute mapping, directory listing, and errno → NTSTATUS.
+//!
+//! The kernel never walks a path of more than one component, so a local
+//! user who swaps a directory for a symlink can't send an operation outside
+//! the share. Client names are resolved beneath the share root's descriptor
+//! (`resolve`), symlinks followed here, and only when they stay inside the
+//! share. Host paths an open keeps (`Open.path`, `Open.link`, pending
+//! deletes) are physical, symlinks resolved when they were made, so each
+//! later operation on one walks it again from `/`, one directory descriptor
+//! at a time, following no symlink (`entryOf`), and acts on the last
+//! component through its parent's descriptor (`unlinkat`, `renameat`,
+//! `fstatat`, ...).
 
 const std = @import("std");
 const builtin = @import("builtin");
 const c = std.c;
 const Allocator = std.mem.Allocator;
 const proto = @import("proto.zig");
+const fold = @import("fold.zig");
 const Status = proto.Status;
 
 const is_linux = builtin.os.tag == .linux;
 const is_darwin = builtin.os.tag.isDarwin();
 
 extern "c" fn close(fd: c_int) c_int;
-extern "c" fn dup(fd: c_int) c_int;
 extern "c" fn fsync(fd: c_int) c_int;
+extern "c" fn fpathconf(fd: c_int, name: c_int) c_long;
+extern "c" fn renameatx_np(fromfd: c_int, from: [*:0]const u8, tofd: c_int, to: [*:0]const u8, flags: c_uint) c_int;
 
 pub const Fd = c_int;
 
@@ -76,8 +89,27 @@ pub fn status(err: anyerror) u32 {
     };
 }
 
-inline fn check(rc: c_int) Error!void {
-    if (rc == -1) return mapErrno(c.errno(rc));
+/// The result type of C function `f`.
+fn Ret(comptime f: anytype) type {
+    return @typeInfo(@TypeOf(f)).@"fn".return_type.?;
+}
+
+/// Call C function `f` until a signal doesn't interrupt it (EINTR, from a
+/// handler installed without SA_RESTART): every system call here goes
+/// through this, but close(2), which Linux finishes even when interrupted,
+/// so that a retry could close another thread's new descriptor.
+fn sys(comptime f: anytype, args: anytype) Error!Ret(f) {
+    while (true) {
+        const rc = @call(.auto, f, args);
+        if (rc >= 0) return rc;
+        const e = c.errno(rc);
+        if (e != .INTR) return mapErrno(e);
+    }
+}
+
+/// `sys` for a call whose result is only success or failure.
+fn call(comptime f: anytype, args: anytype) Error!void {
+    _ = try sys(f, args);
 }
 
 pub const Kind = enum { file, dir, symlink, other };
@@ -187,49 +219,54 @@ fn statxMask() std.os.linux.STATX {
 pub fn statFd(fd: Fd) Error!Info {
     if (is_linux) {
         var st: std.os.linux.Statx = undefined;
-        try check(c.statx(fd, "", AT_EMPTY_PATH, statxMask(), &st));
+        try call(c.statx, .{ fd, "", AT_EMPTY_PATH, statxMask(), &st });
         return fromStatx(&st);
     } else {
         var st: c.Stat = undefined;
-        try check(c.fstat(fd, &st));
+        try call(c.fstat, .{ fd, &st });
         return fromStat(&st);
     }
 }
 
-/// `name` in `dirfd`, following a final symlink.
-pub fn statAt(dirfd: Fd, name: [*:0]const u8) Error!Info {
-    return statFlags(dirfd, name, 0);
-}
-
-/// `name` in `dirfd`; a final symlink is reported as one.
+/// `name` in `dirfd`; a final symlink is reported as one, never followed.
 pub fn lstatAt(dirfd: Fd, name: [*:0]const u8) Error!Info {
-    return statFlags(dirfd, name, c.AT.SYMLINK_NOFOLLOW);
+    if (is_linux) {
+        var st: std.os.linux.Statx = undefined;
+        try call(c.statx, .{ dirfd, name, c.AT.SYMLINK_NOFOLLOW, statxMask(), &st });
+        return fromStatx(&st);
+    } else {
+        var st: c.Stat = undefined;
+        try call(c.fstatat, .{ dirfd, name, &st, @as(u32, c.AT.SYMLINK_NOFOLLOW) });
+        return fromStat(&st);
+    }
 }
 
+/// The file or directory `name` in `dirfd`; a symlink there is refused.
+pub fn statAt(dirfd: Fd, name: [*:0]const u8) Error!Info {
+    const i = try lstatAt(dirfd, name);
+    if (i.kind == .symlink) return error.AccessDenied;
+    return i;
+}
+
+/// The file or directory at host path `path`; a symlink there (one
+/// swapped in, as host paths are physical) is refused.
 pub fn statPath(path: [:0]const u8) Error!Info {
-    return statAt(c.AT.FDCWD, path.ptr);
+    const i = try lstatPath(path);
+    if (i.kind == .symlink) return error.AccessDenied;
+    return i;
 }
 
+/// The entry at host path `path`; a final symlink is reported as one.
 pub fn lstatPath(path: [:0]const u8) Error!Info {
-    return lstatAt(c.AT.FDCWD, path.ptr);
+    const e = try entryOf(path);
+    defer e.close();
+    return lstatAt(e.dir, e.name);
 }
 
 /// Whether nothing is at `path` (a final symlink is something).
 pub fn absent(path: [:0]const u8) bool {
     _ = lstatPath(path) catch |e| return e == error.NotFound;
     return false;
-}
-
-fn statFlags(dirfd: Fd, name: [*:0]const u8, flags: u32) Error!Info {
-    if (is_linux) {
-        var st: std.os.linux.Statx = undefined;
-        try check(c.statx(dirfd, name, flags, statxMask(), &st));
-        return fromStatx(&st);
-    } else {
-        var st: c.Stat = undefined;
-        try check(c.fstatat(dirfd, name, &st, @intCast(flags)));
-        return fromStat(&st);
-    }
 }
 
 pub const OpenMode = enum {
@@ -248,30 +285,52 @@ pub const OpenMode = enum {
     }
 };
 
-/// Open an existing file, never through a final symlink.
-pub fn openFile(path: [:0]const u8, mode: OpenMode) Error!Fd {
-    return open(path, mode.flags());
+fn openat(dirfd: Fd, name: [*:0]const u8, o: c.O) Error!Fd {
+    return sys(c.openat, .{ dirfd, name, o, @as(c_uint, 0o666) });
 }
 
-/// Create a file that must not exist yet (mode 0666 less the umask).
-pub fn createFile(path: [:0]const u8, mode: OpenMode) Error!Fd {
+/// Open the existing file `name` in `dirfd`, never through a symlink.
+pub fn openAt(dirfd: Fd, name: [*:0]const u8, mode: OpenMode) Error!Fd {
+    return openat(dirfd, name, mode.flags());
+}
+
+/// Create the file `name` in `dirfd`, which must not exist yet (mode 0666
+/// less the umask).
+pub fn createAt(dirfd: Fd, name: [*:0]const u8, mode: OpenMode) Error!Fd {
     var o = mode.flags();
     o.CREAT = true;
     o.EXCL = true;
-    return open(path, o);
+    return openat(dirfd, name, o);
 }
 
+/// Open the directory `name` in `dirfd` for listing, never through a symlink.
+pub fn openDirAt(dirfd: Fd, name: [*:0]const u8) Error!Fd {
+    return openat(dirfd, name, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true, .NOFOLLOW = true });
+}
+
+pub fn mkdirAt(dirfd: Fd, name: [*:0]const u8) Error!void {
+    try call(c.mkdirat, .{ dirfd, name, @as(c.mode_t, 0o777) });
+}
+
+/// Open the existing file at host path `path`.
+pub fn openFile(path: [:0]const u8, mode: OpenMode) Error!Fd {
+    const e = try entryOf(path);
+    defer e.close();
+    return openAt(e.dir, e.name, mode);
+}
+
+/// Create the file at host path `path`, which must not exist yet.
+pub fn createFile(path: [:0]const u8, mode: OpenMode) Error!Fd {
+    const e = try entryOf(path);
+    defer e.close();
+    return createAt(e.dir, e.name, mode);
+}
+
+/// Open the directory at host path `path` for listing.
 pub fn openDir(path: [:0]const u8) Error!Fd {
-    return open(path, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true, .NOFOLLOW = true });
-}
-
-fn open(path: [:0]const u8, o: c.O) Error!Fd {
-    while (true) {
-        const fd = c.openat(c.AT.FDCWD, path.ptr, o, @as(c_uint, 0o666));
-        if (fd >= 0) return fd;
-        const e = c.errno(fd);
-        if (e != .INTR) return mapErrno(e);
-    }
+    const e = try entryOf(path);
+    defer e.close();
+    return openDirAt(e.dir, e.name);
 }
 
 pub fn closeFd(fd: Fd) void {
@@ -279,47 +338,65 @@ pub fn closeFd(fd: Fd) void {
 }
 
 pub fn mkdir(path: [:0]const u8) Error!void {
-    try check(c.mkdirat(c.AT.FDCWD, path.ptr, 0o777));
+    const e = try entryOf(path);
+    defer e.close();
+    try mkdirAt(e.dir, e.name);
 }
 
-/// Remove a file (not a directory).
+/// Remove a file or a symlink (not a directory).
 pub fn unlink(path: [:0]const u8) Error!void {
-    try check(c.unlinkat(c.AT.FDCWD, path.ptr, 0));
+    const e = try entryOf(path);
+    defer e.close();
+    try call(c.unlinkat, .{ e.dir, e.name, @as(c_uint, 0) });
 }
 
-/// Remove an empty directory.
+/// Remove an empty directory (a final symlink is NotDir).
 pub fn rmdir(path: [:0]const u8) Error!void {
-    try check(c.unlinkat(c.AT.FDCWD, path.ptr, c.AT.REMOVEDIR));
+    const e = try entryOf(path);
+    defer e.close();
+    try call(c.unlinkat, .{ e.dir, e.name, @as(c_uint, c.AT.REMOVEDIR) });
 }
 
 pub fn rename(old: [:0]const u8, new: [:0]const u8) Error!void {
-    try check(c.renameat(c.AT.FDCWD, old.ptr, c.AT.FDCWD, new.ptr));
+    const from = try entryOf(old);
+    defer from.close();
+    const to = try entryOf(new);
+    defer to.close();
+    try call(c.renameat, .{ from.dir, from.name, to.dir, to.name });
 }
 
 /// `rename` that fails with `error.Exists` rather than replace `new`, even
 /// if `new` appears after the caller looked. A file system that can't do
 /// that atomically gets a plain rename.
 pub fn renameNew(old: [:0]const u8, new: [:0]const u8) Error!void {
+    const from = try entryOf(old);
+    defer from.close();
+    const to = try entryOf(new);
+    defer to.close();
     if (is_linux) {
         const linux = std.os.linux;
-        const rc = linux.renameat2(c.AT.FDCWD, old.ptr, c.AT.FDCWD, new.ptr, .{ .NOREPLACE = true });
-        switch (linux.errno(rc)) {
-            .SUCCESS => return,
-            .INVAL, .NOSYS => {},
-            else => |e| return mapErrno(@fromBackingInt(@intCast(@backingInt(e)))),
+        while (true) {
+            const rc = linux.renameat2(from.dir, from.name, to.dir, to.name, .{ .NOREPLACE = true });
+            switch (linux.errno(rc)) {
+                .SUCCESS => return,
+                .INTR => continue,
+                .INVAL, .NOSYS => break,
+                else => |e| return mapErrno(@fromBackingInt(@intCast(@backingInt(e)))),
+            }
         }
     } else if (is_darwin) {
         const RENAME_EXCL: c_uint = 0x4;
-        if (renamex_np(old.ptr, new.ptr, RENAME_EXCL) == 0) return;
-        switch (c.errno(@as(c_int, -1))) {
-            .OPNOTSUPP, .INVAL => {},
-            else => |e| return mapErrno(e),
+        while (true) {
+            if (renameatx_np(from.dir, from.name, to.dir, to.name, RENAME_EXCL) == 0) return;
+            switch (c.errno(@as(c_int, -1))) {
+                .INTR => continue,
+                .OPNOTSUPP, .INVAL => break,
+                else => |e| return mapErrno(e),
+            }
         }
     }
-    return rename(old, new);
+    try call(c.renameat, .{ from.dir, from.name, to.dir, to.name });
 }
-
-extern "c" fn renamex_np(from: [*:0]const u8, to: [*:0]const u8, flags: c_uint) c_int;
 
 /// Offsets and sizes come from clients; POSIX takes a signed 64-bit off_t.
 fn checkRange(off: u64, len: usize) Error!void {
@@ -329,62 +406,57 @@ fn checkRange(off: u64, len: usize) Error!void {
 
 pub fn pread(fd: Fd, buf: []u8, off: u64) Error!usize {
     try checkRange(off, buf.len);
-    while (true) {
-        const n = c.pread(fd, buf.ptr, buf.len, @intCast(off));
-        if (n >= 0) return @intCast(n);
-        const e = c.errno(n);
-        if (e == .INTR) continue;
-        return mapErrno(e);
-    }
+    return @intCast(try sys(c.pread, .{ fd, buf.ptr, buf.len, @as(c.off_t, @intCast(off)) }));
 }
 
 pub fn pwriteAll(fd: Fd, buf: []const u8, off: u64) Error!void {
     try checkRange(off, buf.len);
     var done: usize = 0;
     while (done < buf.len) {
-        const n = c.pwrite(fd, buf[done..].ptr, buf.len - done, @intCast(off + done));
-        if (n < 0) {
-            const e = c.errno(n);
-            if (e == .INTR) continue;
-            return mapErrno(e);
-        }
+        const n = try sys(c.pwrite, .{ fd, buf[done..].ptr, buf.len - done, @as(c.off_t, @intCast(off + done)) });
         done += @intCast(n);
     }
 }
 
 pub fn truncate(fd: Fd, size: u64) Error!void {
     try checkRange(size, 0);
-    try check(c.ftruncate(fd, @intCast(size)));
+    try call(c.ftruncate, .{ fd, @as(c.off_t, @intCast(size)) });
 }
 
 pub fn sync(fd: Fd) Error!void {
-    try check(fsync(fd));
+    try call(fsync, .{fd});
 }
 
 pub fn chmod(fd: Fd, mode: u32) Error!void {
-    try check(c.fchmod(fd, @intCast(mode & 0o7777)));
+    try call(c.fchmod, .{ fd, @as(c.mode_t, @intCast(mode & 0o7777)) });
 }
 
-/// Refuses a symlink on every platform (macOS would change the link's own
-/// mode), then asks the libc not to follow one either. glibc and musl
-/// implement that flag through /proc: without it, glibc reports the flag
-/// unsupported and musl reports ENOENT, and the plain call is used, with
-/// the check above as the only guard (the file really being gone fails
-/// that call the same way).
+/// Change the mode of the file at host path `path`, never through a
+/// symlink (refused, also on macOS, where the link's own mode would
+/// change). Through a descriptor when the file opens (always, as root);
+/// else `fchmodat(AT_SYMLINK_NOFOLLOW)`, which glibc and musl implement
+/// through fchmodat2 (Linux 6.6) or /proc. Where neither is there, the
+/// change is refused: the plain call would follow a symlink swapped in
+/// after the check.
 pub fn chmodPath(path: [:0]const u8, mode: u32) Error!void {
-    if ((try lstatPath(path)).kind == .symlink) return error.AccessDenied;
+    const e = try entryOf(path);
+    defer e.close();
+    if ((try lstatAt(e.dir, e.name)).kind == .symlink) return error.AccessDenied;
     const m: c.mode_t = @intCast(mode & 0o7777);
-    const rc = c.fchmodat(c.AT.FDCWD, path.ptr, m, c.AT.SYMLINK_NOFOLLOW);
-    if (rc != -1) return;
-    const e = c.errno(rc);
-    if (!flagUnsupported(e)) return mapErrno(e);
-    try check(c.fchmodat(c.AT.FDCWD, path.ptr, m, 0));
-}
-
-fn flagUnsupported(e: c.E) bool {
-    const op = if (@hasField(c.E, "OPNOTSUPP")) e == .OPNOTSUPP else false;
-    const ns = if (@hasField(c.E, "NOTSUP")) e == .NOTSUP else false;
-    return op or ns or e == .NOENT;
+    // NONBLOCK: a FIFO swapped in would otherwise wait for a writer.
+    var o = OpenMode.read.flags();
+    o.NONBLOCK = true;
+    if (openat(e.dir, e.name, o)) |fd| {
+        defer closeFd(fd);
+        return chmod(fd, mode);
+    } else |err| if (err != error.AccessDenied) return err;
+    call(c.fchmodat, .{ e.dir, e.name, m, @as(c_uint, c.AT.SYMLINK_NOFOLLOW) }) catch |err| {
+        const unsupported = err == error.Io or err == error.NotFound;
+        if (!unsupported) return err;
+        // musl says ENOENT without /proc: tell that from a file gone.
+        _ = try lstatAt(e.dir, e.name);
+        return error.AccessDenied;
+    };
 }
 
 fn timespecs(atime_nt: ?u64, mtime_nt: ?u64) [2]c.timespec {
@@ -399,15 +471,19 @@ fn timespec(nt: ?u64) c.timespec {
 /// Set access/modify times; null leaves a time unchanged.
 pub fn setTimes(fd: Fd, atime_nt: ?u64, mtime_nt: ?u64) Error!void {
     const t = timespecs(atime_nt, mtime_nt);
-    try check(c.futimens(fd, &t));
+    try call(c.futimens, .{ fd, &t });
 }
 
+/// `setTimes` on host path `path`, never through a final symlink.
 pub fn setTimesPath(path: [:0]const u8, atime_nt: ?u64, mtime_nt: ?u64) Error!void {
     const t = timespecs(atime_nt, mtime_nt);
-    try check(c.utimensat(c.AT.FDCWD, path.ptr, &t, c.AT.SYMLINK_NOFOLLOW));
+    const e = try entryOf(path);
+    defer e.close();
+    try call(c.utimensat, .{ e.dir, e.name, &t, @as(u32, c.AT.SYMLINK_NOFOLLOW) });
 }
 
-/// realpath(3) into an allocated string.
+/// realpath(3) into an allocated string: for a share's configured path,
+/// which the administrator may give through symlinks; never a client's.
 pub fn realpath(gpa: Allocator, path: [:0]const u8) Error![:0]u8 {
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const r = c.realpath(path.ptr, &buf) orelse return mapErrno(c.errno(@as(c_int, -1)));
@@ -417,9 +493,7 @@ pub fn realpath(gpa: Allocator, path: [:0]const u8) Error![:0]u8 {
 // ---------------------------------------------------------------- directory listing
 
 pub fn listDir(gpa: Allocator, dirfd: Fd) Error![][]u8 {
-    const o: c.O = .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true };
-    const fd = c.openat(dirfd, ".", o, @as(c_uint, 0));
-    if (fd < 0) return mapErrno(c.errno(fd));
+    const fd = try openat(dirfd, ".", .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true });
     const d = c.fdopendir(fd) orelse {
         _ = close(fd);
         return error.Io;
@@ -489,7 +563,7 @@ const StatfsDarwin = extern struct {
     f_reserved: [7]u32,
 };
 
-const sys = struct {
+const statfs_sys = struct {
     extern "c" fn fstatvfs(fd: c_int, buf: *StatvfsLinux) c_int;
     /// On x86_64 the plain symbol fills the legacy 32-bit `struct statfs`;
     /// the layout above is `fstatfs$INODE64`'s (aarch64 has only that one).
@@ -503,11 +577,11 @@ const sys = struct {
 pub fn volInfo(fd: Fd) Error!VolInfo {
     if (is_darwin) {
         var s: StatfsDarwin = undefined;
-        try check(sys.fstatfs(fd, &s));
+        try call(statfs_sys.fstatfs, .{ fd, &s });
         return .{ .block_size = s.f_bsize, .total = s.f_blocks, .free = s.f_bfree, .avail = s.f_bavail };
     } else {
         var s: StatvfsLinux = undefined;
-        try check(sys.fstatvfs(fd, &s));
+        try call(statfs_sys.fstatvfs, .{ fd, &s });
         const bs: u64 = if (s.f_frsize != 0) s.f_frsize else s.f_bsize;
         return .{ .block_size = bs, .total = s.f_blocks, .free = s.f_bfree, .avail = s.f_bavail };
     }
@@ -544,16 +618,116 @@ pub fn normalize(gpa: Allocator, smb_path: []const u8) PathError![]u8 {
     return out.toOwnedSlice(gpa);
 }
 
+/// Longest single name a walk takes: NAME_MAX is 255 bytes on Linux, and
+/// APFS allows 255 UTF-16 units, up to 765 bytes of UTF-8.
+pub const max_name = 1024;
+
+/// Symlinks one resolution follows at most, as Linux's MAXSYMLINKS; a
+/// longer chain is a loop, and absent.
+pub const max_links = 40;
+
+/// Darwin's O_EXEC, which with O_DIRECTORY is O_SEARCH (no field in `c.O`).
+const O_EXEC: u32 = 0x40000000;
+
+/// Flags opening a directory only to walk through it: no read access
+/// needed (Linux's O_PATH, Darwin's O_SEARCH), and never a symlink.
+fn walkFlags() c.O {
+    var o: c.O = .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true };
+    if (is_linux) o.PATH = true;
+    if (is_darwin) o = @bitCast(@as(u32, @bitCast(o)) | O_EXEC);
+    return o;
+}
+
+/// The directory `name` in `dirfd`, opened to walk through. A symlink
+/// there is AccessDenied (whatever error the platform gives for it).
+fn step(dirfd: Fd, name: [*:0]const u8) Error!Fd {
+    return walkOpen(dirfd, name) catch |e| switch (e) {
+        error.AccessDenied, error.NotDir => {
+            const i = lstatAt(dirfd, name) catch return e;
+            return if (i.kind == .symlink) error.AccessDenied else e;
+        },
+        else => e,
+    };
+}
+
+/// `name` in `dirfd` opened with `walkFlags`; where a macOS kernel refuses
+/// O_EXEC, read-only instead (which needs read permission on it).
+fn walkOpen(dirfd: Fd, name: [*:0]const u8) Error!Fd {
+    return openat(dirfd, name, walkFlags()) catch |e| switch (e) {
+        error.Invalid => if (is_darwin) openat(dirfd, name, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }) else e,
+        else => e,
+    };
+}
+
+/// `comp` with a NUL after it, in `buf`.
+fn nameZ(buf: *[max_name + 1]u8, comp: []const u8) Error![:0]const u8 {
+    if (comp.len > max_name) return error.NameTooLong;
+    @memcpy(buf[0..comp.len], comp);
+    buf[comp.len] = 0;
+    return buf[0..comp.len :0];
+}
+
+/// Absolute directory path `path`, opened to walk through by walking it
+/// from `/` a component at a time, following no symlink.
+pub fn openStrict(path: []const u8) Error!Fd {
+    if (path.len == 0 or path[0] != '/') return error.Invalid;
+    var fd = try walkOpen(c.AT.FDCWD, "/");
+    errdefer closeFd(fd);
+    var buf: [max_name + 1]u8 = undefined;
+    var it = std.mem.tokenizeScalar(u8, path, '/');
+    while (it.next()) |comp| {
+        if (std.mem.eql(u8, comp, ".") or std.mem.eql(u8, comp, "..")) return error.Invalid;
+        const next = try step(fd, try nameZ(&buf, comp));
+        closeFd(fd);
+        fd = next;
+    }
+    return fd;
+}
+
+/// A directory entry named by a host path: its directory, open to walk
+/// through, and its name there (`.` for `/`).
+pub const Entry = struct {
+    dir: Fd,
+    name: [:0]const u8,
+
+    pub fn close(e: Entry) void {
+        closeFd(e.dir);
+    }
+};
+
+/// The entry absolute host path `path` names, its directory reached by
+/// `openStrict`. Host paths are physical, so a symlink on the way was
+/// swapped in since, and fails the walk; the final component is the
+/// caller's to follow or not.
+pub fn entryOf(path: [:0]const u8) Error!Entry {
+    if (path.len == 0 or path[0] != '/') return error.Invalid;
+    var end = path.len;
+    while (end > 1 and path[end - 1] == '/') end -= 1;
+    if (end != path.len) return error.Invalid;
+    const slash = std.mem.lastIndexOfScalar(u8, path, '/').?;
+    const name = path[slash + 1 ..];
+    if (name.len == 0) return .{ .dir = try openStrict("/"), .name = "." };
+    if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return error.Invalid;
+    if (name.len > max_name) return error.NameTooLong;
+    return .{ .dir = try openStrict(path[0..@max(slash, 1)]), .name = name };
+}
+
 pub const Resolved = struct {
-    /// Absolute host path (symlinks inside the share resolved).
+    /// Absolute host path, physical (symlinks inside the share resolved).
     path: [:0]u8,
     /// When the last component is a symlink, the link's own host path
     /// (`path` is then its target's): deleting or renaming the name acts
     /// on the link, as Windows and Samba do.
     link: ?[:0]u8 = null,
     info: ?Info,
+    /// The directory holding `path`'s entry, open to walk through (and the
+    /// caller's to act in: a later CREATE opens or makes `name` here), and
+    /// `name`, the entry's name in it: `.` for the share root.
+    dir: Fd,
+    name: [:0]const u8,
 
     pub fn deinit(r: Resolved, gpa: Allocator) void {
+        closeFd(r.dir);
         gpa.free(r.path);
         if (r.link) |l| gpa.free(l);
     }
@@ -576,15 +750,16 @@ fn joinZ(gpa: Allocator, a: []const u8, b: []const u8) ![:0]u8 {
     return std.fmt.allocPrintSentinel(gpa, "{s}/{s}", .{ a, b }, 0);
 }
 
-/// Case-insensitive match of a single component within `dir`, which has
+/// Case-insensitive match of a single component within `dirfd`, which has
 /// no exact match. It lists the directory, so creating N names in one
 /// costs O(N²); a case-insensitive volume (APFS by default) has already
 /// answered, and is skipped.
-fn findCaseless(gpa: Allocator, dir: [:0]const u8, name: []const u8) Error!?[]u8 {
-    if (foldsCase(dir)) return null;
-    const fd = openDir(dir) catch return null;
-    defer closeFd(fd);
-    const names = try listDir(gpa, fd);
+fn findCaseless(gpa: Allocator, dirfd: Fd, name: []const u8) Error!?[]u8 {
+    if (foldsCase(dirfd)) return null;
+    const names = listDir(gpa, dirfd) catch |e| switch (e) {
+        error.OutOfMemory => return e,
+        else => return null,
+    };
     defer freeList(gpa, names);
     for (names) |n| {
         if (eqlFold(n, name)) return try gpa.dupe(u8, n);
@@ -592,80 +767,206 @@ fn findCaseless(gpa: Allocator, dir: [:0]const u8, name: []const u8) Error!?[]u8
     return null;
 }
 
-/// Whether the volume holding `dir` is known to match names regardless of
-/// case, so a lookup that missed missed every spelling (its folding is
-/// wider than `eqlFold`'s ASCII). Only macOS says so (pathconf(2)); Linux
-/// casefolding, per directory, is listed.
-fn foldsCase(dir: [:0]const u8) bool {
+/// Whether the volume holding `dirfd` is known to match names regardless
+/// of case, so a lookup that missed missed every spelling (its folding,
+/// with Unicode normalization, is wider than `eqlFold`'s). Only macOS
+/// says so (fpathconf(2)); Linux casefolding, per directory, is listed.
+fn foldsCase(dirfd: Fd) bool {
     if (!is_darwin) return false;
     const _PC_CASE_SENSITIVE = 11;
-    return pathconf(dir.ptr, _PC_CASE_SENSITIVE) == 0;
+    return fpathconf(dirfd, _PC_CASE_SENSITIVE) == 0;
 }
 
-extern "c" fn pathconf(path: [*:0]const u8, name: c_int) c_long;
-
+/// Whether `a` and `b` are the same name ignoring case: Unicode simple
+/// case folding (fold.zig), invalid UTF-8 compared bytewise.
 pub fn eqlFold(a: []const u8, b: []const u8) bool {
-    return std.ascii.eqlIgnoreCase(a, b);
+    return fold.eql(a, b);
 }
 
-/// Whether `path` is strictly beneath `dir`, ignoring ASCII case. Host paths
+/// Whether `path` is strictly beneath `dir`, ignoring case. Host paths
 /// keep each client's spelling, which on a case-insensitive file system
 /// (APFS by default, Linux casefold) names one directory many ways, so
 /// checks that only cost a spurious answer when wrong compare this way.
 pub fn underFold(path: []const u8, dir: []const u8) bool {
-    return path.len > dir.len and std.ascii.startsWithIgnoreCase(path, dir) and path[dir.len] == '/';
+    const n = fold.prefixLen(path, dir) orelse return false;
+    return n < path.len and path[n] == '/';
 }
 
-/// Resolve a normalized relative path inside `root` (an absolute realpath).
-/// Missing final components yield `info == null`; missing intermediate
-/// components yield error.PathNotFound. Symlinks are followed only when their
-/// target stays inside the share.
-pub fn resolve(gpa: Allocator, root: []const u8, rel: []const u8) Error!Resolved {
-    var cur: [:0]u8 = try gpa.dupeSentinel(u8, root, 0);
-    errdefer gpa.free(cur);
-    if (rel.len == 0) return .{ .path = cur, .info = try statPath(cur) };
-    var it = std.mem.splitScalar(u8, rel, '/');
-    while (it.next()) |comp| {
-        const last = it.peek() == null;
-        const next = try resolveEntry(gpa, root, cur, comp, last);
-        gpa.free(cur);
-        if (last) return next;
-        // A directory reached through a link is named by its own path.
-        if (next.link) |l| gpa.free(l);
-        cur = next.path;
-        const i = next.info orelse return error.PathNotFound;
-        if (i.kind != .dir) return error.PathNotFound;
+/// The share-relative path a symlink in directory `dir` (a physical host
+/// path) with target `target` names, worked out lexically, as every
+/// directory on the way is physical; null when it leaves `root`.
+fn linkTarget(gpa: Allocator, root: []const u8, dir: []const u8, target: []const u8) Error!?[]u8 {
+    var parts: std.ArrayList([]const u8) = .empty;
+    defer parts.deinit(gpa);
+    if (target.len == 0 or target[0] != '/') {
+        var it = std.mem.tokenizeScalar(u8, dir, '/');
+        while (it.next()) |p| try parts.append(gpa, p);
     }
-    unreachable; // `rel` has at least one component
+    var it = std.mem.tokenizeScalar(u8, target, '/');
+    while (it.next()) |p| {
+        if (std.mem.eql(u8, p, ".")) continue;
+        if (std.mem.eql(u8, p, "..")) {
+            _ = parts.pop();
+            continue;
+        }
+        try parts.append(gpa, p);
+    }
+    var abs: std.ArrayList(u8) = .empty;
+    defer abs.deinit(gpa);
+    for (parts.items) |p| {
+        try abs.append(gpa, '/');
+        try abs.appendSlice(gpa, p);
+    }
+    if (abs.items.len == 0) try abs.append(gpa, '/');
+    if (!underRoot(root, abs.items)) return null;
+    const rest = if (std.mem.eql(u8, root, "/")) abs.items[1..] else abs.items[@min(root.len + 1, abs.items.len)..];
+    return try gpa.dupe(u8, rest);
 }
 
-/// The entry `name` of directory `dir`, matched case-insensitively when
-/// no exact match exists, and followed when it is a symlink that stays in
-/// the share (keeping the link's own path in `link`). The returned paths
-/// are the caller's.
-fn resolveEntry(gpa: Allocator, root: []const u8, dir: [:0]const u8, name: []const u8, last: bool) Error!Resolved {
-    var path = try joinZ(gpa, dir, name);
-    errdefer gpa.free(path);
-    var info: ?Info = lstatPath(path) catch |e| switch (e) {
-        error.NotFound => null,
-        error.NotDir => return error.PathNotFound,
-        else => |x| return x,
-    };
-    if (info == null) if (try findCaseless(gpa, dir, name)) |real| {
-        defer gpa.free(real);
-        const p = try joinZ(gpa, dir, real);
-        gpa.free(path);
-        path = p;
-        info = lstatPath(path) catch null;
-    };
-    const i = info orelse return .{ .path = path, .info = null };
-    if (i.kind != .symlink) return .{ .path = path, .info = i };
-    // A dangling or looping link is absent: it can't be opened.
-    const target = realpath(gpa, path) catch return if (last) error.NotFound else error.PathNotFound;
-    errdefer gpa.free(target);
-    if (!underRoot(root, target)) return error.AccessDenied;
-    return .{ .path = target, .link = path, .info = try statPath(target) };
+/// Resolve a normalized relative path inside `root` (an absolute, physical
+/// path): beneath a descriptor for the root, one component at a time.
+/// Missing final components yield `info == null`; missing intermediate
+/// components yield error.PathNotFound. Symlinks are followed (by
+/// readlinkat and a walk from the root, never by the kernel) only when
+/// their target stays inside the share; one that leaves is AccessDenied,
+/// and a dangling or looping one is absent.
+pub fn resolve(gpa: Allocator, root: []const u8, rel: []const u8) Error!Resolved {
+    var w: Walk = .{ .gpa = gpa, .root = root, .root_fd = try openStrict(root) };
+    defer w.deinit();
+    return w.run(rel);
 }
+
+/// `resolve`'s state.
+const Walk = struct {
+    gpa: Allocator,
+    root: []const u8,
+    root_fd: Fd,
+    /// The directory reached, `root_fd` or one of its own.
+    dir: Fd = -1,
+    /// Its physical host path.
+    phys: std.ArrayList(u8) = .empty,
+    /// The components to walk, '/'-separated, from `pos` on.
+    todo: []u8 = &.{},
+    pos: usize = 0,
+    links: usize = 0,
+    /// The final component was a symlink: what it leads to must exist.
+    final_link: bool = false,
+    link: ?[:0]u8 = null,
+
+    fn deinit(w: *Walk) void {
+        if (w.dir >= 0 and w.dir != w.root_fd) closeFd(w.dir);
+        if (w.root_fd >= 0) closeFd(w.root_fd);
+        w.phys.deinit(w.gpa);
+        w.gpa.free(w.todo);
+        if (w.link) |l| w.gpa.free(l);
+    }
+
+    /// Start (again) at the root, with `todo` left to walk, which it
+    /// takes, failing or not.
+    fn restart(w: *Walk, todo: []u8) !void {
+        w.phys.clearRetainingCapacity();
+        w.phys.appendSlice(w.gpa, w.root) catch |e| {
+            w.gpa.free(todo);
+            return e;
+        };
+        if (w.dir >= 0 and w.dir != w.root_fd) closeFd(w.dir);
+        w.dir = w.root_fd;
+        w.gpa.free(w.todo);
+        w.todo = todo;
+        w.pos = 0;
+    }
+
+    /// The result: the entry `name` (null for the root) in `w.dir`; the
+    /// walk gives up its directory and link.
+    fn done(w: *Walk, name: ?[]const u8, info: ?Info) !Resolved {
+        const path = if (name) |n| try joinZ(w.gpa, w.phys.items, n) else try w.gpa.dupeSentinel(u8, w.phys.items, 0);
+        const dir = w.dir;
+        if (dir == w.root_fd) w.root_fd = -1;
+        w.dir = -1;
+        const link = w.link;
+        w.link = null;
+        return .{
+            .path = path,
+            .link = link,
+            .info = info,
+            .dir = dir,
+            .name = if (name) |n| path[path.len - n.len ..] else ".",
+        };
+    }
+
+    /// The error for a missing component: intermediate, or of a final
+    /// symlink's target.
+    fn missing(w: *const Walk) Error {
+        return if (w.final_link) error.NotFound else error.PathNotFound;
+    }
+
+    fn run(w: *Walk, rel: []const u8) Error!Resolved {
+        try w.restart(try w.gpa.dupe(u8, rel));
+        var buf: [max_name + 1]u8 = undefined;
+        while (true) {
+            const left = w.todo[w.pos..];
+            if (left.len == 0) return w.done(null, try lstatAt(w.dir, "."));
+            const cut = std.mem.indexOfScalar(u8, left, '/');
+            const comp = if (cut) |k| left[0..k] else left;
+            const rest = if (cut) |k| left[k + 1 ..] else left[left.len..];
+            const last = cut == null;
+            var name = try nameZ(&buf, comp);
+            var info: ?Info = lstatAt(w.dir, name) catch |e| switch (e) {
+                error.NotFound => null,
+                error.NotDir => return w.missing(),
+                else => |x| return x,
+            };
+            if (info == null) if (try findCaseless(w.gpa, w.dir, comp)) |real| {
+                defer w.gpa.free(real);
+                name = try nameZ(&buf, real);
+                info = lstatAt(w.dir, name) catch null;
+            };
+            const i = info orelse {
+                if (!last or w.final_link) return w.missing();
+                return w.done(name, null);
+            };
+            if (i.kind == .symlink) {
+                try w.follow(name, rest, last);
+                continue;
+            }
+            if (last) return w.done(name, i);
+            if (i.kind != .dir) return w.missing();
+            const next = step(w.dir, name) catch |e| switch (e) {
+                error.NotFound, error.NotDir => return w.missing(),
+                else => |x| return x,
+            };
+            if (w.dir != w.root_fd) closeFd(w.dir);
+            w.dir = next;
+            if (w.phys.items.len > 1) try w.phys.append(w.gpa, '/');
+            try w.phys.appendSlice(w.gpa, name);
+            w.pos = w.todo.len - rest.len;
+        }
+    }
+
+    /// Follow the symlink `name` in `w.dir`, with `rest` left after it:
+    /// the walk starts again at the root with its target, then `rest`.
+    fn follow(w: *Walk, name: [:0]const u8, rest: []const u8, last: bool) Error!void {
+        if (last and !w.final_link) {
+            w.final_link = true;
+            w.link = try joinZ(w.gpa, w.phys.items, name);
+        }
+        w.links += 1;
+        if (w.links > max_links) return if (w.final_link) error.NotFound else error.PathNotFound;
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const n = sys(c.readlinkat, .{ w.dir, name, &buf, buf.len }) catch return w.missing();
+        const len: usize = @intCast(n);
+        if (len == 0 or len == buf.len) return w.missing();
+        const target = try linkTarget(w.gpa, w.root, w.phys.items, buf[0..len]) orelse return error.AccessDenied;
+        defer w.gpa.free(target);
+        const todo = if (rest.len == 0)
+            try w.gpa.dupe(u8, target)
+        else if (target.len == 0)
+            try w.gpa.dupe(u8, rest)
+        else
+            try std.fmt.allocPrint(w.gpa, "{s}/{s}", .{ target, rest });
+        try w.restart(todo);
+    }
+};
 
 pub fn basename(p: []const u8) []const u8 {
     const i = std.mem.lastIndexOfScalar(u8, p, '/') orelse return p;
@@ -680,16 +981,13 @@ pub fn dirname(p: []const u8) []const u8 {
 
 // ---------------------------------------------------------------- wildcard matching
 
-fn lower(ch: u8) u8 {
-    return std.ascii.toLower(ch);
-}
-
 /// Longest pattern or name `wildcardMatch` considers; longer ones never
 /// match. A component is at most 255 UTF-16 units, so 1024 UTF-8 bytes.
 pub const max_match_len = 1024;
 
-/// Windows-style wildcard match (case-insensitive), including DOS wildcards
-/// `<` (DOS_STAR), `>` (DOS_QM) and `"` (DOS_DOT).
+/// Windows-style wildcard match (case-insensitive: Unicode simple case
+/// folding), including DOS wildcards `<` (DOS_STAR), `>` (DOS_QM) and `"`
+/// (DOS_DOT). `?` and `>` stand for one code point.
 ///
 /// The pattern comes from the client, so this runs in O(pattern × name) time
 /// with a table, never backtracking (a recursive matcher is exponential on
@@ -697,8 +995,15 @@ pub const max_match_len = 1024;
 pub fn wildcardMatch(pat: []const u8, name: []const u8) bool {
     if (pat.len == 0 or std.mem.eql(u8, pat, "*") or std.mem.eql(u8, pat, "*.*")) return true;
     if (pat.len > max_match_len or name.len > max_match_len) return false;
+    // A string has no more units than bytes.
+    var pbuf: [max_match_len]fold.Unit = undefined;
+    var nbuf: [max_match_len]fold.Unit = undefined;
+    return matchUnits(fold.units(pat, &pbuf).?, fold.units(name, &nbuf).?);
+}
+
+fn matchUnits(pat: []const fold.Unit, name: []const fold.Unit) bool {
     const n = name.len;
-    const last_dot = std.mem.lastIndexOfScalar(u8, name, '.');
+    const last_dot = std.mem.lastIndexOfScalar(fold.Unit, name, '.');
     // next[j]: pat[i+1..] matches name[j..]; cur[j]: pat[i..] matches name[j..].
     var a: [max_match_len + 1]bool = undefined;
     var b: [max_match_len + 1]bool = undefined;
@@ -741,8 +1046,8 @@ pub fn wildcardMatch(pat: []const u8, name: []const u8) bool {
             '"' => for (cur, 0..) |*m, j| {
                 m.* = if (j == n) next[j] else name[j] == '.' and next[j + 1];
             },
-            else => |ch| for (cur, 0..) |*m, j| {
-                m.* = j < n and lower(ch) == lower(name[j]) and next[j + 1];
+            else => |u| for (cur, 0..) |*m, j| {
+                m.* = j < n and u == name[j] and next[j + 1];
             },
         }
         std.mem.swap([]bool, &next, &cur);
@@ -837,6 +1142,8 @@ test "underFold ignores case and needs a separator" {
     try std.testing.expect(underFold("/srv/data/x/y", "/SRV/DATA"));
     try std.testing.expect(!underFold("/srv/data", "/srv/data"));
     try std.testing.expect(!underFold("/srv/database", "/srv/data"));
+    try std.testing.expect(underFold("/srv/\u{c9}t\u{c9}/x", "/srv/\u{e9}t\u{e9}"));
+    try std.testing.expect(underFold("/srv/\u{212A}/x", "/srv/k"));
 }
 
 test "wildcards" {
@@ -846,6 +1153,12 @@ test "wildcards" {
     try std.testing.expect(wildcardMatch("a?c", "abc"));
     try std.testing.expect(wildcardMatch("<.txt", "x.y.txt"));
     try std.testing.expect(wildcardMatch("Foo", "foo"));
+    // Unicode case, and `?` as one code point however many bytes.
+    try std.testing.expect(wildcardMatch("\u{c9}T\u{c9}.*", "\u{e9}t\u{e9}.txt"));
+    try std.testing.expect(wildcardMatch("caf?", "caf\u{e9}"));
+    try std.testing.expect(!wildcardMatch("caf??", "caf\u{e9}"));
+    try std.testing.expect(wildcardMatch("*\u{212A}", "ok"));
+    try std.testing.expect(!wildcardMatch("stra\u{df}e", "strasse"));
 }
 
 test "normalize" {
@@ -861,7 +1174,7 @@ test "normalize" {
 }
 
 /// The original recursive matcher, kept as a reference for the fuzz test.
-fn matchSlow(pat: []const u8, name: []const u8) bool {
+fn matchSlow(pat: []const fold.Unit, name: []const fold.Unit) bool {
     if (pat.len == 0) return name.len == 0;
     switch (pat[0]) {
         '*' => {
@@ -873,7 +1186,7 @@ fn matchSlow(pat: []const u8, name: []const u8) bool {
             var i: usize = 0;
             while (i <= name.len) : (i += 1) {
                 if (matchSlow(pat[1..], name[i..])) return true;
-                if (i < name.len and name[i] == '.' and std.mem.indexOfScalar(u8, name[i + 1 ..], '.') == null) {
+                if (i < name.len and name[i] == '.' and std.mem.indexOfScalar(fold.Unit, name[i + 1 ..], '.') == null) {
                     return matchSlow(pat[1..], name[i..]);
                 }
             }
@@ -888,7 +1201,7 @@ fn matchSlow(pat: []const u8, name: []const u8) bool {
             if (name.len == 0) return matchSlow(pat[1..], name);
             return name[0] == '.' and matchSlow(pat[1..], name[1..]);
         },
-        else => return name.len > 0 and lower(pat[0]) == lower(name[0]) and matchSlow(pat[1..], name[1..]),
+        else => return name.len > 0 and pat[0] == name[0] and matchSlow(pat[1..], name[1..]),
     }
 }
 
@@ -902,10 +1215,14 @@ test "fuzz: wildcardMatch agrees with the reference matcher" {
             const pat = in[0..@min(z, 12)];
             const name = if (z < in.len) in[z + 1 .. @min(in.len, z + 1 + 16)] else "";
             const fast = wildcardMatch(pat, name);
-            const ref = pat.len == 0 or std.mem.eql(u8, pat, "*") or std.mem.eql(u8, pat, "*.*") or matchSlow(pat, name);
+            var pbuf: [12]fold.Unit = undefined;
+            var nbuf: [16]fold.Unit = undefined;
+            const pu = fold.units(pat, &pbuf).?;
+            const nu = fold.units(name, &nbuf).?;
+            const ref = pat.len == 0 or std.mem.eql(u8, pat, "*") or std.mem.eql(u8, pat, "*.*") or matchSlow(pu, nu);
             try std.testing.expectEqual(ref, fast);
         }
-    }.one, &.{ "*.txt\x00notes.txt", "<.txt\x00x.y.txt", "a?c\x00abc", "\"*>\x00a.b.c", "*a*a*\x00aaaa.a", "<\"<\x00.." });
+    }.one, &.{ "*.txt\x00notes.txt", "<.txt\x00x.y.txt", "a?c\x00abc", "\"*>\x00a.b.c", "*a*a*\x00aaaa.a", "<\"<\x00..", "\xc3\x89?\x00\xc3\xa9t\xc3\xa9", "?\xff\x00a\xff" });
 }
 
 test "wildcardMatch is fast on backtracking patterns" {
@@ -957,4 +1274,345 @@ test "a name in another case resolves to the file" {
     const none = try resolve(gpa, root, "art.txt");
     defer none.deinit(gpa);
     try std.testing.expect(none.info == null);
+}
+
+test "a name in another case, Unicode too, resolves to the file" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "\u{c9}t\u{c9}.txt", .data = "hal" });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(std.testing.io, &buf)];
+    const r = try resolve(gpa, root, "\u{e9}T\u{e9}.TXT");
+    defer r.deinit(gpa);
+    try std.testing.expect(r.info != null);
+}
+
+test "sys retries a call a signal interrupted" {
+    const Fake = struct {
+        var calls: usize = 0;
+        fn f(fail: c_int) callconv(.c) c_int {
+            calls += 1;
+            if (calls > 2) return 7;
+            c._errno().* = @intCast(@backingInt(fail_errno(fail)));
+            return -1;
+        }
+        fn fail_errno(fail: c_int) c.E {
+            return if (fail == 0) .INTR else .ACCES;
+        }
+    };
+    try std.testing.expectEqual(@as(c_int, 7), try sys(Fake.f, .{@as(c_int, 0)}));
+    try std.testing.expectEqual(@as(usize, 3), Fake.calls);
+    Fake.calls = 0;
+    try std.testing.expectError(error.AccessDenied, sys(Fake.f, .{@as(c_int, 1)}));
+    try std.testing.expectEqual(@as(usize, 1), Fake.calls);
+}
+
+/// A share and a directory outside it, side by side in a temporary
+/// directory: `share/` and `out/`, which holds `f` ("secret", mode 0644)
+/// and the directory `d`.
+const Escape = struct {
+    tmp: std.testing.TmpDir,
+    /// Physical paths of the temporary directory, the share, and `out`.
+    base: [:0]u8,
+    root: [:0]u8,
+    out: [:0]u8,
+    out_info: Info,
+
+    fn init(e: *Escape) !void {
+        const gpa = std.testing.allocator;
+        const io = std.testing.io;
+        e.tmp = std.testing.tmpDir(.{});
+        errdefer e.tmp.cleanup();
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        e.base = try gpa.dupeSentinel(u8, buf[0..try e.tmp.dir.realPath(io, &buf)], 0);
+        e.root = try e.path("share");
+        e.out = try e.path("out");
+        try e.tmp.dir.createDir(io, "share", .default_dir);
+        try e.tmp.dir.createDir(io, "out", .default_dir);
+        try e.tmp.dir.createDir(io, "out/d", .default_dir);
+        try e.tmp.dir.writeFile(io, .{ .sub_path = "out/f", .data = "secret" });
+        try chmodPath(try e.tmpPath("out/f"), 0o644);
+        e.out_info = try statPath(try e.tmpPath("out/f"));
+    }
+
+    fn deinit(e: *Escape) void {
+        const gpa = std.testing.allocator;
+        gpa.free(e.base);
+        gpa.free(e.root);
+        gpa.free(e.out);
+        e.tmp.cleanup();
+    }
+
+    var scratch: [std.fs.max_path_bytes]u8 = undefined;
+
+    /// `rel`'s physical path, valid until the next call.
+    fn tmpPath(e: *Escape, rel: []const u8) ![:0]u8 {
+        return std.fmt.bufPrintSentinel(&scratch, "{s}/{s}", .{ e.base, rel }, 0);
+    }
+
+    fn path(e: *Escape, rel: []const u8) ![:0]u8 {
+        return std.testing.allocator.dupeSentinel(u8, try e.tmpPath(rel), 0);
+    }
+
+    /// Nothing outside the share was created, deleted, written, or had its
+    /// mode or times changed.
+    fn expectOutsideUntouched(e: *Escape) !void {
+        const io = std.testing.io;
+        var it = e.tmp.dir.openDir(io, "out", .{ .iterate = true }) catch unreachable;
+        defer it.close(io);
+        var names: usize = 0;
+        var iter = it.iterate();
+        while (try iter.next(io)) |_| names += 1;
+        try std.testing.expectEqual(@as(usize, 2), names);
+        var buf: [16]u8 = undefined;
+        try std.testing.expectEqualStrings("secret", try e.tmp.dir.readFile(io, "out/f", &buf));
+        const now = try lstatPath(try e.tmpPath("out/f"));
+        try std.testing.expectEqual(e.out_info.mode, now.mode);
+        try std.testing.expectEqual(e.out_info.mtime, now.mtime);
+        try std.testing.expectEqual(e.out_info.ino, now.ino);
+        try std.testing.expect((try lstatPath(try e.tmpPath("out/d"))).isDir());
+    }
+};
+
+test "a directory swapped for a symlink sends no host path operation outside the share" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var e: Escape = undefined;
+    try e.init();
+    defer e.deinit();
+    // Paths resolved while share/a was a directory: physical, as an open
+    // keeps them.
+    try e.tmp.dir.createDir(io, "share/a", .default_dir);
+    try e.tmp.dir.createDir(io, "share/a/d", .default_dir);
+    try e.tmp.dir.writeFile(io, .{ .sub_path = "share/a/f", .data = "inside" });
+    try e.tmp.dir.writeFile(io, .{ .sub_path = "share/x", .data = "x" });
+    const f = try e.path("share/a/f");
+    defer gpa.free(f);
+    const d = try e.path("share/a/d");
+    defer gpa.free(d);
+    const new = try e.path("share/a/new");
+    defer gpa.free(new);
+    const ax = try e.path("share/a/x");
+    defer gpa.free(ax);
+    const x = try e.path("share/x");
+    defer gpa.free(x);
+    const g = try e.path("share/g");
+    defer gpa.free(g);
+    const a = try e.path("share/a");
+    defer gpa.free(a);
+    // Then a local user swaps share/a for a symlink to out.
+    try e.tmp.dir.rename("share/a", e.tmp.dir, "share/a.old", io);
+    try e.tmp.dir.symLink(io, e.out, "share/a", .{ .is_directory = true });
+
+    try std.testing.expectError(error.AccessDenied, openFile(f, .read));
+    try std.testing.expectError(error.AccessDenied, openFile(f, .read_write));
+    try std.testing.expectError(error.AccessDenied, createFile(new, .read_write));
+    try std.testing.expectError(error.AccessDenied, openDir(d));
+    try std.testing.expectError(error.AccessDenied, openStrict(a));
+    try std.testing.expectError(error.AccessDenied, mkdir(new));
+    try std.testing.expectError(error.AccessDenied, unlink(f));
+    try std.testing.expectError(error.AccessDenied, rmdir(d));
+    try std.testing.expectError(error.AccessDenied, rename(f, g));
+    try std.testing.expectError(error.AccessDenied, renameNew(f, g));
+    try std.testing.expectError(error.AccessDenied, rename(x, ax));
+    try std.testing.expectError(error.AccessDenied, renameNew(x, ax));
+    try std.testing.expectError(error.AccessDenied, chmodPath(f, 0o400));
+    try std.testing.expectError(error.AccessDenied, setTimesPath(f, proto.nt_epoch_delta, proto.nt_epoch_delta));
+    try std.testing.expectError(error.AccessDenied, statPath(f));
+    try std.testing.expectError(error.AccessDenied, lstatPath(f));
+    try std.testing.expect(!absent(f));
+    // A client's name through it is refused too.
+    try std.testing.expectError(error.AccessDenied, resolve(gpa, e.root, "a/f"));
+    try std.testing.expectError(error.AccessDenied, resolve(gpa, e.root, "a/new"));
+    try e.expectOutsideUntouched();
+    try std.testing.expect(!absent(x));
+    try std.testing.expect(absent(g));
+}
+
+test "a final name swapped for a symlink is acted on as the link, or refused" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var e: Escape = undefined;
+    try e.init();
+    defer e.deinit();
+    const out_f = try e.path("out/f");
+    defer gpa.free(out_f);
+    try e.tmp.dir.symLink(io, out_f, "share/f", .{});
+    const f = try e.path("share/f");
+    defer gpa.free(f);
+    try std.testing.expectError(error.AccessDenied, openFile(f, .read));
+    try std.testing.expectError(error.AccessDenied, openFile(f, .read_write));
+    try std.testing.expectError(error.Exists, createFile(f, .read_write));
+    // ELOOP on Linux, ENOTDIR on macOS.
+    if (openDir(f)) |fd| {
+        closeFd(fd);
+        return error.TestUnexpectedResult;
+    } else |_| {}
+    try std.testing.expectError(error.AccessDenied, statPath(f));
+    try std.testing.expectError(error.AccessDenied, chmodPath(f, 0o400));
+    try std.testing.expectError(error.NotDir, rmdir(f));
+    // Times change on the link itself.
+    try setTimesPath(f, null, proto.nt_epoch_delta);
+    try e.expectOutsideUntouched();
+    // A rename moves the link, and a delete removes it.
+    const g = try e.path("share/g");
+    defer gpa.free(g);
+    try renameNew(f, g);
+    try unlink(g);
+    try e.expectOutsideUntouched();
+}
+
+test "an entry resolved, then swapped, is reached through the descriptor resolve kept" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var e: Escape = undefined;
+    try e.init();
+    defer e.deinit();
+    try e.tmp.dir.createDir(io, "share/a", .default_dir);
+    try e.tmp.dir.writeFile(io, .{ .sub_path = "share/a/f", .data = "inside" });
+    const r = try resolve(gpa, e.root, "a/f");
+    defer r.deinit(gpa);
+    const m = try resolve(gpa, e.root, "a/m");
+    defer m.deinit(gpa);
+    try std.testing.expect(m.info == null);
+    try e.tmp.dir.rename("share/a", e.tmp.dir, "share/a.old", io);
+    try e.tmp.dir.symLink(io, e.out, "share/a", .{ .is_directory = true });
+    // The open reaches the file it resolved, now in share/a.old.
+    const fd = try openAt(r.dir, r.name, .read);
+    defer closeFd(fd);
+    var buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("inside", buf[0..try pread(fd, &buf, 0)]);
+    // A name made through it is made there too.
+    const made = try createAt(m.dir, m.name, .read_write);
+    closeFd(made);
+    try mkdirAt(r.dir, "dir");
+    var old = try e.tmp.dir.openDir(io, "share/a.old", .{});
+    defer old.close(io);
+    try old.access(io, "m", .{});
+    try old.access(io, "dir", .{});
+    // A final name swapped for a link out is refused, not followed.
+    const out_f = try e.path("out/f");
+    defer gpa.free(out_f);
+    try old.deleteFile(io, "f");
+    try old.symLink(io, out_f, "f", .{});
+    try std.testing.expectError(error.AccessDenied, openAt(r.dir, r.name, .read));
+    try std.testing.expectError(error.Exists, createAt(r.dir, r.name, .read_write));
+    try e.expectOutsideUntouched();
+}
+
+test "resolve follows symlinks that stay in the share, and only those" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var e: Escape = undefined;
+    try e.init();
+    defer e.deinit();
+    const dir = e.tmp.dir;
+    try dir.createDir(io, "share/d", .default_dir);
+    try dir.writeFile(io, .{ .sub_path = "share/d/f", .data = "hal" });
+    try dir.symLink(io, "d", "share/rel", .{ .is_directory = true });
+    try dir.symLink(io, "../d/f", "share/d/up", .{});
+    const abs_d = try e.path("share/d");
+    defer gpa.free(abs_d);
+    try dir.symLink(io, abs_d, "share/abs", .{ .is_directory = true });
+    try dir.symLink(io, "rel/up", "share/chain", .{});
+    try dir.symLink(io, ".", "share/self", .{ .is_directory = true });
+    try dir.symLink(io, "../out/f", "share/escape", .{});
+    try dir.symLink(io, "../share/d/f", "share/outandback", .{});
+    try dir.symLink(io, "missing", "share/dangling", .{});
+    try dir.symLink(io, "loop", "share/loop", .{});
+
+    const f = try e.path("share/d/f");
+    defer gpa.free(f);
+    const f_info = try statPath(f);
+    for ([_][]const u8{ "rel/f", "abs/f", "d/up", "chain", "self/d/f", "self/self/rel/up", "outandback" }) |name| {
+        const r = try resolve(gpa, e.root, name);
+        defer r.deinit(gpa);
+        try std.testing.expectEqualStrings(f, r.path);
+        try std.testing.expectEqual(f_info.ino, r.info.?.ino);
+        try std.testing.expectEqualStrings("f", r.name);
+    }
+    // The last component's link is kept, by its own physical path.
+    const chain = try resolve(gpa, e.root, "chain");
+    defer chain.deinit(gpa);
+    const chain_path = try e.path("share/chain");
+    defer gpa.free(chain_path);
+    try std.testing.expectEqualStrings(chain_path, chain.link.?);
+    // A link to the root names the root.
+    const self = try resolve(gpa, e.root, "self");
+    defer self.deinit(gpa);
+    try std.testing.expectEqualStrings(e.root, self.path);
+    try std.testing.expectEqualStrings(".", self.name);
+    // A name beneath a link names a new entry in its target.
+    const new = try resolve(gpa, e.root, "rel/new");
+    defer new.deinit(gpa);
+    try std.testing.expect(new.info == null);
+    const want = try e.path("share/d/new");
+    defer gpa.free(want);
+    try std.testing.expectEqualStrings(want, new.path);
+
+    try std.testing.expectError(error.AccessDenied, resolve(gpa, e.root, "escape"));
+    try std.testing.expectError(error.NotFound, resolve(gpa, e.root, "dangling"));
+    try std.testing.expectError(error.PathNotFound, resolve(gpa, e.root, "dangling/x"));
+    try std.testing.expectError(error.NotFound, resolve(gpa, e.root, "loop"));
+    try std.testing.expectError(error.PathNotFound, resolve(gpa, e.root, "loop/x"));
+    try std.testing.expectError(error.PathNotFound, resolve(gpa, e.root, "missing/x"));
+    try e.expectOutsideUntouched();
+}
+
+test "fuzz: a symlink's target never leads out of the share" {
+    try fuzz.run({}, struct {
+        fn one(_: void, in: []const u8) !void {
+            const gpa = std.testing.allocator;
+            const rel = try linkTarget(gpa, "/srv/share", "/srv/share/d", in) orelse return;
+            defer gpa.free(rel);
+            if (rel.len == 0) return; // the share root
+            try std.testing.expect(rel[0] != '/');
+            var it = std.mem.splitScalar(u8, rel, '/');
+            while (it.next()) |comp| {
+                try std.testing.expect(comp.len > 0 and !std.mem.eql(u8, comp, ".") and !std.mem.eql(u8, comp, ".."));
+            }
+        }
+    }.one, &.{ "../x", "/srv/share/../share/y", "/srv/shared/z", "../../../etc/passwd", "./a//b/", "/", "..", "/srv/share" });
+}
+
+test "resolve survives running out of memory at every allocation" {
+    const io = std.testing.io;
+    var e: Escape = undefined;
+    try e.init();
+    defer e.deinit();
+    try e.tmp.dir.createDir(io, "share/d", .default_dir);
+    try e.tmp.dir.writeFile(io, .{ .sub_path = "share/d/f", .data = "hal" });
+    try e.tmp.dir.symLink(io, "d", "share/rel", .{ .is_directory = true });
+    try e.tmp.dir.symLink(io, "../d/f", "share/d/up", .{});
+    try e.tmp.dir.symLink(io, "rel/up", "share/chain", .{});
+    for ([_][]const u8{ "chain", "rel/new", "Rel/F" }) |name| {
+        var i: usize = 0;
+        while (true) : (i += 1) {
+            var fa: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = i });
+            const r = resolve(fa.allocator(), e.root, name) catch |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                continue;
+            };
+            r.deinit(fa.allocator());
+            if (!fa.has_induced_failure) break;
+        }
+    }
+}
+
+test "chmodPath changes the mode of a file it can't open" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "wo", .data = "hal" });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(std.testing.io, &buf)];
+    const path = try std.fmt.allocPrintSentinel(gpa, "{s}/wo", .{dir}, 0);
+    defer gpa.free(path);
+    // Write-only: a server not running as root can't open it to read.
+    try chmodPath(path, 0o200);
+    try chmodPath(path, 0o000);
+    try std.testing.expectEqual(@as(u32, 0o000), (try lstatPath(path)).mode & 0o7777);
+    try chmodPath(path, 0o644);
+    try std.testing.expectEqual(@as(u32, 0o644), (try lstatPath(path)).mode & 0o7777);
 }

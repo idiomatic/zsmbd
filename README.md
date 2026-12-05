@@ -27,8 +27,9 @@ tool, and four settings, all with working defaults.
   (AES-128-GCM or AES-128-CCM).
 - NTLMv2 with local users; no domain or Kerberos.
 - Shares confined to their directory: `..` is rejected, and symlinks are
-  followed only inside the share; deleting or renaming one acts on the
-  link, not its target, as on Windows and in Samba.
+  followed only inside the share, and one swapped in on the host is
+  refused, not followed; deleting or renaming one acts on the link, not
+  its target, as on Windows and in Samba.
 - State in two plain-text files you can edit, diff, and keep in version
   control, or in memory for a single run.
 - Admin web console and JSON API on localhost, signed in to with a link.
@@ -43,14 +44,23 @@ named streams; durable handles; and Windows ACLs.
 Each [release](https://github.com/idiomatic/zsmbd/releases) has archives
 for Linux (x86_64 and aarch64; glibc 2.34 or later, or musl for Alpine) and
 macOS 13 or later (Apple silicon and Intel), with `SHA256SUMS`; each
-needs only libc. Linux archives need AES instructions: AES-NI and AVX on
-x86_64 (Sandy Bridge, Bulldozer, or later), or the Crypto Extension on
-aarch64 (not the Raspberry Pi 4, for one); on other CPUs, build from
-source.
+needs only libc. Each comes as two archives:
 
 - `zsmbd-VERSION-PLATFORM.tar.gz`: the server, `bin/zsmbd`.
 - `zsmbd-dev-VERSION-PLATFORM.tar.gz`: libsmbd for C (`lib/`,
   [include/smbd.h](include/smbd.h)).
+
+PLATFORM is one of `x86_64-linux-gnu`, `x86_64-linux-gnu-compat`,
+`aarch64-linux-gnu`, `x86_64-linux-musl`, `x86_64-linux-musl-compat`,
+`aarch64-linux-musl`, `aarch64-macos`, and `x86_64-macos`: 16 archives.
+Pick `gnu` for glibc distributions and `musl` for Alpine. On x86_64 Linux,
+pick the archive without `-compat` if the CPU has AES-NI and AVX (Sandy
+Bridge, Bulldozer, or later; `aes` and `avx` among the flags in
+`/proc/cpuinfo`); else (Atom-class
+NAS chips such as Goldmont and Tremont) pick `-compat`, which runs on any
+x86_64 CPU with software crypto, so signing and encryption are slow. aarch64
+Linux archives need the Crypto Extension (not the Raspberry Pi 4, for
+one); on other CPUs, build from source.
 
 ## Build
 
@@ -74,9 +84,10 @@ run many times slower; `serve` warns about such a build.
 
 Add a share and an SMB user, then start the server. `--config` names the
 file of settings and shares, and `--users` the file of users; each is
-created on its first change. The SMB port is 445 for root, the only user
-that can bind it, and 4450 for others; `--smb` picks another (a bare port
-keeps the default address).
+created on its first change. The SMB port is 445 for root and 4450 for
+others; `--smb` picks another (a bare port keeps the default address).
+To bind port 445 without serving as root, see
+[`serve --user`](#port-445-without-root-serve---user).
 
 ```bash
 zsmbd --config zsmbd.conf share add data /srv/data
@@ -123,6 +134,9 @@ usage: zsmbd [--config FILE] [--users FILE|-]
           default: 0.0.0.0:445 (0.0.0.0:4450 as user)
         [--share NAME:PATH[:OPTIONS[:TEXT]]]
           ephemeral
+        [--user NAME]
+          as root: run as NAME once its ports
+          are bound
   user list
   user add LOGIN
       no password: can't sign in until one is set
@@ -196,8 +210,9 @@ Settings changed in the web console, or with `zsmbd set` while `serve`
 runs, apply at once; hand edits to them apply when `serve` restarts or
 next reloads its settings. Turning `signing_required` on drops the
 clients that connected while it was off, and turning `encrypt` on drops
-every client with a session; they reconnect under the new rules.
-Anonymous clients can't sign, so a guest share admits them only when
+every client with a session; they reconnect under the new rules, and
+`zsmbd set` prints how many were dropped (`zsmbd: settings: N
+connection(s) dropped; …`). Anonymous clients can't sign, so a guest share admits them only when
 `signing_required` is `no`; otherwise they reach only `IPC$`, and zsmbd
 warns about each guest share.
 
@@ -231,8 +246,9 @@ the live activity and can disconnect a client; with no `serve` answering,
 it lists its files and has no activity. Like the CLI, it refuses a change
 a running `serve` wouldn't read (HTTP 409), or couldn't be asked about
 (502, as are its lists and activity then); every failure of its JSON API
-is `{"error": "…"}`. It holds at most 64 connections, 16 per host, and
-each request has 30 s to arrive.
+is `{"error": "…"}`. It holds at most 64 connections, 16 per host;
+each request has 30 s to arrive, and each write of a response 30 s to be
+taken.
 
 In the Shares panel, turning Read-only on or Allow guests off disconnects
 the share's connections, after a confirmation giving the count. The Set
@@ -243,6 +259,64 @@ deletes users.
 Limit: the console edits only its files, so it can't manage a part that
 `serve` keeps in memory (run without `--config` or `--users`, or with
 `--users -`).
+
+### Port 445 without root: `serve --user`
+
+A root `serve` without `--user` handles SMB requests, and users' file
+access, as root, and warns at start. Started as root, `serve --user NAME`
+raises its descriptor limit, binds the SMB port, makes the control socket
+and gives it to NAME, then takes NAME's groups, group, and user (checking
+that root can't be regained) before it handles any request, logging
+`zsmbd: running as NAME (user ID U, group ID G)`. Files clients create
+are NAME's.
+
+NAME must be able to read the `--config` and `--users` files: keep the
+users file owned by NAME, mode 0600 (`chown NAME users`; root's CLI keeps
+the owner and mode when it rewrites the file). Otherwise `serve` exits 1
+naming the file. NAME is a user name, not a number; an unknown user, or
+`--user` from anyone but root naming another user, exits 1, and naming
+yourself does nothing. `--user LOGIN:PASSWORD` (0.3's SMB login) exits 2:
+logins go in `--users FILE`. Root's CLI and console reach the `serve`
+through its socket, which they trust when it belongs to NAME and no other
+user can write its directory or any above it.
+
+A systemd unit with `--user` (the files in `/var/lib/zsmbd`, owned by
+`zsmbd`):
+
+```ini
+[Service]
+ExecStart=/usr/local/bin/zsmbd \
+  --config /var/lib/zsmbd/zsmbd.conf \
+  --users /var/lib/zsmbd/users \
+  serve --user zsmbd
+```
+
+On Linux, `serve` can instead start as the user, with the capability to
+bind ports below 1024; it then needs `--smb 445`, since the default port
+for users is 4450. In a unit, `AmbientCapabilities` grants it (no
+`User=root` needed):
+
+```ini
+[Service]
+User=zsmbd
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+StateDirectory=zsmbd
+ExecStart=/usr/local/bin/zsmbd \
+  --config /var/lib/zsmbd/zsmbd.conf \
+  --users /var/lib/zsmbd/users \
+  serve --smb 445
+```
+
+Outside systemd, `sudo setcap cap_net_bind_service=+ep
+/usr/local/bin/zsmbd` does the same for every user who runs it. On
+macOS, any user may bind port 445 on `0.0.0.0`, though not on a specific
+address.
+
+Limit: when NAME can't write the socket's directory, the socket stays
+behind when `serve` stops; the next start replaces it.
+
+Limit: musl builds look NAME up only in `/etc/passwd` and `/etc/group`,
+not through NSS (LDAP, for one); inferred from musl's design, not tested.
 
 ### Stopping
 
@@ -277,7 +351,9 @@ NAME`, and `settings` (re-read that part of the files), `kick ID` (drop a
 connection), and `list users`, `list shares`, `list activity` (one line
 of JSON), and `list sources` (where `serve` keeps its settings and shares,
 and its users: a file's absolute path, `memory`, or `stdin`). It replies
-`ok N` (N connections dropped), `err TEXT`, or `list N` and then N lines. `user list` and `share list` use it, and the
+`ok N` (N connections dropped), `err TEXT`, or `list N` and then N lines;
+each read and write gives up after 2 s at both ends. `user list` and
+`share list` use it, and the
 [web console](#web-console) uses all of it. With no server running, the
 CLI says nothing about it.
 
@@ -374,6 +450,8 @@ start (`zsmbd: --share NAME: a stored entry has that name`, exit 1).
 
 - NT hashes are password-equivalent. zsmbd keeps the users file at mode
   0600 or tighter, and warns when others can read it.
+- A root `serve` handles requests as root unless given
+  [`--user NAME`](#port-445-without-root-serve---user), and warns.
 - Failed SMB logons are answered one per 500 ms per host (an IPv4 address
   or IPv6 /64), however many connections it opens: about two guesses a
   second. Limit: a host flooding failures delays its own later ones, a

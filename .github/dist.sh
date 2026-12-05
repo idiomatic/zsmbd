@@ -3,8 +3,10 @@
 #   zsmbd-VERSION-NAME.tar.gz      the server: bin/zsmbd and its docs
 #   zsmbd-dev-VERSION-NAME.tar.gz  libsmbd for embedding: lib/ (static
 #                                  and shared), include/smbd.h, its guide
-# NAME names the platform; any further arguments go to `zig build` (such
-# as -Dtarget=...). Each archive is smoke-tested on the building host:
+# NAME names the platform, with any variant (x86_64-linux-gnu-compat, the
+# build for x86_64 CPUs without AVX); any further arguments go to
+# `zig build` (such as -Dtarget=... -Dcpu=...). Each archive is
+# smoke-tested on the building host:
 # zsmbd --version, and test/c/smoke.c built with the system C compiler
 # ($CC, else cc) against the packaged libsmbd.a, as an embedder would.
 # Run from the repository root.

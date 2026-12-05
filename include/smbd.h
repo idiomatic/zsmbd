@@ -20,7 +20,9 @@
  * is freed.
  *
  * Errors: functions returning int return SMBD_OK (0) or a
- * negative SMBD_E* code; see smbd_strerror.
+ * negative SMBD_E* code; see smbd_strerror. smbd_set_config
+ * returns a count (>= 0) instead of SMBD_OK, so check it
+ * with >= 0.
  *
  * Descriptors: libsmbd reads the soft RLIMIT_NOFILE at the
  * first file open and never changes it; raise it before then
@@ -36,7 +38,10 @@
  * Clients have 60 s from connecting to sign in (or reach a
  * guest share), or are dropped. Failed logons are answered
  * one per 500 ms per host (an IPv4 address or an IPv6 /64),
- * across its connections; successes never wait.
+ * across its connections; successes never wait. Once a
+ * frame's first byte arrives, the whole frame must arrive
+ * within 60 s plus its size at 16 KiB/s, and each reply
+ * frame must be taken as fast, or the client is dropped.
  *
  * Files: on a read-only file, MAXIMUM_ALLOWED (and MxAc)
  * leaves out write data, append data, and delete child, but
@@ -101,7 +106,8 @@ typedef struct smbd_host {
     int (*nt_hash)(void *ctx, const char *user,
                    unsigned char hash[16]);
     /* Optional (NULL drops the log). `conn_id` 0 is the
-       server; the strings last only for the call. */
+       server; `kind` is "smb", "auth", "tree", "share", or
+       "user"; the strings last only for the call. */
     void (*log)(void *ctx, int level, uint64_t conn_id,
                 const char *kind, const char *msg);
 } smbd_host;
@@ -150,7 +156,8 @@ smbd_server *smbd_new(const smbd_host *host,
 /* Replaces the settings; new sessions use them. Turning
    signing_required on drops every client that negotiated
    without it; turning encrypt on drops every client with a
-   session. SMBD_ENOMEM may mean the settings applied but
+   session. Returns how many it dropped (>= 0), or a negative
+   SMBD_E* code. SMBD_ENOMEM may mean the settings applied but
    finding those clients ran out of memory. */
 int smbd_set_config(smbd_server *server,
                     const smbd_config *config);

@@ -10,6 +10,7 @@
 //! fills in the header.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const proto = @import("proto.zig");
 const Status = proto.Status;
@@ -496,7 +497,7 @@ fn create(ctx: *Ctx, msg: []const u8, b: []const u8, out: *Buf) !Reply {
         discardOpen(gpa, o);
         return e;
     } else null;
-    var info = switch (attachFile(ctx, o, res.path, p) catch |e| {
+    var info = switch (attachFile(ctx, o, &res, p) catch |e| {
         discardOpen(gpa, o);
         return e;
     }) {
@@ -563,21 +564,23 @@ fn newOpen(ctx: *Ctx, kind: conn_mod.OpenKind, rel: []const u8, path: []const u8
     return o;
 }
 
-/// Open (or make) the file or directory at `path` for `o`, and register
-/// `o`. Returns the file's metadata, or the status refusing it.
-/// What it made is removed again when this fails.
-fn attachFile(ctx: *Ctx, o: *Open, path: [:0]const u8, p: Plan) !Checked(vfs.Info) {
+/// Open (or make) the file or directory `res` names for `o`, through the
+/// directory descriptor `resolve` kept, and register `o`. Returns the
+/// file's metadata, or the status refusing it. What it made is removed
+/// again when this fails.
+fn attachFile(ctx: *Ctx, o: *Open, res: *const vfs.Resolved, p: Plan) !Checked(vfs.Info) {
     const srv = ctx.srv();
+    const path = res.path;
     // What was made, once known: a directory is made before it's opened,
     // so its open can fail after.
     var made: ?vfs.Info = if (p.make and p.is_dir) made: {
-        try vfs.mkdir(path);
-        break :made vfs.lstatPath(path) catch null;
+        try vfs.mkdirAt(res.dir, res.name);
+        break :made vfs.lstatAt(res.dir, res.name) catch null;
     } else null;
     errdefer if (made) |m| unmake(srv, path, m);
-    o.fd = try openHost(path, p, o.access);
+    o.fd = try openHost(res.dir, res.name, p, o.access);
     // Limit: a file made here whose stat fails stays, unidentified.
-    const info = if (o.fd >= 0) try vfs.statFd(o.fd) else try vfs.statPath(path);
+    const info = if (o.fd >= 0) try vfs.statFd(o.fd) else try vfs.statAt(res.dir, res.name);
     if (p.make) made = info;
     if (try register(ctx, o, info)) |s| {
         if (made) |m| unmake(srv, path, m);
@@ -586,13 +589,13 @@ fn attachFile(ctx: *Ctx, o: *Open, path: [:0]const u8, p: Plan) !Checked(vfs.Inf
     return .{ .ok = info };
 }
 
-/// The host file or directory (made already, if it is one to make),
-/// opened as `p` says; -1 when the host refuses an open that needs no
-/// descriptor.
-fn openHost(path: [:0]const u8, p: Plan, access: u32) !vfs.Fd {
-    const fd = if (p.is_dir) vfs.openDir(path) else file: {
+/// The host file or directory `name` in `dir` (made already, if it is
+/// one to make), opened as `p` says; -1 when the host refuses an open that
+/// needs no descriptor.
+fn openHost(dir: vfs.Fd, name: [:0]const u8, p: Plan, access: u32) !vfs.Fd {
+    const fd = if (p.is_dir) vfs.openDirAt(dir, name) else file: {
         const mode: vfs.OpenMode = if (access & write_rights != 0 or p.trunc) .read_write else .read;
-        break :file if (p.make) vfs.createFile(path, mode) else vfs.openFile(path, mode);
+        break :file if (p.make) vfs.createAt(dir, name, mode) else vfs.openAt(dir, name, mode);
     };
     return fd catch |e| switch (e) {
         // Overwriting truncates through the descriptor, so it needs one.
@@ -610,7 +613,7 @@ fn unmake(srv: *Server, path: [:0]const u8, made: vfs.Info) void {
     const now = vfs.lstatPath(path) catch return;
     if (now.dev != made.dev or now.ino != made.ino) return;
     if (srv.nodes.contains(.{ .dev = made.dev, .ino = made.ino })) return;
-    removeName(path, made.isDir());
+    removeName(srv, path, made.isDir());
 }
 
 /// Add `o` to its node and the connection's table. Returns a failure status
@@ -763,7 +766,7 @@ fn releaseNode(srv: *Server, gpa: Allocator, n: *Node, o: *Open) ?[:0]u8 {
     const doomed: ?[:0]const u8 = if (!last) null else if (o.delete_on_close) o.namePath() else n.delete_path;
     // Under the lock, so no CREATE finds the file between the node's end
     // and the unlink (a syscall, not socket I/O).
-    if (doomed) |p| removeName(p, n.is_dir);
+    if (doomed) |p| removeName(srv, p, n.is_dir);
     const changed: ?[:0]const u8 = doomed orelse if (o.modified) o.path else null;
     const copy = if (changed) |p| gpa.dupeSentinel(u8, p, 0) catch null else null;
     // Pending until the last close; this open's name is the one to go.
@@ -792,9 +795,17 @@ fn handOver(srv: *Server, n: *Node, o: *Open) void {
 /// An open's path that owns no memory: a pipe's, or one handed over.
 const no_path: [:0]u8 = @constCast(@as([:0]const u8, ""));
 
-/// Remove the directory entry at `path`: a directory, or a file or a
-/// symlink (to a directory too: rmdir(2) won't follow a final link).
-fn removeName(path: [:0]const u8, is_dir: bool) void {
+/// Names removed without the server lock held, which tests check is none.
+var removed_unlocked: usize = 0;
+
+/// Remove the directory entry at `path`, under the server lock: a
+/// directory, or a file or a symlink (to a directory too: rmdir(2) won't
+/// follow a final link).
+fn removeName(srv: *Server, path: [:0]const u8, is_dir: bool) void {
+    if (builtin.is_test and srv.mutex.tryLock()) {
+        srv.unlock();
+        removed_unlocked += 1;
+    }
     if (is_dir) vfs.rmdir(path) catch |e| switch (e) {
         error.NotDir => vfs.unlink(path) catch {},
         else => {},
@@ -1113,7 +1124,13 @@ fn entryInfo(ctx: *Ctx, o: *Open, name: []const u8) !?vfs.Info {
         if (isRoot(ctx.srv(), o)) return self;
         const root = try vfs.statPath(ctx.tree.root);
         if (self.dev == root.dev and self.ino == root.ino) return self;
-        return vfs.statAt(o.fd, "..") catch null;
+        // By its path, physical and beneath the root, not the kernel's
+        // `..`: the directory may have been moved out of the share.
+        const p = try openPath(ctx.srv(), gpa, o);
+        defer gpa.free(p);
+        const parent = try gpa.dupeSentinel(u8, vfs.dirname(p), 0);
+        defer gpa.free(parent);
+        return vfs.statPath(parent) catch null;
     }
     const z = try gpa.dupeSentinel(u8, name, 0);
     defer gpa.free(z);
@@ -1688,15 +1705,20 @@ fn renameTarget(gpa: Allocator, o: *Open, res: vfs.Resolved, new_rel: []const u8
     return .{ .ok = .{ .path = try gpa.dupeSentinel(u8, res.entry(), 0), .how = .replace } };
 }
 
-/// The status refusing a replacing rename onto `path` as it is now, or
-/// null: never a directory, nor a file that is open (its opens' paths
-/// would then name the renamed file). The caller holds the server lock,
-/// so nothing opens it before the rename.
-fn replaceRefusal(srv: *Server, path: [:0]const u8) !?u32 {
-    const i = vfs.statPath(path) catch |e| switch (e) {
-        error.NotFound => return null,
+/// The status refusing a replacing rename onto `path` (in the share at
+/// `root`) as it is now, or null: never a directory, nor a file that is
+/// open (its opens' paths would then name the renamed file), a symlink
+/// there judged by what it leads to in the share. The caller holds the
+/// server lock, so nothing opens it before the rename.
+fn replaceRefusal(srv: *Server, gpa: Allocator, root: []const u8, path: [:0]const u8) !?u32 {
+    const rel = relUnder(root, path) orelse return Status.access_denied;
+    const r = vfs.resolve(gpa, root, rel) catch |e| switch (e) {
+        // Gone, dangling, or a link out of the share: no open has it.
+        error.NotFound, error.PathNotFound, error.AccessDenied => return null,
         else => |x| return x,
     };
+    defer r.deinit(gpa);
+    const i = r.info orelse return null;
     if (i.isDir() or srv.nodes.contains(.{ .dev = i.dev, .ino = i.ino })) return Status.access_denied;
     return null;
 }
@@ -1722,13 +1744,13 @@ fn moveFile(ctx: *Ctx, o: *Open, old_path: [:0]const u8, target: RenameTarget, n
     defer moves.deinit();
     try moves.plan(srv, o.node.?, ctx.tree, old_path, target.path, new_rel);
     switch (target.how) {
-        .case_only => try renameCase(srv.io, gpa, old_path, target.path),
+        .case_only => try renameCase(srv.io, gpa, old_path, target.path, vfs.renameNew),
         .no_replace => vfs.renameNew(old_path, target.path) catch |e| switch (e) {
             error.Exists => return Status.object_name_collision,
             else => |x| return x,
         },
         .replace => {
-            if (try replaceRefusal(srv, target.path)) |s| return s;
+            if (try replaceRefusal(srv, gpa, ctx.tree.root, target.path)) |s| return s;
             try vfs.rename(old_path, target.path);
         },
     }
@@ -1847,22 +1869,23 @@ fn relUnder(root: []const u8, p: []const u8) ?[]const u8 {
 const case_rename_tries = 8;
 
 /// Renames `old` to `new`, which differ only in case, through a random
-/// temporary name beside them, never replacing anything there. Where both
+/// temporary name beside them, never replacing anything there, with
+/// `renameNew` (`vfs.renameNew`; tests make a step fail). Where both
 /// spellings reach the same file (a case-insensitive file system on
 /// Linux), rename(2) of one to the other succeeds without doing anything.
-fn renameCase(io: std.Io, gpa: Allocator, old: [:0]const u8, new: [:0]const u8) !void {
+fn renameCase(io: std.Io, gpa: Allocator, old: [:0]const u8, new: [:0]const u8, comptime renameNew: fn ([:0]const u8, [:0]const u8) vfs.Error!void) !void {
     var tries: usize = 0;
     while (true) : (tries += 1) {
         var r: [8]u8 = undefined;
         io.random(&r);
         const tmp = try std.fmt.allocPrintSentinel(gpa, "{s}/.zsmbd-rename-{x}", .{ vfs.dirname(new), std.mem.readInt(u64, &r, .little) }, 0);
         defer gpa.free(tmp);
-        vfs.renameNew(old, tmp) catch |e| switch (e) {
+        renameNew(old, tmp) catch |e| switch (e) {
             error.Exists => if (tries + 1 < case_rename_tries) continue else return e,
             else => return e,
         };
-        vfs.renameNew(tmp, new) catch |e| {
-            vfs.renameNew(tmp, old) catch {};
+        renameNew(tmp, new) catch |e| {
+            renameNew(tmp, old) catch {};
             return e;
         };
         return;
@@ -3534,4 +3557,99 @@ test "lock ranges past 2^64 - 1 are invalid" {
     try testing.expectEqual(Status.success, try f.lockRange(a.fid, max, 0, ex));
     try testing.expectEqual(Status.success, try f.lockRange(a.fid, max, 1, proto.LockFlags.unlock));
     try testing.expectEqual(Status.success, try f.lockRange(a.fid, 1, max, proto.LockFlags.shared | proto.LockFlags.fail_immediately));
+}
+
+test "a pending delete unlinks under the server lock" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    removed_unlocked = 0;
+    const a = try f.create("doomed.txt", rw | Access.delete, share_all, Disposition.create, CreateOptions.delete_on_close);
+    try testing.expectEqual(Status.success, try f.close(a.fid));
+    const b = try f.create("doomed.txt", rw | Access.delete, share_all, Disposition.create, 0);
+    try testing.expectEqual(Status.success, try f.setInfo(b.fid, FileInfo.disposition, &.{1}));
+    try testing.expectEqual(Status.success, try f.close(b.fid));
+    try testing.expect(!f.exists("doomed.txt"));
+    try testing.expectEqual(@as(usize, 0), removed_unlocked);
+}
+
+test "a case-only rename whose second step fails puts the name back" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const gpa = testing.allocator;
+    try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "Hal.txt", .data = "hal" });
+    const old = try std.fmt.allocPrintSentinel(gpa, "{s}/Hal.txt", .{f.tree.root}, 0);
+    defer gpa.free(old);
+    const new = try std.fmt.allocPrintSentinel(gpa, "{s}/HAL.txt", .{f.tree.root}, 0);
+    defer gpa.free(new);
+    const Failing = struct {
+        var calls: usize = 0;
+        /// `vfs.renameNew`, failing its second call: the step from the
+        /// temporary name to the new one.
+        fn renameNew(a: [:0]const u8, b: [:0]const u8) vfs.Error!void {
+            calls += 1;
+            if (calls == 2) return error.Io;
+            return vfs.renameNew(a, b);
+        }
+    };
+    try testing.expectError(error.Io, renameCase(testing.io, gpa, old, new, Failing.renameNew));
+    try testing.expectEqual(@as(usize, 3), Failing.calls);
+    // Only the old name is there, spelled as it was, and holds the file.
+    const fd = try vfs.openDir(f.tree.root);
+    defer vfs.closeFd(fd);
+    const names = try vfs.listDir(gpa, fd);
+    defer vfs.freeList(gpa, names);
+    try testing.expectEqual(@as(usize, 1), names.len);
+    try testing.expectEqualStrings("Hal.txt", names[0]);
+    var buf: [8]u8 = undefined;
+    try testing.expectEqualStrings("hal", try f.tmp.dir.readFile(testing.io, "Hal.txt", &buf));
+}
+
+test "a directory swapped for a symlink out of the share redirects no handle" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const io = testing.io;
+    var out = testing.tmpDir(.{});
+    defer out.cleanup();
+    try out.dir.writeFile(io, .{ .sub_path = "f.txt", .data = "secret" });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const out_path = buf[0..try out.dir.realPath(io, &buf)];
+
+    try f.tmp.dir.createDir(io, "a", .default_dir);
+    try f.tmp.dir.createDir(io, "a/sub", .default_dir);
+    const h = try f.create("a\\f.txt", rw | Access.delete, share_all, Disposition.create, 0);
+    try testing.expectEqual(Status.success, h.status);
+    const d = try f.create("a\\sub", Access.read_data, share_all, Disposition.open, CreateOptions.directory_file);
+    try testing.expectEqual(Status.success, d.status);
+    // A local user swaps a for a symlink to a directory outside the share
+    // holding a file of the same name.
+    try f.tmp.dir.rename("a", f.tmp.dir, "a.old", io);
+    try f.tmp.dir.symLink(io, out_path, "a", .{ .is_directory = true });
+
+    // Renaming the handle moves nothing outside, from or to.
+    try testing.expect(try f.rename(h.fid, "g.txt", false) != Status.success);
+    try testing.expect(try f.rename(h.fid, "a\\g.txt", false) != Status.success);
+    try testing.expect(!f.exists("g.txt"));
+    // A new open through it is refused.
+    try testing.expectEqual(Status.access_denied, (try f.create("a\\f.txt", Access.read_data, share_all, Disposition.open, 0)).status);
+    try testing.expectEqual(Status.access_denied, (try f.create("a\\new.txt", rw, share_all, Disposition.create, 0)).status);
+    // Listing the directory opened before shows no parent from outside.
+    var names: std.ArrayList([]u8) = .empty;
+    defer freeNames(&names);
+    try testing.expectEqual(Status.success, try f.list(d.fid, 0, "*", &names));
+    for (names.items) |n| try testing.expect(!std.mem.eql(u8, n, ".."));
+    try testing.expectEqual(Status.success, try f.close(d.fid));
+    // Its delete, on the last close, deletes nothing outside.
+    try testing.expectEqual(Status.success, try f.setInfo(h.fid, FileInfo.disposition, &.{1}));
+    try testing.expectEqual(Status.success, try f.close(h.fid));
+
+    var got: [16]u8 = undefined;
+    try testing.expectEqualStrings("secret", try out.dir.readFile(io, "f.txt", &got));
+    out.dir.access(io, "g.txt", .{}) catch |e| {
+        try testing.expectEqual(error.FileNotFound, e);
+        return;
+    };
+    return error.TestUnexpectedResult;
 }

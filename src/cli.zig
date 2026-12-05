@@ -18,6 +18,7 @@ pub const usage =
     \\
     \\  serve [--smb [ADDR:]PORT]    default: 0.0.0.0:445 (0.0.0.0:4450 as user)
     \\        [--share NAME:PATH[:OPTIONS[:TEXT]]]    ephemeral
+    \\        [--user NAME]          as root: run as NAME once its ports are bound
     \\  user list
     \\  user add LOGIN                 no password: can't sign in until one is set
     \\  user passwd LOGIN              prompts for the SMB password
@@ -47,6 +48,9 @@ pub const usage =
     \\the only users, in memory, unchangeable until serve exits.
     \\Ephemeral shares (--share, repeatable; OPTIONS are ro, rw, guest, and
     \\noguest) live in memory, can't change, and can't take a stored share's name.
+    \\serve --user NAME, started as root, binds its ports, then runs as NAME (with
+    \\NAME's groups) before handling any request, so NAME must be able to read the
+    \\--config and --users files; without --user, a root serve warns at start.
     \\Passwords are read from stdin, one per line, without echo at a terminal.
     \\A running serve is told of share, user, and setting changes, by the CLI and
     \\the web console, through a control socket beside its first file (FILE.sock);
@@ -433,6 +437,23 @@ pub fn defaultSmbPort(euid: std.c.uid_t) []const u8 {
     return if (euid == 0) "445" else "4450";
 }
 
+/// What to try after a failed SMB listen, if the error says.
+pub fn listenHint(e: anyerror, port: u16) []const u8 {
+    return switch (e) {
+        error.AccessDenied => if (port < 1024) " (ports below 1024 need root; try --smb 4450)" else "",
+        error.AddressUnavailable => " (no network interface has that address)",
+        error.AddressInUse => " (another server is using that port)",
+        else => "",
+    };
+}
+
+test "a failed listen's hint fits its error" {
+    try std.testing.expect(std.mem.indexOf(u8, listenHint(error.AccessDenied, 445), "root") != null);
+    try std.testing.expectEqualStrings("", listenHint(error.AccessDenied, 4450));
+    try std.testing.expect(std.mem.indexOf(u8, listenHint(error.AddressUnavailable, 4450), "interface") != null);
+    try std.testing.expect(std.mem.indexOf(u8, listenHint(error.AddressInUse, 445), "root") == null);
+}
+
 /// `[ADDR]:PORT` or `PORT`; a missing address is `default_host`.
 pub fn parseAddr(s: []const u8, default_host: []const u8) !Io.net.IpAddress {
     const colon = std.mem.lastIndexOfScalar(u8, s, ':');
@@ -503,6 +524,15 @@ test "usage for one command" {
     try std.testing.expect(std.mem.indexOf(u8, s, "hash [LOGIN]") != null);
     try std.testing.expect(std.mem.indexOf(u8, s, "share") == null);
     try std.testing.expect(Command.parse("share") == .share and Command.parse("shares") == null);
+    // serve's continuation lines, --user among them, stay with serve.
+    var sbuf: [2048]u8 = undefined;
+    var sw: Io.Writer = .fixed(&sbuf);
+    try printUsage(&sw, .serve);
+    try std.testing.expect(std.mem.indexOf(u8, sw.buffered(), "[--user NAME]") != null);
+    var ubuf: [2048]u8 = undefined;
+    var uw: Io.Writer = .fixed(&ubuf);
+    try printUsage(&uw, .user);
+    try std.testing.expect(std.mem.indexOf(u8, uw.buffered(), "--user NAME") == null);
 }
 
 test "extra arguments are usage errors" {
@@ -575,7 +605,9 @@ test "a change a running serve wouldn't read is refused; one it reads goes throu
         fn n(_: ?*anyopaque, _: []const u8) usize {
             return 0;
         }
-        fn settings(_: ?*anyopaque) void {}
+        fn settings(_: ?*anyopaque) usize {
+            return 0;
+        }
         fn kick(_: ?*anyopaque, _: u64) bool {
             return false;
         }
