@@ -94,6 +94,15 @@ pub fn runTool(arena: Allocator, io: Io, argv: []const []const u8, input: ?[]con
     return .{ .term = term, .stdout = try mr.toOwnedSlice(0), .stderr = try mr.toOwnedSlice(1) };
 }
 
+/// Runs ARGV for STEP (no input); if it can't be run (missing, or its
+/// output unreadable), STEP fails, saying why, and the run goes on.
+pub fn runStepTool(e: *Env, step: []const u8, argv: []const []const u8) ?Ran {
+    return runTool(e.arena, e.io, argv, null) catch |err| {
+        e.report.fail(step, "can't run {s}: {s}", .{ argv[0], @errorName(err) });
+        return null;
+    };
+}
+
 /// A tool's exit and the last lines of its output, for a FAIL line.
 pub fn fmtRan(r: Ran) std.fmt.Alt(Ran, formatRan) {
     return .{ .data = r };
@@ -148,6 +157,27 @@ pub fn checkCopy(e: *Env, step: []const u8, src_path: []const u8, root: Io.Dir, 
     if (why) |w| return e.report.fail(step, "{s}", .{w});
     root.deleteTree(e.io, dst) catch |err| return e.report.fail(step, "rm -r {s}: {s}", .{ dst, @errorName(err) });
     e.report.pass(step, "");
+}
+
+test "a tool that can't start is a FAIL line, and the run goes on" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    var buf: [256]u8 = undefined;
+    var w: Io.Writer = .fixed(&buf);
+    var r: Report = .{ .out = &w };
+    var env: Env = .{
+        .gpa = std.testing.allocator,
+        .arena = arena_state.allocator(),
+        .io = std.testing.io,
+        .environ = undefined,
+        .report = &r,
+        .options = .{ .host = "hal" },
+        .password = "",
+        .runSteps = undefined,
+    };
+    try std.testing.expect(runStepTool(&env, "rsync", &.{"zsmbw-no-such-tool"}) == null);
+    try std.testing.expectEqual(@as(usize, 1), r.failed);
+    try std.testing.expectStringStartsWith(w.buffered(), "FAIL rsync: can't run zsmbw-no-such-tool: ");
 }
 
 fn compareAt(e: *Env, src_path: []const u8, root: Io.Dir, dst: []const u8) !?[]const u8 {

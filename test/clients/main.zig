@@ -133,7 +133,7 @@ pub fn main(init: std.process.Init) !void {
         .run => blk: {
             if (args.len != 4) usageExit("run takes two directories");
             var r = try startReport(init.io);
-            try runSteps(init.gpa, init.io, args[2], args[3], &r.report);
+            runSteps(init.gpa, init.io, args[2], args[3], &r.report) catch |e| r.report.fail("run", "stopped: {s}", .{@errorName(e)});
             r.report.summary();
             break :blk r.report.status();
         },
@@ -164,18 +164,19 @@ fn clientCommand(init: std.process.Init, args: []const []const u8) !u8 {
         else => usageExit("client runs on macOS and Windows; elsewhere, mount the shares and use run"),
     };
     if (args.len == 0) usageExit("client needs a HOST");
+    const arena = init.arena.allocator();
     var o: client.Options = .{ .host = args[0] };
     var i: usize = 1;
     while (i < args.len) : (i += 2) {
-        if (i + 1 >= args.len) usageExit(args[i]);
+        const flag = std.meta.stringToEnum(Flag, args[i]) orelse
+            usageExit(std.fmt.allocPrint(arena, "unknown option {s}", .{args[i]}) catch "unknown option");
+        if (i + 1 >= args.len) usageExit(std.fmt.allocPrint(arena, "{s} needs a value", .{args[i]}) catch "an option needs a value");
         const value = args[i + 1];
-        if (std.mem.eql(u8, args[i], "--expect")) {
-            o.expect = std.meta.stringToEnum(client.Expect, value) orelse usageExit("--expect is signed or encrypted");
-        } else if (std.mem.eql(u8, args[i], "--user")) {
-            o.user = value;
-        } else if (std.mem.eql(u8, args[i], "--port")) {
-            o.port = std.fmt.parseInt(u16, value, 10) catch usageExit("bad --port");
-        } else usageExit(args[i]);
+        switch (flag) {
+            .@"--expect" => o.expect = std.meta.stringToEnum(client.Expect, value) orelse usageExit("--expect is signed or encrypted"),
+            .@"--user" => o.user = value,
+            .@"--port" => o.port = std.fmt.parseInt(u16, value, 10) catch usageExit("bad --port"),
+        }
     }
     const password = client.readPassword(init.gpa, init.io, os) catch |e| {
         std.debug.print("zsmbw: reading the password from stdin: {s}\n", .{@errorName(e)});
@@ -198,9 +199,19 @@ fn clientCommand(init: std.process.Init, args: []const []const u8) !u8 {
         .password = password,
         .runSteps = runSteps,
     };
-    try os.client(&env);
+    runClient(os, &env);
     r.report.summary();
     return r.report.status();
+}
+
+/// `client`'s options, each taking a value.
+const Flag = enum { @"--expect", @"--user", @"--port" };
+
+/// Runs OS's client; an error it couldn't report as a step's FAIL (out
+/// of memory, an unreadable directory) ends it as a FAIL of `client`, so
+/// the summary still follows.
+fn runClient(comptime os: type, env: *client.Env) void {
+    os.client(env) catch |err| env.report.fail("client", "stopped: {s}", .{@errorName(err)});
 }
 
 // ------------------------------------------------------------------- seed
@@ -263,7 +274,6 @@ fn seed(gpa: Allocator, io: Io, rw_path: []const u8, ro_path: []const u8) !u8 {
     return 0;
 }
 
-// -------------------------------------------------------------------- run
 // -------------------------------------------------------------------- run
 
 /// Runs every step against the two roots, reporting each; a root that
@@ -381,7 +391,34 @@ fn formatList(names: []const []const u8, w: *Io.Writer) Io.Writer.Error!void {
     for (names, 0..) |n, i| try w.print("{s}{f}", .{ if (i == 0) "" else " ", std.zig.fmtString(n) });
 }
 
+const Env = client.Env;
+
+test "an error from client is a FAIL line" {
+    const Failing = struct {
+        fn client(_: *Env) !void {
+            return error.FileNotFound;
+        }
+    };
+    var buf: [256]u8 = undefined;
+    var w: Io.Writer = .fixed(&buf);
+    var r: Report = .{ .out = &w };
+    var env: client.Env = .{
+        .gpa = std.testing.allocator,
+        .arena = std.testing.allocator,
+        .io = std.testing.io,
+        .environ = undefined,
+        .report = &r,
+        .options = .{ .host = "hal" },
+        .password = "",
+        .runSteps = runSteps,
+    };
+    runClient(Failing, &env);
+    try std.testing.expectEqual(@as(u8, 1), r.status());
+    try std.testing.expectEqualStrings("FAIL client: stopped: FileNotFound\n", w.buffered());
+}
+
 test {
+    _ = client;
     _ = fixture;
     _ = macos;
     _ = windows;

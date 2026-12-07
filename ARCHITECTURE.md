@@ -217,8 +217,11 @@ store ──► shared
   never the [store.zig](src/store/store.zig) facade that imports them.
 
 [test/layering/layering.zig](test/layering/layering.zig), run by `zig
-build test`, scans the `@import`s under [src/](src/) against these
-arrows ([serve.zig](src/serve.zig), [runas.zig](src/runas.zig),
+build test`, checks the `@import`s under [src/](src/) against these
+arrows, found by Zig's own tokenizer (so comments and strings don't
+count) with each path's escapes decoded; a named module other than
+`std`, `builtin`, and `build_options` fails it, since a module added in
+[build.zig](build.zig) would hide what it reaches ([serve.zig](src/serve.zig), [runas.zig](src/runas.zig),
 [shutdown.zig](src/shutdown.zig), and [cli.zig](src/cli.zig) count as
 `cli`; [smbd.zig](src/smbd.zig) and
 [smbd_c.zig](src/smbd_c.zig) as `smbd`).
@@ -1726,7 +1729,8 @@ cover and why.
   weekly (stopped after 5 hours, inside the job limit), keeping crashing
   inputs as artifacts.
 - **Type checks.** `zig build check -Dtarget=…` reuses the real build
-  steps without linking, so Linux-only paths are verified from a Mac.
+  steps, compiling and linking without running or installing, so
+  Linux-only paths are verified from a Mac.
 - **`zsmbt`** ([test/torture](test/torture/README.md)) speaks SMB 3.1.1
   with its own encoders, sharing only [smb/proto.zig](src/smb/proto.zig)
   and [shared/crypto.zig](src/shared/crypto.zig), so it can't share the
@@ -1744,11 +1748,19 @@ cover and why.
 - **CI** ([.github/workflows/ci.yml](.github/workflows/ci.yml)) builds and
   tests on Fedora and Alpine (x86_64 and aarch64) and macOS, and runs
   `zsmbt` on every job. [.github/zig.sh](.github/zig.sh) downloads Zig
-  pinned by SHA-256 on every runner, macOS included. No checkout keeps
+  pinned by SHA-256 on every runner, macOS included, comparing the hash
+  itself (macOS's `sha256sum -c` passes a malformed line) after checking
+  the pin is 64 lowercase hex digits. Every container image, in test,
+  fuzz, and release jobs alike, is pinned by digest. No checkout keeps
   the token (`persist-credentials: false`). A branch push that changes only
   documentation (`**.md`, `docs/**`) builds nothing; tags and pull
   requests always build.
-- **Releases.** A `vX.Y.Z` tag that passes those jobs is built
+- **Releases.** A `vX.Y.Z` tag is first checked by a job of its own:
+  its commit must be on `main` (an ancestor of `refs/remotes/origin/main`,
+  named in full so a tag called `origin/main` can't stand in for it), it
+  must name [build.zig.zon](build.zig.zon)'s version, and
+  [CHANGELOG.md](CHANGELOG.md) must have its section; so a bad tag
+  builds and attests nothing. A tag that passes those jobs is built
   (ReleaseSafe) on native runners: Fedora for x86_64 and aarch64 glibc,
   Alpine for musl, and Apple silicon and Intel macOS, plus x86_64
   `-compat` builds (glibc and musl) for the baseline `x86_64` CPU: 16
@@ -1761,11 +1773,12 @@ cover and why.
   built: `zsmbd --version`, and [test/c/smoke.c](test/c/smoke.c) built by
   the system C compiler against the packaged `libsmbd.a` (`zig cc` can't
   link the glibc-2.34 archive; `gcc` links it, static and shared). The
-  release job checks the tag against [build.zig.zon](build.zig.zon),
-  fails unless the tag's commit is on `main` (an ancestor of
-  `refs/remotes/origin/main`, named in full so a tag called `origin/main`
-  can't stand in for it), attests provenance (`gh attestation verify FILE --repo
-  idiomatic/zsmbd`), and publishes with `SHA256SUMS` and the version's
+  release job downloads each dist job's artifact into a directory of its
+  own and refuses any but the eight expected artifacts, each holding
+  exactly its two archives (16 regular files), so nothing else is
+  attested or published; then it attests each archive's provenance
+  (`gh attestation verify FILE --repo idiomatic/zsmbd`) and publishes
+  them with `SHA256SUMS` (not itself attested) and the version's
   [CHANGELOG.md](CHANGELOG.md) section.
 - **Floors.** glibc builds target 2.34 (RHEL 9, Ubuntu 22.04, Debian 12,
   and later; checked on all three), musl builds the native target, and macOS
@@ -1793,7 +1806,7 @@ libsmbd, are in [DEVELOPMENT.md](DEVELOPMENT.md).
 
 | Check | Result |
 |---|---|
-| Unit tests | 247, passing on macOS: zsmbd's 88, libsmbd's 144, `zsmbt`'s 6, `zsmbw`'s 7, and the layering test's 2, plus the C test. On Linux (Fedora, aarch64), as root and as a non-root user, all pass. Every parser fuzzed. |
+| Unit tests | 251, passing on macOS: zsmbd's 88, libsmbd's 144, `zsmbt`'s 6, `zsmbw`'s 11, and the layering test's 2, plus the C test. On Linux (Fedora, aarch64), as root and as a non-root user, all pass. Every parser fuzzed. |
 | C interface | [smoke.c](test/c/smoke.c) passes against the static library, and once by hand against the shared one; the header compiles as C99 and C++17. Not checked: x86_64 builds (standard and `-compat`) on a Mac, where the smoke test fails under Rosetta; they need real x86_64 (CI). |
 | `zsmbt` | 169 tests, passing on macOS, Fedora, and Alpine (aarch64). |
 | Linux interop | [run.sh](test/interop/run.sh): 46 tests, passing on Fedora (aarch64, locally, with hardware-AES build flags) and in CI on Fedora and Alpine; a Debug build without hardware AES, under heavy host load, times out on big transfers. |

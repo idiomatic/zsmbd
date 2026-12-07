@@ -11,7 +11,7 @@ sh test/interop/run.sh            # or: ... PATH/TO/zsmbd
 ```
 
 It needs `smbclient`, `cifs-utils`, `rsync`, `git`, `diff`, `flock`,
-`setpriv` (util-linux), `curl`, a `nobody` user, and optionally `python3` (the `fcntl` lock test). The server keeps
+`setpriv` (util-linux), `timeout` (coreutils), `curl`, a `nobody` user, and optionally `python3` (the `fcntl` lock test). The server keeps
 its config and users files in a temporary directory.
 
 | Group | Client | Covers |
@@ -27,6 +27,12 @@ its config and users files in a temporary directory.
 46 tests in all (with the kernel group). Each server start waits for
 `serve`'s own control-socket line in its log, and the console is started
 as the `zsmbd` process itself, so its stop can be checked.
+
+Nothing waits forever: a test expecting a refusal runs its command under
+`timeout 30` (coreutils; a timeout, status 124, fails the test), and a
+stop that hasn't ended 30 s after SIGTERM is killed (SIGKILL) and fails.
+"No capability is left" means `CapEff` and `CapPrm` are both 0 in every
+thread.
 
 Kernel tests need root, the host's `cifs` module, and a privileged
 container (`--privileged`, or `--cap-add ALL` for Apple's `container`).

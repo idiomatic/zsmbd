@@ -63,6 +63,11 @@ x86_64 CPU with software crypto, so signing and encryption are slow. aarch64
 Linux archives need the Crypto Extension (not the Raspberry Pi 4, for
 one); on other CPUs, build from source.
 
+Each archive has signed build provenance; check it with
+`gh attestation verify ARCHIVE --repo idiomatic/zsmbd`. `SHA256SUMS`
+itself isn't attested, so it shows an archive is intact, not where it
+was built.
+
 ## Build
 
 Requires [Zig](https://ziglang.org/) 0.17.0 or later; zsmbd uses no

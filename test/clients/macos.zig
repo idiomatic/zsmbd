@@ -42,15 +42,23 @@ const statfs = @extern(*const fn ([*:0]const u8, *Statfs) callconv(.c) c_int, .{
     .name = if (builtin.cpu.arch == .x86_64) "statfs$INODE64" else "statfs",
 });
 
-/// "ENAME" for the errno of a failed call.
-fn errnoName(rc: anytype) []const u8 {
-    const e = c_.errno(rc);
-    if (e == .OPNOTSUPP) return "ENOTSUP";
-    return std.enums.tagName(c_.E, e) orelse "an unknown errno";
+/// The errno of a failed call, printed as its name ("ENOTSUP").
+fn errnoOf(rc: anytype) Errno {
+    return .{ .e = c_.errno(rc) };
 }
 
+const Errno = struct {
+    e: c_.E,
+    pub fn format(self: Errno, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        // macOS's ENOTSUP is std's OPNOTSUPP.
+        if (self.e == .OPNOTSUPP) return w.writeAll("ENOTSUP");
+        if (std.enums.tagName(c_.E, self.e)) |name| return w.print("E{s}", .{name});
+        try w.print("errno {d}", .{@backingInt(self.e)});
+    }
+};
+
 fn failCall(c: *Ctx, call: []const u8, rc: anytype) error{Failed} {
-    return c.fail("{s}: E{s}", .{ call, errnoName(rc) });
+    return c.fail("{s}: {f}", .{ call, errnoOf(rc) });
 }
 
 pub fn copy(c: *Ctx, from: [:0]const u8, to: [:0]const u8) Error![]const u8 {
@@ -99,7 +107,7 @@ pub fn flock(c: *Ctx) Error!void {
         const b = try open(c, "lk");
         defer b.close(c.io);
         const rc_b = c_.flock(b.handle, ex_nb);
-        const same = if (rc_b == 0) "granted" else if (c_.errno(rc_b) == .AGAIN) "EWOULDBLOCK" else errnoName(rc_b);
+        const same = if (rc_b == 0) "granted" else if (c_.errno(rc_b) == .AGAIN) "EWOULDBLOCK" else try std.fmt.allocPrint(c.arena, "{f}", .{errnoOf(rc_b)});
         if (rc_b == 0) _ = c_.flock(b.handle, c_.LOCK.UN);
         const rc_u = c_.flock(a.handle, c_.LOCK.UN);
         if (rc_u != 0) return failCall(c, "flock(LOCK_UN)", rc_u);
@@ -128,7 +136,7 @@ pub fn flockProbe(io: Io, path: []const u8) u8 {
     const rc = c_.flock(f.handle, c_.LOCK.EX | c_.LOCK.NB);
     if (rc == 0) return probe_granted;
     if (c_.errno(rc) == .AGAIN) return probe_refused;
-    std.debug.print("zsmbw flock-probe: flock: E{s}\n", .{errnoName(rc)});
+    std.debug.print("zsmbw flock-probe: flock: {f}\n", .{errnoOf(rc)});
     return 1;
 }
 
@@ -138,17 +146,17 @@ fn xattrRoundTrip(c: *Ctx, sub: []const u8, name: [:0]const u8, value: []const u
     try c.create(c.dir, sub, "x\n");
     const path = try c.stepPath(sub);
     const set = setxattr(path, name, value.ptr, value.len, 0, 0);
-    if (set != 0) return c.fail("setxattr {s}: E{s}", .{ name, errnoName(set) });
+    if (set != 0) return c.fail("setxattr {s}: {f}", .{ name, errnoOf(set) });
     var buf: [256]u8 = undefined;
     const n = getxattr(path, name, &buf, buf.len, 0, 0);
-    if (n < 0) return c.fail("getxattr {s}: E{s}", .{ name, errnoName(n) });
+    if (n < 0) return c.fail("getxattr {s}: {f}", .{ name, errnoOf(n) });
     if (!std.mem.eql(u8, buf[0..@intCast(n)], value))
         return c.fail("getxattr {s}: {f}, not {f}", .{ name, std.zig.fmtString(buf[0..@intCast(n)]), std.zig.fmtString(value) });
     const rm = removexattr(path, name, 0);
-    if (rm != 0) return c.fail("removexattr {s}: E{s}", .{ name, errnoName(rm) });
+    if (rm != 0) return c.fail("removexattr {s}: {f}", .{ name, errnoOf(rm) });
     const gone = getxattr(path, name, null, 0, 0, 0);
     if (gone >= 0) return c.fail("getxattr {s} after removexattr: still there", .{name});
-    if (c_.errno(gone) != .NOATTR) return c.fail("getxattr {s} after removexattr: E{s}, not ENOATTR", .{ name, errnoName(gone) });
+    if (c_.errno(gone) != .NOATTR) return c.fail("getxattr {s} after removexattr: {f}, not ENOATTR", .{ name, errnoOf(gone) });
     try c.delete(c.dir, sub);
 }
 
@@ -268,15 +276,17 @@ pub fn client(e: *cl.Env) !void {
         if (try trees.make(e.io, e.arena, tree)) |why| return r.fail("setup", "{s}", .{why});
     }
     const rsync_dst = try std.fmt.allocPrint(e.arena, "{s}/zsmbw-rsync/", .{m.pub_dir});
-    const rsync = try cl.runTool(e.arena, e.io, &.{ "rsync", "-a", try std.fmt.allocPrint(e.arena, "{s}/", .{tree_dir}), rsync_dst }, null);
-    if (rsync.ok()) cl.checkCopy(e, "rsync", tree_dir, pub_root, "zsmbw-rsync") else {
-        pub_root.deleteTree(e.io, "zsmbw-rsync") catch {};
-        r.fail("rsync", "rsync -a: {f}", .{cl.fmtRan(rsync)});
+    if (cl.runStepTool(e, "rsync", &.{ "rsync", "-a", try std.fmt.allocPrint(e.arena, "{s}/", .{tree_dir}), rsync_dst })) |rsync| {
+        if (rsync.ok()) cl.checkCopy(e, "rsync", tree_dir, pub_root, "zsmbw-rsync") else {
+            pub_root.deleteTree(e.io, "zsmbw-rsync") catch {};
+            r.fail("rsync", "rsync -a: {f}", .{cl.fmtRan(rsync)});
+        }
     }
-    const ditto = try cl.runTool(e.arena, e.io, &.{ "ditto", tree_dir, try std.fs.path.join(e.arena, &.{ m.pub_dir, "zsmbw-ditto" }) }, null);
-    if (ditto.ok()) cl.checkCopy(e, "ditto", tree_dir, pub_root, "zsmbw-ditto") else {
-        pub_root.deleteTree(e.io, "zsmbw-ditto") catch {};
-        r.fail("ditto", "ditto: {f}", .{cl.fmtRan(ditto)});
+    if (cl.runStepTool(e, "ditto", &.{ "ditto", tree_dir, try std.fs.path.join(e.arena, &.{ m.pub_dir, "zsmbw-ditto" }) })) |ditto| {
+        if (ditto.ok()) cl.checkCopy(e, "ditto", tree_dir, pub_root, "zsmbw-ditto") else {
+            pub_root.deleteTree(e.io, "zsmbw-ditto") catch {};
+            r.fail("ditto", "ditto: {f}", .{cl.fmtRan(ditto)});
+        }
     }
     try cpClone(e, m.pub_dir, pub_root);
 
@@ -287,8 +297,13 @@ pub fn client(e: *cl.Env) !void {
 /// other way in (a limit: test-only passwords).
 fn mount(e: *cl.Env, share: []const u8, dir: []const u8) !bool {
     const o = e.options;
-    var url: std.ArrayList(u8) = .empty;
-    defer std.crypto.secureZero(u8, url.items);
+    // Room for the longest encoding first: growing would leave copies of
+    // the password behind.
+    const tail_max = "@:65535/".len + o.host.len + share.len;
+    var url: std.ArrayList(u8) = try .initCapacity(e.arena, "//:".len + 3 * (o.user.len + e.password.len) + tail_max);
+    const room = url.capacity;
+    defer std.crypto.secureZero(u8, url.allocatedSlice());
+    defer std.debug.assert(url.capacity == room);
     try url.appendSlice(e.arena, "//");
     try percentEncode(&url, e.arena, o.user);
     try url.append(e.arena, ':');
@@ -385,18 +400,24 @@ fn cpClone(e: *cl.Env, pub_dir: []const u8, pub_root: Dir) !void {
     const r = e.report;
     const name = "zsmbw-cp-c.txt";
     defer pub_root.deleteFile(e.io, name) catch {};
-    const ran = try cl.runTool(e.arena, e.io, &.{
+    const ran = cl.runStepTool(e, "cp-c", &.{
         "cp",
         "-c",
         try std.fs.path.join(e.arena, &.{ pub_dir, "f1.txt" }),
         try std.fs.path.join(e.arena, &.{ pub_dir, name }),
-    }, null);
+    }) orelse return;
     if (!ran.ok()) return r.fail("cp-c", "cp -c: {f}", .{cl.fmtRan(ran)});
     const got = pub_root.readFileAlloc(e.io, name, e.arena, .limited(64)) catch |err|
         return r.fail("cp-c", "read {s}: {s}", .{ name, @errorName(err) });
     if (!std.mem.eql(u8, got, "file 1\n")) return r.fail("cp-c", "{s} holds {f}", .{ name, std.zig.fmtString(got) });
     pub_root.deleteFile(e.io, name) catch |err| return r.fail("cp-c", "delete {s}: {s}", .{ name, @errorName(err) });
     r.pass("cp-c", "");
+}
+
+test "errno names print once prefixed" {
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("copyfile: ENOTSUP", try std.fmt.bufPrint(&buf, "copyfile: {f}", .{Errno{ .e = .OPNOTSUPP }}));
+    try std.testing.expectEqualStrings("flock: EAGAIN", try std.fmt.bufPrint(&buf, "flock: {f}", .{Errno{ .e = .AGAIN }}));
 }
 
 test "URL user parts are percent-encoded" {

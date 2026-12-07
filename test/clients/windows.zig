@@ -130,6 +130,12 @@ pub fn readonlyAttr(c: *Ctx) Error!void {
     try c.create(c.dir, "ro.txt", "keep\n");
     const path = try wide(c, "ro.txt");
     if (SetFileAttributesW(path, FILE_ATTRIBUTE_READONLY) == 0) return failCall(c, "SetFileAttributesW READONLY", "ro.txt");
+    // On a failure, cleared here, so the runner can remove the step's
+    // files (zsmbd honors the attribute on delete).
+    var cleared = false;
+    defer if (!cleared) {
+        _ = SetFileAttributesW(path, FILE_ATTRIBUTE_NORMAL);
+    };
     const attrs = GetFileAttributesW(path);
     if (attrs == INVALID_FILE_ATTRIBUTES) return failCall(c, "GetFileAttributesW", "ro.txt");
     if (attrs & FILE_ATTRIBUTE_READONLY == 0) return c.fail("GetFileAttributesW ro.txt: 0x{x}, not read-only", .{attrs});
@@ -145,6 +151,7 @@ pub fn readonlyAttr(c: *Ctx) Error!void {
     try c.expectContent(c.dir, "ro.txt", "keep\n");
 
     if (SetFileAttributesW(path, FILE_ATTRIBUTE_NORMAL) == 0) return failCall(c, "SetFileAttributesW NORMAL", "ro.txt");
+    cleared = true;
     if (DeleteFileW(path) == 0) return failCall(c, "DeleteFileW", "ro.txt");
 }
 
@@ -223,6 +230,7 @@ const Io = std.Io;
 const Dir = Io.Dir;
 const cl = @import("client.zig");
 const trees = @import("trees.zig");
+const Report = @import("report.zig").Report;
 
 extern "kernel32" fn GetConsoleMode(h: HANDLE, mode: *u32) callconv(.winapi) BOOL;
 extern "kernel32" fn SetConsoleMode(h: HANDLE, mode: u32) callconv(.winapi) BOOL;
@@ -243,19 +251,51 @@ pub fn restoreStdin(f: Io.File, mode: Saved) void {
     _ = SetConsoleMode(f.handle, mode);
 }
 
-/// S as a single-quoted PowerShell string: each quote character
-/// (', and its typographic forms, which PowerShell also reads as quotes)
-/// doubled.
-fn quoted(out: *std.ArrayList(u8), arena: std.mem.Allocator, s: []const u8) !void {
-    try out.append(arena, '\'');
-    var it = (std.unicode.Utf8View.init(s) catch return error.InvalidUtf8).iterator();
-    while (it.nextCodepointSlice()) |cp| {
-        const q = std.mem.eql(u8, cp, "'") or std.mem.eql(u8, cp, "\u{2018}") or
-            std.mem.eql(u8, cp, "\u{2019}") or std.mem.eql(u8, cp, "\u{201a}") or std.mem.eql(u8, cp, "\u{201b}");
-        try out.appendSlice(arena, cp);
-        if (q) try out.appendSlice(arena, cp);
+/// `$NAME = ` a value decoded from Base64 as UTF-8: the host, user, and
+/// password reach the script this way, so it is ASCII whatever they hold
+/// (PowerShell reads its stdin in the console's code page, which would
+/// garble other bytes) and they need no quoting.
+const decode_head = " = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('";
+const decode_tail = "'))\n";
+const base64 = std.base64.standard.Encoder;
+
+fn decodedLen(name: []const u8, value: []const u8) usize {
+    return 1 + name.len + decode_head.len + base64.calcSize(value.len) + decode_tail.len;
+}
+
+/// Appends `$NAME = ...` decoding VALUE; OUT has room (decodedLen).
+fn appendDecoded(out: *std.ArrayList(u8), name: []const u8, value: []const u8) void {
+    out.appendAssumeCapacity('$');
+    out.appendSliceAssumeCapacity(name);
+    out.appendSliceAssumeCapacity(decode_head);
+    _ = base64.encode(out.addManyAsSliceAssumeCapacity(base64.calcSize(value.len)), value);
+    out.appendSliceAssumeCapacity(decode_tail);
+}
+
+/// The script that maps SHARES and lists their connections, one statement
+/// per line, as `-Command -` reads them; ASCII only. It holds the
+/// password, so it is made in one allocation of its final size (growing
+/// would leave copies behind), which the caller wipes.
+fn mapScript(arena: std.mem.Allocator, shares: []const Share, o: cl.Options, password: []const u8) ![]u8 {
+    // Everything after the values, which holds no secret.
+    var rest: std.ArrayList(u8) = .empty;
+    for (shares) |s| {
+        try rest.print(arena, "try {{ $null = New-SmbMapping -LocalPath '{s}' -RemotePath ('\\\\' + $h + '\\{s}') -UserName $u -Password $pw -Persistent $false", .{ &s.drive, s.name });
+        if (o.port != 445) try rest.print(arena, " -TcpPort {d}", .{o.port});
+        try rest.print(arena, "; 'MAP {s} OK'" ++ catch_tail, .{ &s.drive, try std.fmt.allocPrint(arena, "MAP {s}", .{&s.drive}) });
     }
-    try out.append(arena, '\'');
+    try rest.print(arena, "Remove-Variable pw\ntry {{ Get-SmbConnection -ServerName $h | ForEach-Object {{ 'CONN ' + $_.ShareName + ' ' + $_.Dialect + ' ' + $_.Signed + ' ' + $_.Encrypted }}" ++ catch_tail, .{"CONNERR"});
+
+    const head = "$ErrorActionPreference = 'Stop'\n";
+    const len = head.len + decodedLen("h", o.host) + decodedLen("u", o.user) + decodedLen("pw", password) + rest.items.len;
+    var script: std.ArrayList(u8) = try .initCapacity(arena, len);
+    script.appendSliceAssumeCapacity(head);
+    appendDecoded(&script, "h", o.host);
+    appendDecoded(&script, "u", o.user);
+    appendDecoded(&script, "pw", password);
+    script.appendSliceAssumeCapacity(rest.items);
+    std.debug.assert(script.items.len == len);
+    return script.items;
 }
 
 /// Runs SCRIPT in Windows PowerShell, given on stdin (so nothing in it,
@@ -276,7 +316,7 @@ pub fn client(e: *cl.Env) !void {
     const r = e.report;
     var shares = [_]Share{ .{ .name = "pub", .drive = undefined }, .{ .name = "ro", .drive = undefined } };
     {
-        // Free letters from Z: down, past A: to C:.
+        // Free letters from Z: down to D:.
         const used = GetLogicalDrives();
         var next: u8 = 'Z';
         for (&shares) |*s| {
@@ -287,28 +327,13 @@ pub fn client(e: *cl.Env) !void {
         }
     }
 
-    const o = e.options;
-    var script: std.ArrayList(u8) = .empty;
-    defer std.crypto.secureZero(u8, script.items);
-    try script.appendSlice(e.arena, "$ErrorActionPreference = 'Stop'\n$pw = ");
-    try quoted(&script, e.arena, e.password);
-    try script.append(e.arena, '\n');
-    for (shares) |s| {
-        try script.appendSlice(e.arena, "try { $null = New-SmbMapping -LocalPath ");
-        try quoted(&script, e.arena, &s.drive);
-        try script.appendSlice(e.arena, " -RemotePath ");
-        try quoted(&script, e.arena, try std.fmt.allocPrint(e.arena, "\\\\{s}\\{s}", .{ o.host, s.name }));
-        try script.appendSlice(e.arena, " -UserName ");
-        try quoted(&script, e.arena, o.user);
-        try script.appendSlice(e.arena, " -Password $pw -Persistent $false");
-        if (o.port != 445) try script.print(e.arena, " -TcpPort {d}", .{o.port});
-        try script.print(e.arena, "; 'MAP {s} OK'" ++ catch_tail, .{ &s.drive, try std.fmt.allocPrint(e.arena, "MAP {s}", .{&s.drive}) });
-    }
-    try script.appendSlice(e.arena, "Remove-Variable pw\ntry { Get-SmbConnection -ServerName ");
-    try quoted(&script, e.arena, o.host);
-    try script.print(e.arena, " | ForEach-Object {{ 'CONN ' + $_.ShareName + ' ' + $_.Dialect + ' ' + $_.Signed + ' ' + $_.Encrypted }}" ++ catch_tail, .{"CONNERR"});
-
-    const ran = try powershell(e, script.items);
+    const script = try mapScript(e.arena, &shares, e.options, e.password);
+    const ran_or_err = powershell(e, script);
+    std.crypto.secureZero(u8, script);
+    const ran = ran_or_err catch |err| {
+        for (shares) |s| r.fail(try std.fmt.allocPrint(e.arena, "map-{s}", .{s.name}), "can't run powershell: {s}", .{@errorName(err)});
+        return;
+    };
     defer unmap(e, &shares);
     var conns: std.ArrayList([]const u8) = .empty;
     var conn_err: ?[]const u8 = null;
@@ -333,7 +358,7 @@ pub fn client(e: *cl.Env) !void {
         r.fail(try std.fmt.allocPrint(e.arena, "map-{s}", .{s.name}), "powershell: {f}", .{cl.fmtRan(ran)});
     }
     if (!shares[0].mapped or !shares[1].mapped) return;
-    checkConnections(e, conns.items, conn_err);
+    checkConnections(r, e.options.expect, conns.items, conn_err);
 
     const rw_root = try std.fmt.allocPrint(e.arena, "{s}\\", .{&shares[0].drive});
     const ro_root = try std.fmt.allocPrint(e.arena, "{s}\\", .{&shares[1].drive});
@@ -341,36 +366,40 @@ pub fn client(e: *cl.Env) !void {
     try e.runSteps(e.gpa, e.io, rw_root, ro_root, r);
 }
 
-/// Get-SmbConnection's rows for pub and ro (`SHARE DIALECT SIGNED
-/// ENCRYPTED`): dialect 3.1.1, and Signed or Encrypted True.
-fn checkConnections(e: *cl.Env, rows: []const []const u8, err: ?[]const u8) void {
-    const r = e.report;
-    const expect = @tagName(e.options.expect);
+/// Get-SmbConnection's rows (`SHARE DIALECT SIGNED ENCRYPTED`): one for
+/// each of pub and ro, each with dialect 3.1.1, and Signed or Encrypted
+/// True.
+fn checkConnections(r: *Report, expect_kind: cl.Expect, rows: []const []const u8, err: ?[]const u8) void {
+    const expect = @tagName(expect_kind);
     if (err) |why| {
         r.fail("dialect", "Get-SmbConnection: {s}", .{why});
         return r.fail(expect, "Get-SmbConnection: {s}", .{why});
     }
+    const names = [_][]const u8{ "pub", "ro" };
+    var seen: [names.len]bool = @splat(false);
     var dialect_bad: ?[]const u8 = null;
     var expect_bad: ?[]const u8 = null;
-    var count: usize = 0;
     for (rows) |row| {
         var it = std.mem.tokenizeScalar(u8, row, ' ');
         const share = it.next() orelse continue;
-        if (!std.ascii.eqlIgnoreCase(share, "pub") and !std.ascii.eqlIgnoreCase(share, "ro")) continue;
-        count += 1;
+        const i = for (names, 0..) |n, i| {
+            if (std.ascii.eqlIgnoreCase(share, n)) break i;
+        } else continue;
+        seen[i] = true;
         const dialect = it.next() orelse "";
         const signed = it.next() orelse "";
         const encrypted = it.next() orelse "";
         if (!std.mem.eql(u8, dialect, "3.1.1")) dialect_bad = row;
-        const flag = switch (e.options.expect) {
+        const flag = switch (expect_kind) {
             .signed => signed,
             .encrypted => encrypted,
         };
         if (!std.mem.eql(u8, flag, "True")) expect_bad = row;
     }
-    if (count == 0) {
-        r.fail("dialect", "Get-SmbConnection lists neither pub nor ro ({d} rows)", .{rows.len});
-        return r.fail(expect, "Get-SmbConnection lists neither pub nor ro", .{});
+    for (names, seen) |n, ok| {
+        if (ok) continue;
+        r.fail("dialect", "Get-SmbConnection has no row for {s} ({d} rows)", .{ n, rows.len });
+        return r.fail(expect, "Get-SmbConnection has no row for {s}", .{n});
     }
     if (dialect_bad) |row| r.fail("dialect", "share, dialect, signed, encrypted: {s}", .{row}) else r.pass("dialect", "3.1.1");
     if (expect_bad) |row| r.fail(expect, "share, dialect, signed, encrypted: {s}", .{row}) else r.pass(expect, "");
@@ -411,7 +440,7 @@ fn robocopy(e: *cl.Env, rw_root: []const u8) !void {
     const root = Dir.cwd().openDir(e.io, rw_root, .{}) catch |err| return r.fail("robocopy", "open {s}: {s}", .{ rw_root, @errorName(err) });
     defer root.close(e.io);
     const dst = try std.fmt.allocPrint(e.arena, "{s}zsmbw-robocopy", .{rw_root});
-    const ran = try cl.runTool(e.arena, e.io, &.{ "robocopy", tree_dir, dst, "/E", "/NFL", "/NDL", "/NJH", "/NJS", "/NP" }, null);
+    const ran = cl.runStepTool(e, "robocopy", &.{ "robocopy", tree_dir, dst, "/E", "/NFL", "/NDL", "/NJH", "/NJS", "/NP" }) orelse return;
     // robocopy's exit status is a bit set; 8 and above mean failures.
     if (ran.term != .exited or ran.term.exited >= 8) {
         root.deleteTree(e.io, "zsmbw-robocopy") catch {};
@@ -420,10 +449,44 @@ fn robocopy(e: *cl.Env, rw_root: []const u8) !void {
     cl.checkCopy(e, "robocopy", tree_dir, root, "zsmbw-robocopy");
 }
 
-test "PowerShell quoting doubles every quote character" {
+test "the mapping script is ASCII, with the values in Base64" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
-    var out: std.ArrayList(u8) = .empty;
-    try quoted(&out, arena_state.allocator(), "it's \u{2019}x\u{2019} $pw");
-    try std.testing.expectEqualStrings("'it''s \u{2019}\u{2019}x\u{2019}\u{2019} $pw'", out.items);
+    const arena = arena_state.allocator();
+    const shares = [_]Share{ .{ .name = "pub", .drive = "Z:".* }, .{ .name = "ro", .drive = "Y:".* } };
+    const password = "p\u{e4}'ss \u{2019}$x";
+    const o: cl.Options = .{ .host = "h\u{e4}l9000", .user = "\u{e5}rt" };
+    const script = try mapScript(arena, &shares, o, password);
+    for (script) |ch| try std.testing.expect(ch < 0x80);
+    for ([_][]const u8{ o.host, o.user, password }) |v| {
+        const enc = try arena.alloc(u8, base64.calcSize(v.len));
+        _ = base64.encode(enc, v);
+        try std.testing.expect(std.mem.indexOf(u8, script, enc) != null);
+    }
+    try std.testing.expect(std.mem.indexOf(u8, script, "$pw = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('") != null);
+    try std.testing.expect(std.mem.indexOf(u8, script, "-RemotePath ('\\\\' + $h + '\\pub')") != null);
+    try std.testing.expect(std.mem.indexOf(u8, script, "-TcpPort 4450; 'MAP Y: OK'") != null);
+    // Every statement on a line of its own.
+    try std.testing.expectEqual(@as(usize, 8), std.mem.count(u8, script, "\n"));
+}
+
+fn testRows(rows: []const []const u8) !struct { failed: usize, out: []const u8 } {
+    const S = struct {
+        var buf: [1024]u8 = undefined;
+    };
+    var w: std.Io.Writer = .fixed(&S.buf);
+    var r: Report = .{ .out = &w };
+    checkConnections(&r, .signed, rows, null);
+    return .{ .failed = r.failed, .out = w.buffered() };
+}
+
+test "Get-SmbConnection needs a row for each share" {
+    const both = try testRows(&.{ "pub 3.1.1 True False", "ro 3.1.1 True False" });
+    try std.testing.expectEqual(@as(usize, 0), both.failed);
+    const no_ro = try testRows(&.{ "pub 3.1.1 True False", "IPC$ 3.1.1 True False" });
+    try std.testing.expectEqual(@as(usize, 2), no_ro.failed);
+    try std.testing.expect(std.mem.indexOf(u8, no_ro.out, "FAIL dialect: Get-SmbConnection has no row for ro (2 rows)") != null);
+    const unsigned = try testRows(&.{ "pub 3.1.1 True False", "ro 3.1.1 False False" });
+    try std.testing.expectEqual(@as(usize, 1), unsigned.failed);
+    try std.testing.expect(std.mem.indexOf(u8, unsigned.out, "FAIL signed: share, dialect, signed, encrypted: ro 3.1.1 False False") != null);
 }

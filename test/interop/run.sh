@@ -49,9 +49,42 @@ sc() {
         --option="${3:-client smb encrypt=default}" -c "$2"
 }
 
-# anon SHARE COMMANDS: smbclient with no sign-in.
+# anon SHARE COMMANDS: smbclient with no sign-in, ended after $LIMIT s.
 anon() {
-    smbclient "//127.0.0.1/$1" -p $PORT -N -m SMB3_11 -c "$2"
+    timeout $LIMIT smbclient "//127.0.0.1/$1" -p $PORT -N -m SMB3_11 -c "$2"
+}
+
+# A test expecting a refusal runs its command under `timeout $LIMIT`, so
+# a command that hangs instead fails (status 124) rather than stalling
+# the run.
+LIMIT=30
+
+# refused COMMAND...: COMMAND failed within $LIMIT s (a timeout, 124,
+# isn't a refusal).
+refused() {
+    timeout $LIMIT "$@"
+    st=$?
+    if [ "$st" -eq 124 ]; then
+        echo "$1 timed out after $LIMIT s"
+        return 1
+    fi
+    [ "$st" -ne 0 ]
+}
+
+# stop_pid PID: SIGTERM, then PID's exit status, waiting at most $LIMIT s
+# before SIGKILL (status 137), so a stop that hangs fails instead.
+stop_pid() {
+    kill "$1"
+    (
+        sleep $LIMIT
+        kill -9 "$1"
+    ) >/dev/null 2>&1 &
+    wd=$!
+    wait "$1"
+    st=$?
+    kill "$wd" 2>/dev/null
+    [ "$st" -ne 137 ] || echo "still running $LIMIT s after SIGTERM; killed"
+    return "$st"
 }
 
 start_server() {
@@ -94,8 +127,7 @@ start_web() {
 # SIGTERM ends serve with status 0, and serve removes its own control
 # socket; run through t, so either failing is a failed test.
 serve_stops_cleanly() {
-    kill "$SP"
-    wait "$SP"
+    stop_pid "$SP"
     st=$?
     SP=
     [ "$st" -eq 0 ] || { echo "serve exited with status $st"; return 1; }
@@ -108,8 +140,7 @@ stop_server() {
 
 # SIGTERM ends zsmbd web with status 0.
 web_stops_cleanly() {
-    kill "$WP"
-    wait "$WP"
+    stop_pid "$WP"
     st=$?
     WP=
     [ "$st" -eq 0 ] || { echo "zsmbd web exited with status $st"; return 1; }
@@ -144,14 +175,14 @@ unicode_and_long_names() {
 }
 
 wrong_password_refused() {
-    out=$(smbclient //127.0.0.1/data -p $PORT -U 'hal%wrong' -m SMB3_11 -c ls 2>&1)
+    out=$(timeout $LIMIT smbclient //127.0.0.1/data -p $PORT -U 'hal%wrong' -m SMB3_11 -c ls 2>&1)
     echo "$out"
     echo "$out" | grep -q NT_STATUS_LOGON_FAILURE
 }
 
 read_only_share_denies_writes() {
     cd "$W/local" || return 1
-    out=$(sc rodata "put tiny.txt x" 2>&1)
+    out=$(timeout $LIMIT smbclient //127.0.0.1/rodata -p $PORT -U "hal%$PW" -m SMB3_11 -c "put tiny.txt x" 2>&1)
     echo "$out"
     echo "$out" | grep -q NT_STATUS_ACCESS_DENIED && [ ! -e "$W/ro/x" ]
 }
@@ -233,7 +264,7 @@ web_lists_serve_shares() {
 }
 
 ephemeral_share_cannot_take_stored_name() {
-    out=$(Z serve --smb 127.0.0.1:0 --share "data:$W/pub" 2>&1 </dev/null)
+    out=$(timeout $LIMIT "$BIN" --config "$W/zsmbd.conf" --users "$W/users" serve --smb 127.0.0.1:0 --share "data:$W/pub" 2>&1 </dev/null)
     echo "$out"
     echo "$out" | grep -q 'a stored entry has that name'
 }
@@ -354,11 +385,11 @@ PY
 # Control socket, with a client mounted: tightening drops it; relaxing
 # leaves it on the old rules until it reconnects.
 control_readonly_denies() {
-    Z share readonly data >/dev/null && sleep 1 && ! touch "$M/ro1"
+    Z share readonly data >/dev/null && sleep 1 && refused touch "$M/ro1"
 }
 
 control_relax_keeps_old_view() {
-    Z share readwrite data >/dev/null && sleep 1 && ! touch "$M/ro2"
+    Z share readwrite data >/dev/null && sleep 1 && refused touch "$M/ro2"
 }
 
 control_remount_picks_up_change() {
@@ -366,7 +397,7 @@ control_remount_picks_up_change() {
 }
 
 control_nopasswd_drops_client() {
-    printf '\n' | Z user nopasswd hal >/dev/null 2>&1 && sleep 1 && ! ls "$M" >/dev/null 2>&1
+    printf '\n' | Z user nopasswd hal >/dev/null 2>&1 && sleep 1 && refused ls "$M" >/dev/null 2>&1
 }
 
 web_activity_shows_mount() {
@@ -378,16 +409,13 @@ web_activity_shows_mount() {
 web_readonly_drops_mount() {
     out=$(api PUT /api/shares "{\"name\":\"data\",\"path\":\"$W/data\",\"read_only\":true}")
     echo "$out"
-    echo "$out" | grep -q '"disconnected":1' && sleep 1 && ! touch "$M/ro3"
+    echo "$out" | grep -q '"disconnected":1' && sleep 1 && refused touch "$M/ro3"
 }
 
 # ---- serve --user: root binds port 445, then runs as $AS
 
 AS=nobody
 U="$W/as"
-
-# ZU ARGS: zsmbd on $U's files.
-ZU() { "$BIN" --config "$U/zsmbd.conf" --users "$U/users" "$@"; }
 
 # as_user COMMAND...: COMMAND as $AS, with $AS's groups.
 as_user() {
@@ -428,6 +456,7 @@ as_user_ids() {
         grep -qE "^Uid:[[:space:]]+$uid[[:space:]]+$uid[[:space:]]+$uid[[:space:]]+$uid\$" "$s" || ok=0
         grep -qE "^Gid:[[:space:]]+$gid[[:space:]]+$gid[[:space:]]+$gid[[:space:]]+$gid\$" "$s" || ok=0
         grep -qE '^CapEff:[[:space:]]+0+$' "$s" || ok=0
+        grep -qE '^CapPrm:[[:space:]]+0+$' "$s" || ok=0
     done
     [ $ok = 1 ] && ! grep -q "serve runs as root" "$W/as.log"
 }
@@ -447,8 +476,7 @@ as_user_cli_reaches_socket() {
 }
 
 as_user_stops() {
-    kill "$SP"
-    wait "$SP"
+    stop_pid "$SP"
     st=$?
     SP=
     [ "$st" -eq 0 ]
@@ -457,7 +485,7 @@ as_user_stops() {
 # A users file $AS can't read fails at startup, with exit status 1.
 as_user_unreadable_users_fails() {
     chown root "$U/users"
-    ZU --socket none serve --smb 127.0.0.1:0 --user "$AS" </dev/null >"$W/as2.log" 2>&1
+    timeout $LIMIT "$BIN" --config "$U/zsmbd.conf" --users "$U/users" --socket none serve --smb 127.0.0.1:0 --user "$AS" </dev/null >"$W/as2.log" 2>&1
     st=$?
     chown "$AS" "$U/users"
     cat "$W/as2.log"
@@ -465,7 +493,7 @@ as_user_unreadable_users_fails() {
 }
 
 as_user_needs_root() {
-    out=$(as_user "$BIN" serve --smb 127.0.0.1:0 --user root </dev/null 2>&1)
+    out=$(timeout $LIMIT setpriv --reuid="$AS" --regid="$(id -g "$AS")" --init-groups "$BIN" serve --smb 127.0.0.1:0 --user root </dev/null 2>&1)
     st=$?
     echo "$out"
     [ "$st" -eq 1 ] && echo "$out" | grep -q -- "--user needs root"
@@ -473,7 +501,7 @@ as_user_needs_root() {
 
 # 0.3's --user LOGIN:PASSWORD is a usage error, with a hint.
 as_user_login_refused() {
-    out=$("$BIN" serve --user hal:secret </dev/null 2>&1)
+    out=$(timeout $LIMIT "$BIN" serve --user hal:secret </dev/null 2>&1)
     st=$?
     echo "$out"
     [ "$st" -eq 2 ] && echo "$out" | grep -q -- "SMB logins go in --users FILE"

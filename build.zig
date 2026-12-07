@@ -124,9 +124,9 @@ pub fn build(b: *std.Build) void {
     layering.has_side_effects = true;
     test_step.dependOn(&layering.step);
 
-    // Compile-only check for other targets (no linking):
+    // Builds, without running or installing, for another target:
     //   zig build check -Dtarget=x86_64-linux-gnu
-    const check_step = b.step("check", "Type-check without linking");
+    const check_step = b.step("check", "Build without running or installing, for other targets");
     check_step.dependOn(&exe.step);
     check_step.dependOn(&tests.step);
     check_step.dependOn(&smbd_tests.step);

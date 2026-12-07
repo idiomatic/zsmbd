@@ -78,21 +78,36 @@ printf '%s\n' PASSWORD | ./zsmbw client 192.168.64.1
 | Line | macOS | Windows |
 |---|---|---|
 | `mount-pub`, `mount-ro` / `map-pub`, `map-ro` | `mount_smbfs -N //USER:PASSWORD@HOST:PORT/pub` on a new directory under `$TMPDIR` (the note: where) | `New-SmbMapping -TcpPort PORT` (omitted at 445) to the highest free drive letters, `Z:` down (the note: which) |
-| `dialect` | `smbutil statshares -m`: `SMB_VERSION SMB_3.1.1` | `Get-SmbConnection` for `pub` and `ro`: `Dialect 3.1.1` |
+| `dialect` | `smbutil statshares -m`: `SMB_VERSION SMB_3.1.1` | `Get-SmbConnection`, a row each for `pub` and `ro`: `Dialect 3.1.1` |
 | `signed` or `encrypted` | `SIGNING_ON TRUE`, or `SMB_CURR_ENCRYPT_ALGORITHM` other than `OFF` (macOS 27.2: `AES-128-GCM`); a FAIL lists the lines naming `SIGN` or `ENCRYPT` | `Signed`, or `Encrypted`, `True` |
 | Tools | `rsync`, `ditto`, and `cp-c`: `rsync -a` and `ditto` of a 50-file tree, and `cp -c` of `f1.txt`, each compared by `zsmbw` and removed | `robocopy`: `/E` of a 50-file tree (exit below 8), compared and removed |
 | Then | the steps, as `run`; `unmount` (`umount`) | the steps, as `run`; `unmap` (`Remove-SmbMapping`) |
 
 The shares are unmounted after a failure too; a failed mount ends the
-run before the steps.
+run before the steps. A tool that can't be started (missing, say) is a
+`FAIL` of its line, and the run goes on; anything else that stops
+`client` early is a `FAIL client` line, and the summary still follows.
 
 On Windows, PowerShell runs with `-Command -` and gets its script,
 password included, on stdin, so no process's arguments hold the
-password. On macOS that isn't possible:
+password. PowerShell reads that stdin in the console's code page, so
+the host, user, and password go in as Base64, decoded as UTF-8 in the
+script, which is then ASCII whatever they hold. On macOS the password
+can't stay out of the arguments:
 
 * **Limit:** `mount_smbfs` takes the password only in its URL, so it is
   in that process's arguments, visible to the guest's other processes;
   use a test-only password.
+* **Limit:** on Windows, PowerShell script-block logging (event 4104),
+  where a policy turns it on, records the script, and in it the
+  password, Base64-encoded; use a test-only password.
+* **Limit:** `zsmbw` reads the password as UTF-8 bytes, which is what
+  arrives from `printf` on macOS. Windows PowerShell 5.1 pipes text to
+  a program in `$OutputEncoding` (ASCII by default, so other
+  characters become `?`), and a password typed at the console arrives
+  in its code page; for a non-ASCII password there, set
+  `$OutputEncoding = [Text.UTF8Encoding]::new($false)` before piping
+  it.
 
 Notes:
 
@@ -133,7 +148,7 @@ kernel32. A note after `PASS` says which outcome was seen.
 | `ro-read` | `r.txt` read from the read-only share | | |
 | `ro-write-refused` | Creating a file in the read-only share is refused (noted) | `ReadOnlyFileSystem` (`EROFS`, macOS 27.2) | `AccessDenied` |
 | `free-space` | More than 0 bytes free (noted) | `statfs`, and the file system's type | `GetDiskFreeSpaceExW` |
-| `readonly-attr` | `FILE_ATTRIBUTE_READONLY` set; overwrite and delete refused, `ERROR_ACCESS_DENIED`; content kept; cleared; deleted | SKIP | |
+| `readonly-attr` | `FILE_ATTRIBUTE_READONLY` set; overwrite and delete refused, `ERROR_ACCESS_DENIED`; content kept; cleared (on a failure too, so the step's files can be removed); deleted | SKIP | |
 | `sharing-violation` | An open with no sharing; a second open: `ERROR_SHARING_VIOLATION` | SKIP | |
 | `byte-range-lock` | `LockFileEx` of 0–3 on one handle; 2–5 on another: `ERROR_LOCK_VIOLATION`; granted once unlocked | SKIP | |
 | `named-stream-refused` | Creating `s.txt:extra`: `ERROR_INVALID_NAME` (zsmbd has no named streams) | SKIP | |

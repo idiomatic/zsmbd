@@ -32,52 +32,12 @@ accepted as a limit (noted where it applies, with why).
 ### Review findings
 
 From the 2026-12-07 code review and security audit of `4ad39a0`
-(covering `12a4687..4ad39a0`), in eight parts run one at a time. Each
-finding is marked Reproduced or Read (from code); the earlier findings
-were all fixed or accepted. S1–S7, C1, C2, and C14 are fixed: every High and Medium
-finding.
-
-#### Low
-
-* **S15. Release takes any `dist-*` artifact** (Read): the release job
-  merges every matching artifact unchecked
-  ([ci.yml:229](.github/workflows/ci.yml:229)), and jobs run unpinned
-  `fedora:latest` and `alpine:latest`. Fix: download by exact name,
-  check the 16 file names, pin those images.
-* **S16. macOS `sha256sum -c` accepts a malformed pin** (Reproduced): it
-  exits 0 on an improperly formatted line
-  ([zig.sh:24](.github/zig.sh:24)); today's pins are sound. Fix: compare
-  the hash in the script and validate the pin's form.
-* **C13. zsmbw sends non-ASCII to PowerShell garbled** (Read): stdin is
-  read in the console code page
-  ([windows.zig:264](test/clients/windows.zig:264)). Fix: Base64 values.
-* **C15. zsmbw `readonly-attr` leaves a read-only file on failure**
-  (Read): the attribute is cleared only on success
-  ([windows.zig:129](test/clients/windows.zig:129)). Fix: `defer` it.
-* **C16. Interop refusal and stop tests can hang** (Read): no timeouts
-  ([run.sh:96](test/interop/run.sh:96)).
-* **C17. Layering test misses escaped import paths** (Reproduced):
-  `"..\x2fstore/…"` passes ([layering.zig:56](test/layering/layering.zig:56)).
-  Fix: tokenize and decode string literals; refuse unknown named modules.
-* **C18. zsmbw ends with a trace when a tool can't start** (Read):
-  `try` on `rsync`, `robocopy`, and others
-  ([macos.zig:271](test/clients/macos.zig:271)); no FAIL line or summary.
-
-#### Clarity, Info, and Tests
-
-* **Spec and docs:** `check`'s description
-  says type-check but it links ([build.zig:130](build.zig:130)).
-* **Code:** zsmbw prints `EENOTSUP` ([macos.zig:48](test/clients/macos.zig:48))
-  and small wording slips.
-* **Secrets, defense in depth:** zsmbw's password strings leave
-  unwiped copies on growth; PowerShell script-block logging would record
-  zsmbw's test password.
-* **Release:** provenance is attested before the version and CHANGELOG
-  checks ([ci.yml:234](.github/workflows/ci.yml:234)); `SHA256SUMS`
-  isn't attested.
-* **Tests:** Windows
-  `checkConnections` accepts one share's row; `as_user_ids` doesn't
-  assert `CapPrm`.
+(covering `12a4687..4ad39a0`), in eight parts run one at a time: none
+open. Each was fixed, or accepted as a `Limit:` in [AGENTS.md](AGENTS.md)
+(writes of up to 2 KiB under Linux TCP memory pressure, pending deletes
+after a tightening change, walks left under the server lock, Linux
+casefolding directories, hard-linked files under a root `serve`, and
+PowerShell script-block logging of `zsmbw`'s test password).
 
 ### Hard-link override
 

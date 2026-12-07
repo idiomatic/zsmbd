@@ -23,8 +23,10 @@ on:
     - cron: "17 4 * * 1" # weekly, for a longer fuzz run
 
 # Third-party code runs pinned: actions by commit (the comment names the
-# tag), Zig by SHA-256 (.github/zig.sh, on every runner), and the release
-# images by digest. No checkout keeps the token in .git/config.
+# tag), Zig by SHA-256 (.github/zig.sh, on every runner), and every
+# container image by digest (one Fedora and one Alpine image throughout;
+# a new one goes in every job at once). No checkout keeps the token in
+# .git/config.
 permissions:
   contents: read
 
@@ -48,7 +50,7 @@ jobs:
       # can mount CIFS; a job-level container can't load the module first.
       - name: Build, test, and run the interoperability tests on Fedora
         run: |
-          docker run --rm --privileged -v "$PWD:/src" -w /src -e ZIG_VERSION fedora:latest sh -euc '
+          docker run --rm --privileged -v "$PWD:/src" -w /src -e ZIG_VERSION fedora:45@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c sh -euc '
             dnf install -y --setopt=install_weak_deps=False curl tar xz git samba-client cifs-utils rsync diffutils python3 util-linux kmod
             . .github/zig.sh
             zig build test --summary all
@@ -73,7 +75,7 @@ jobs:
       # JavaScript actions can't run in Alpine containers, so run it directly.
       - name: Build, test, and run the interoperability tests on Alpine
         run: |
-          docker run --rm --privileged -v "$PWD:/src" -w /src -e ZIG_VERSION alpine:latest sh -euc '
+          docker run --rm --privileged -v "$PWD:/src" -w /src -e ZIG_VERSION alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf sh -euc '
             apk add --no-cache curl tar xz git samba-client cifs-utils rsync diffutils python3 util-linux coreutils kmod
             . .github/zig.sh
             zig build test --summary all
@@ -107,7 +109,7 @@ jobs:
 
   fuzz:
     runs-on: ubuntu-latest
-    container: fedora:latest
+    container: fedora:45@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c
     steps:
       - run: dnf install -y --setopt=install_weak_deps=False curl tar xz git
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -136,6 +138,26 @@ jobs:
           path: .zig-cache/f/crash*
           if-no-files-found: ignore
 
+  # A vX.Y.Z tag must be on main, name build.zig.zon's version, and have a
+  # CHANGELOG.md section, checked before anything is built or attested.
+  tag:
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # All of history, so the tag can be checked against main.
+          fetch-depth: 0
+      - name: Check the tag
+        run: |
+          # Named in full: a tag called origin/main would shadow the branch.
+          git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main || { echo "tag $GITHUB_REF_NAME ($GITHUB_SHA) is not on main"; exit 1; }
+          v=${GITHUB_REF_NAME#v}
+          grep -q "^ *\.version = \"$v\"," build.zig.zon || { echo "tag $GITHUB_REF_NAME is not the version in build.zig.zon"; exit 1; }
+          awk -v h="## $v " 'index($0, h) == 1 { f = 1; next } /^## / { f = 0 } f' CHANGELOG.md > notes.md
+          test -s notes.md || { echo "CHANGELOG.md has no $v section"; exit 1; }
+
   # Release archives for a vX.Y.Z tag, two per platform (zsmbd, and
   # zsmbd-dev with libsmbd), each pair built and smoke-tested on a runner of
   # its own platform once every check above has passed (.github/dist.sh),
@@ -143,7 +165,7 @@ jobs:
   # section.
   dist-linux:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [fedora, alpine, macos, fuzz]
+    needs: [fedora, alpine, macos, fuzz, tag]
     # Each archive names a CPU with hardware AES, which SMB signing and
     # encryption need to be fast (std.crypto picks its AES at compile time,
     # and on x86_64 it uses AES-NI only with AVX): x86_64 from Sandy Bridge
@@ -187,7 +209,7 @@ jobs:
 
   dist-macos:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [fedora, alpine, macos, fuzz]
+    needs: [fedora, alpine, macos, fuzz, tag]
     strategy:
       matrix:
         include:
@@ -224,26 +246,41 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          # All of history, so the tag can be checked against main.
-          fetch-depth: 0
-      - name: Check that the tag is on main
-        run: |
-          # Named in full: a tag called origin/main would shadow the branch.
-          git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main || { echo "tag $GITHUB_REF_NAME ($GITHUB_SHA) is not on main"; exit 1; }
+      # Each artifact in a directory of its own (no merging), so one can't
+      # replace another's archive unseen.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: dist-*
-          path: dist
-          merge-multiple: true
+          path: artifacts
+      # Exactly the eight dist jobs' artifacts, each holding exactly its two
+      # archives: 16 in all, and nothing else is attested or published.
+      - name: Check the archives
+        run: |
+          v=${GITHUB_REF_NAME#v}
+          names="x86_64-linux-gnu x86_64-linux-gnu-compat aarch64-linux-gnu x86_64-linux-musl x86_64-linux-musl-compat aarch64-linux-musl aarch64-macos x86_64-macos"
+          want=$(for n in $names; do echo "dist-$n"; done | sort)
+          got=$(find artifacts -mindepth 1 -maxdepth 1 -printf '%f\n' | sort)
+          [ "$got" = "$want" ] || { echo "unexpected artifacts:"; echo "$got"; exit 1; }
+          mkdir dist
+          for n in $names; do
+            want=$(printf '%s\n' "zsmbd-$v-$n.tar.gz" "zsmbd-dev-$v-$n.tar.gz" | sort)
+            got=$(find "artifacts/dist-$n" -mindepth 1 -maxdepth 1 -printf '%f\n' | sort)
+            [ "$got" = "$want" ] || { echo "unexpected files in dist-$n:"; echo "$got"; exit 1; }
+            for f in $want; do
+              [ -f "artifacts/dist-$n/$f" ] && [ ! -L "artifacts/dist-$n/$f" ] || { echo "dist-$n/$f is not a regular file"; exit 1; }
+              mv "artifacts/dist-$n/$f" dist/
+            done
+          done
+          [ "$(find dist -mindepth 1 | wc -l)" -eq 16 ]
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: dist/*.tar.gz
+      # The tag job checked the tag, the version, and the section.
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           v=${GITHUB_REF_NAME#v}
-          grep -q "^ *\.version = \"$v\"," build.zig.zon || { echo "tag $GITHUB_REF_NAME is not the version in build.zig.zon"; exit 1; }
           awk -v h="## $v " 'index($0, h) == 1 { f = 1; next } /^## / { f = 0 } f' CHANGELOG.md > notes.md
           test -s notes.md || { echo "CHANGELOG.md has no $v section"; exit 1; }
           (cd dist && sha256sum *.tar.gz > SHA256SUMS && cat SHA256SUMS)

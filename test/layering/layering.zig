@@ -43,30 +43,43 @@ fn componentOf(path: []const u8) ?Component {
 
 const Violation = struct { file: []const u8, line: usize, import: []const u8 };
 
+/// The modules src/ may import by name; any other name (a module added
+/// in build.zig) would hide what it reaches, so it is refused.
+const named_modules = [_][]const u8{ "std", "builtin", "build_options" };
+
 /// The first import in `text` (the file `rel`, relative to src/) that its
 /// component may not make; the file imports nothing else of src/ wrongly.
-fn check(gpa: std.mem.Allocator, rel: []const u8, text: []const u8) !?Violation {
+/// Imports are found by Zig's own tokenizer, so comments and strings
+/// don't count, and each path is decoded (`\x2f` is `/`) before it is
+/// judged. ARENA holds the violation's text.
+fn check(arena: std.mem.Allocator, rel: []const u8, text: []const u8) !?Violation {
     const from = componentOf(rel) orelse return error.UnknownComponent;
-    var lines = std.mem.splitScalar(u8, text, '\n');
-    var n: usize = 0;
-    while (lines.next()) |l| {
-        n += 1;
-        if (std.mem.startsWith(u8, std.mem.trimStart(u8, l, " \t"), "//")) continue;
-        var rest = l;
-        while (std.mem.indexOf(u8, rest, "@import(\"")) |i| {
-            rest = rest[i + "@import(\"".len ..];
-            const end = std.mem.indexOfScalar(u8, rest, '"') orelse break;
-            const name = rest[0..end];
-            rest = rest[end..];
-            // Packages and modules (std, builtin, build_options).
-            if (!std.mem.endsWith(u8, name, ".zig")) continue;
-            const target = try std.fs.path.resolvePosix(gpa, &.{ std.fs.path.dirnamePosix(rel) orelse ".", name });
-            defer gpa.free(target);
-            const to = componentOf(target) orelse return .{ .file = rel, .line = n, .import = name };
-            if (!allowed(from, to)) return .{ .file = rel, .line = n, .import = name };
+    const source = try arena.dupeSentinel(u8, text, 0);
+    var tokens: std.zig.Tokenizer = .init(source);
+    while (true) {
+        const t = tokens.next();
+        if (t.tag == .eof) return null;
+        if (t.tag != .builtin or !std.mem.eql(u8, source[t.loc.start..t.loc.end], "@import")) continue;
+        const line = 1 + std.mem.count(u8, source[0..t.loc.start], "\n");
+        const paren = tokens.next();
+        const lit = tokens.next();
+        if (paren.tag != .l_paren or lit.tag != .string_literal)
+            return .{ .file = rel, .line = line, .import = "(not a string literal)" };
+        const raw = source[lit.loc.start..lit.loc.end];
+        const name = std.zig.string_literal.parseAlloc(arena, raw) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return .{ .file = rel, .line = line, .import = raw },
+        };
+        if (!std.mem.endsWith(u8, name, ".zig")) {
+            for (named_modules) |m| {
+                if (std.mem.eql(u8, name, m)) break;
+            } else return .{ .file = rel, .line = line, .import = name };
+            continue;
         }
+        const target = try std.fs.path.resolvePosix(arena, &.{ std.fs.path.dirnamePosix(rel) orelse ".", name });
+        const to = componentOf(target) orelse return .{ .file = rel, .line = line, .import = name };
+        if (!allowed(from, to)) return .{ .file = rel, .line = line, .import = name };
     }
-    return null;
 }
 
 test "each component imports only what the layering allows" {
@@ -81,10 +94,11 @@ test "each component imports only what the layering allows" {
     while (try walker.next(io)) |e| {
         if (e.kind != .file or !std.mem.endsWith(u8, e.path, ".zig")) continue;
         files += 1;
-        const text = try src.readFileAlloc(io, e.path, gpa, .limited(4 * 1024 * 1024));
-        defer gpa.free(text);
-        if (try check(gpa, e.path, text)) |v| {
-            std.debug.print("layering: src/{s}:{d}: @import(\"{s}\") goes against AGENTS.md's dependency arrows\n", .{ v.file, v.line, v.import });
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const text = try src.readFileAlloc(io, e.path, arena_state.allocator(), .limited(4 * 1024 * 1024));
+        if (try check(arena_state.allocator(), e.path, text)) |v| {
+            std.debug.print("layering: src/{s}:{d}: @import(\"{f}\") goes against AGENTS.md's dependency arrows\n", .{ v.file, v.line, std.zig.fmtString(v.import) });
             bad += 1;
         }
     }
@@ -93,7 +107,9 @@ test "each component imports only what the layering allows" {
 }
 
 test "backward and outside imports are caught" {
-    const gpa = std.testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const gpa = arena_state.allocator();
     try std.testing.expect(try check(gpa, "store/types.zig", "const a = @import(\"../shared/wire.zig\");\n") == null);
     try std.testing.expect(try check(gpa, "store/types.zig", "const a = @import(\"../policy/auth.zig\");\n") != null);
     try std.testing.expect(try check(gpa, "smb/auth/ntlm.zig", "const a = @import(\"../../store/store.zig\");\n") != null);
@@ -105,4 +121,14 @@ test "backward and outside imports are caught" {
     try std.testing.expect(try check(gpa, "cli.zig", "const a = @import(\"../test/x.zig\");\n") != null);
     // A comment doesn't count.
     try std.testing.expect(try check(gpa, "store/types.zig", "// @import(\"../policy/auth.zig\")\n") == null);
+    try std.testing.expect(try check(gpa, "store/types.zig", "const s = \"@import(\\\"../policy/auth.zig\\\")\";\n") == null);
+    // Escapes are decoded before the path is judged.
+    const escaped = (try check(gpa, "smb/conn.zig", "const a = @import(\"..\\x2fstore/store.zig\");\n")).?;
+    try std.testing.expectEqualStrings("../store/store.zig", escaped.import);
+    try std.testing.expect(try check(gpa, "smb/conn.zig", "const a = @import(\"..\\x2fshared/wire.zig\");\n") == null);
+    // Named modules: only the allow-list.
+    try std.testing.expect(try check(gpa, "smb/conn.zig", "const a = @import(\"std\");\nconst b = @import(\"builtin\");\n") == null);
+    const named = (try check(gpa, "smb/conn.zig", "const a = @import(\"std\");\n\nconst b = @import(\"store\");\n")).?;
+    try std.testing.expectEqual(@as(usize, 3), named.line);
+    try std.testing.expectEqualStrings("store", named.import);
 }

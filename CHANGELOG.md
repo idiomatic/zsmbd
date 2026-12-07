@@ -11,6 +11,8 @@ the version lives in [build.zig.zon](build.zig.zon), and each release is tagged 
 - `zsmbw`, the client workload ([test/clients](test/clients/README.md)): `zig build clients` cross-compiles it for macOS and Windows guests, where it checks the OS's own SMB client step by step through file APIs; `zsmbw client` also mounts the shares, checks the connection, and runs the OS's copy tools.
 
 ### Changed
+- CI pins its Fedora and Alpine images by digest in every job.
+- `zig build check` is described as building without running.
 - libsmbd's header says which calls run host callbacks on the caller's thread, and states the Linux limit on writes of up to 2 KiB under TCP memory pressure.
 - Console change responses (shares, users, and settings) give `disconnected` for every change and add a `warning` when `serve` didn't apply it.
 - Case-insensitive name matching folds Unicode case (simple case folding), not just ASCII, and `?` in a pattern matches one character, not one byte.
@@ -37,6 +39,14 @@ the version lives in [build.zig.zon](build.zig.zon), and each release is tagged 
 - `serve --web`, `zsmbd web start` and `web stop`, and the control socket's `web start`, `web stop`, and `msg` replies: run `zsmbd web` instead.
 
 ### Fixed
+- CI checks the downloaded Zig's SHA-256 itself and refuses a malformed pin, rather than relying on `sha256sum -c`, which on macOS passes a malformed line.
+- Releases publish and attest only the 16 expected archives, and a tag that isn't on `main`, doesn't match the version, or has no changelog section now stops before anything is built or attested.
+- `zsmbw client` on Windows passes a host, user name, or password with non-ASCII characters intact.
+- `zsmbw`'s `readonly-attr` step clears the read-only attribute when it fails, so its file can be removed.
+- `zsmbw` reports a copy tool it can't start as a failed step and still prints its summary, and on Windows requires a connection for both shares.
+- `zsmbw` prints `ENOTSUP` (not `EENOTSUP`) and says which option is missing its value.
+- The interoperability tests time out a refusal or a stop that hangs instead of stalling, and check that `serve --user` keeps no permitted capabilities.
+- The layering test decodes escaped import paths and refuses unknown named modules.
 - A file swapped for a FIFO or a device just as a client opens it is refused at once, instead of stalling that client's connection.
 - Deleting a file when its last handle closes, renaming, and cleaning up after a failed create no longer hold the server-wide lock while walking long paths, so one deep or slow path doesn't stall other clients.
 - Share names that differ only in Unicode case (such as `É` and `é`) can no longer both be configured, and a client always reaches the share spelled exactly as it asked.
