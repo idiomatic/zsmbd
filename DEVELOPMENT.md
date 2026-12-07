@@ -16,8 +16,8 @@ accepted as a limit (noted where it applies, with why).
 
 | Task | Scope | Last done | Commit |
 |---|---|---|---|
-| Security review | Untrusted SMB clients (before and after signing in), share confinement and symlink races, authentication and crypto, resource limits, the web console, the control socket, secrets at rest, and the CI and release supply chain | 2026-12-04 | `12a4687` |
-| Code review | libsmbd and zsmbd: correctness, clarity, and conformance to [AGENTS.md](AGENTS.md) and the [specifications](docs/specifications/README.md) | 2026-12-04 | `12a4687` |
+| Security review | Untrusted SMB clients (before and after signing in), share confinement and symlink races, authentication and crypto, resource limits, the web console, the control socket, secrets at rest, and the CI and release supply chain | 2026-12-07 | `4ad39a0` |
+| Code review | libsmbd and zsmbd: correctness, clarity, and conformance to [AGENTS.md](AGENTS.md) and the [specifications](docs/specifications/README.md) | 2026-12-07 | `4ad39a0` |
 | Documentation audit | Every document against current behavior and [AGENTS.md](AGENTS.md) | 2026-12-04 | `12a4687` |
 | Interoperability | Current macOS (`mount_smbfs`) and Windows (mapped drives) clients in VMs, running `zsmbw client` ([test/clients](test/clients/README.md)), and Finder and Explorer by hand, with captures; [test/interop](test/interop/README.md) covers Linux in CI; `zsmbt` under `--profile samba` and `--profile windows` against those servers | 2026-12-05 (macOS 27.2, Windows 11) | `67e0070` |
 | Performance baseline | Sequential read and write throughput (signed and encrypted), metadata-heavy work (Finder listings, `git status`, `rsync`), server-side copies, and latency by connection count, from Linux and macOS clients; profile the hot paths; record the numbers here | Never | |
@@ -31,12 +31,230 @@ accepted as a limit (noted where it applies, with why).
 
 ### Review findings
 
-From the 2026-12-04 code review, security audit, and documentation audit
-of `12a4687` (covering `facf08e..12a4687`), with the 2026-11-29 findings:
-none open. Each was fixed, or accepted as a decision or `Limit:` in
-[AGENTS.md](AGENTS.md) (event kinds as strings in C, a CANCEL verified
-only when signed, the console's per-host cap on loopback, and file system
-calls outside `std.Io`).
+From the 2026-12-07 code review and security audit of `4ad39a0`
+(covering `12a4687..4ad39a0`), in eight parts run one at a time. Each
+finding is marked Reproduced or Read (from code); the earlier findings
+were all fixed or accepted. Fix in this order: High, then Medium.
+
+#### High
+
+* **S1. Share root re-resolved at connect** (Reproduced, macOS):
+  `shareTarget` runs `realpath` on the configured path at every
+  TREE_CONNECT ([handshake.zig:462](src/smb/handshake.zig:462)), so
+  anyone who can write the directory holding a share's root (a nested
+  share, a share in a home directory) can swap the root for a symlink to
+  `/`, and the next connection serves it with the server's privileges.
+  Fix: canonicalize once when the share is added or loaded, and reach it
+  at TREE_CONNECT without following symlinks (or refuse when its
+  realpath changed); test a swapped root.
+* **S2. Root's store edits follow a swapped symlink** (Reproduced,
+  Alpine): an edit reads the file by name, then `File.write` resolves the
+  name again and replaces whatever it names now
+  ([textfile.zig:169](src/store/textfile.zig:169)), as root. With the
+  README's `--user` layout, NAME owns the store's directory and got
+  `/root/.bashrc` rewritten with a command on the 13th `zsmbd set`.
+  Fix: as root, act with the directory owner's file system identity
+  (`setfsuid`, or `seteuid` around the edit), or refuse links unless the
+  chain is root's and unwritable by others; pin the read file's device
+  and inode; test a swap between read and write.
+* **S3. Activity rows: quadratic teardown under the server lock**
+  (Reproduced in-process): every anonymous session and IPC$ tree adds a
+  row to one server-wide list (16,448 per connection), and `dropWatch`
+  removes them one `orderedRemove` at a time under `srv.lock`
+  ([server.zig:745](src/smb/server.zig:745)); 1.05 M rows made one
+  teardown hold the lock 33 s, freezing every client, and the sign-in
+  deadline tears down an attacker's connections one after another.
+  `activity` rescans the list per connection and session. Fix: keep rows
+  per connection (O(k) teardown), group `activity` in one pass, and cap
+  IPC$ trees per anonymous session; test the cost.
+
+#### Medium
+
+* **S4. Socket chown by path** (Reproduced, Alpine): `serve --user`
+  chowns the control socket by name after binding it
+  ([serve.zig:132](src/serve.zig:132)); NAME can rename a hard link to a
+  root file over it and get that file (without
+  `fs.protected_hardlinks`; macOS untested). Fix: bind as NAME when NAME
+  can write the directory; chown only in a directory NAME can't write;
+  check `S_ISSOCK` after.
+* **S5. Hard links bring outside files in** (Read; link creation
+  reproduced on macOS and Linux with `protected_hardlinks=0`): a
+  local user's hard link is an ordinary in-share name; under a root
+  `serve`, clearing the read-only attribute runs `fchmod` as root
+  ([files.zig:1563](src/smb/files.zig:1563)), then writing succeeds
+  (`/etc/sudoers`). Fix: under euid 0, refuse to open or chmod a
+  non-directory with `st_nlink > 1` owned by someone other than the
+  share root's owner, or at least a `Limit:` and a SECURITY.md gap
+  pointing to `--user`.
+* **S6. NFC and NFD spellings defeat path checks on APFS**
+  (Reproduced): host paths keep the client's spelling, and
+  `underFold`/`eqlFold` ([vfs.zig:790](src/smb/vfs.zig:790)) compare
+  case only, so a directory with open children can be renamed through
+  the other spelling, and a later delete-on-close removes a different
+  file another connection holds open without delete sharing. Inside the
+  share. Fix: build `Walk.phys` from on-disk names, or match open
+  children by device and inode; zsmbt test.
+* **S7. Tag `origin/main` passes the release check** (Reproduced):
+  `merge-base --is-ancestor "$GITHUB_SHA" origin/main`
+  ([ci.yml:228](.github/workflows/ci.yml:228)) resolves
+  `refs/tags/origin/main` first. Fix: `refs/remotes/origin/main`.
+* **C1. Root creates a users file NAME can't read** (Reproduced,
+  Alpine): with `serve --user NAME` running and no users file, root's
+  first `user add` creates it `root:root 0600`
+  ([textfile.zig:186](src/store/textfile.zig:186)); every sign-in then
+  fails while the CLI exits 0 and `serve` replies `ok 0` (the README's
+  own setup). Fix: a file root creates gets its directory's owner, and
+  control hooks report store failures as `err`; interop test.
+* **C2. Package consumers can't build libsmbd** (Reproduced):
+  [build.zig.zon:71](build.zig.zon:71)'s `.paths` omits
+  [CaseFolding.txt](docs/specifications/CaseFolding.txt), which
+  [build.zig:159](build.zig:159) embeds, so `zig fetch` drops it and
+  `dep.module("smbd")` fails with `FileNotFound`. Fix: list it (or move
+  it under `src/smb/`, which also fixes C14); a CI step that fetches the
+  package as an embedder does.
+
+#### Low
+
+* **S8. Password change races a logon** (Reproduced as a forced
+  interleaving): a change landing between a logon's hash lookup and
+  `admitSession` ([handshake.zig:366](src/smb/handshake.zig:366)) leaves
+  a session signed in with the old password. Fix: look the hash up again
+  after the row is added, or a user epoch `admitSession` checks.
+* **S9. Failed-logon wait outlasts the sign-in deadline** (Read): queued
+  waits reach 128 s for one host's 256 connections
+  ([handshake.zig:332](src/smb/handshake.zig:332)), past the 60 s
+  stated. Fix: sleep at most to the deadline, then drop unanswered.
+* **S10. Key copies in pending notifies never wiped** (Read):
+  `Notify.protection` ([conn.zig:114](src/smb/conn.zig:114)) outlives
+  the session and is freed unwiped, as are vacated list slots; HMAC
+  contexts keyed with the NT hash or session keys
+  ([ntlm.zig:284](src/smb/auth/ntlm.zig:284)) and `hashDigest`'s buffer
+  aren't wiped. Fix: wipe on every free and removal; correct SECURITY.md's
+  Secrets row.
+* **S11. FIFO swapped in blocks CREATE** (Reproduced): `openAt` opens
+  without `O_NONBLOCK` and never re-checks the kind
+  ([files.zig:598](src/smb/files.zig:598)), so a local user's FIFO blocks
+  the connection's task uncancelably and `stop` waits. Fix: open
+  nonblocking, `fstat`, refuse the wrong kind, then clear the flag.
+* **S12. Path walks under the server lock** (Read): `replaceRefusal`,
+  `removeName`, `unmake`, and `Moves.apply` walk from `/` holding
+  `srv.lock` ([files.zig:1753](src/smb/files.zig:1753)). Fix: walk
+  first, act under the lock through held descriptors.
+* **S13. Fold-equal share names shadow each other** (Read): the store
+  rejects duplicates by ASCII case, TREE_CONNECT matches by Unicode
+  folding ([handshake.zig:457](src/smb/handshake.zig:457)); the
+  ephemeral-name refusal is bypassed the same way. Fix: prefer an exact
+  match; reject fold-equal duplicates (move `fold.zig` to `shared/`).
+* **S14. Root's list commands print socket replies raw** (Read):
+  `listFromServe` and `err` text reach root's terminal with escapes
+  ([cli.zig:353](src/cli.zig:353)). Fix: parse and re-format lines;
+  escape control characters.
+* **S15. Release takes any `dist-*` artifact** (Read): the release job
+  merges every matching artifact unchecked
+  ([ci.yml:229](.github/workflows/ci.yml:229)), and jobs run unpinned
+  `fedora:latest` and `alpine:latest`. Fix: download by exact name,
+  check the 16 file names, pin those images.
+* **S16. macOS `sha256sum -c` accepts a malformed pin** (Reproduced): it
+  exits 0 on an improperly formatted line
+  ([zig.sh:24](.github/zig.sh:24)); today's pins are sound. Fix: compare
+  the hash in the script and validate the pin's form.
+* **C3. Pending delete survives a parent rename** (Reproduced):
+  `moveFile` ignores `Node.delete_path`
+  ([files.zig:1738](src/smb/files.zig:1738)), so a handed-over pending
+  delete removes whatever later has the old name. Fix: refuse the rename
+  as for opens; test.
+* **C4. Last-byte locks never conflict** (Reproduced): `Lock.overlaps`
+  saturates at 2^64 − 1 ([server.zig:43](src/smb/server.zig:43)). Fix:
+  compare inclusive last bytes; test.
+* **C5. Lexical `..` after a symlinked component** (Reproduced):
+  `linkTarget` ([vfs.zig:795](src/smb/vfs.zig:795)) cancels `..` against
+  a target component that is a link, so the server serves a different
+  file than the host (inside the share). Fix: walk such `..` physically,
+  or refuse and add a `Limit:`; correct the comment.
+* **C6. Delete-on-close through a link to a read-only file** (Reproduced):
+  CREATE refuses with CANNOT_DELETE ([files.zig:456](src/smb/files.zig:456)),
+  SET_INFO allows it. Fix: check the target's attribute only without a
+  link; test.
+* **C7. Delete ignores `FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE`**
+  (Read): [files.zig:1519](src/smb/files.zig:1519) reads only the DELETE
+  bit (MS-FSCC 2.4.11.2), which is why zsmbw's leftover read-only file
+  can't be cleaned up (C15).
+* **C8. Non-UTF-8 names become byte arrays in activity JSON**
+  (Reproduced): `std.json` writes invalid UTF-8 as numbers
+  ([activity_json.zig:29](src/smb/activity_json.zig:29)), breaking the
+  page and the ~720 KiB bound. Fix: sanitize at entry and count what's
+  written; test.
+* **C9. Writes up to 2 KiB can block on Linux** (Read): under global TCP
+  memory pressure `sendmsg` blocks despite `POLLOUT`
+  ([timed.zig:62](src/shared/timed.zig:62)). Fix: watch every write with
+  a deadline, or narrow the spec and add a `Limit:`.
+* **C10. Store fsync failure ignored** (Read): the rename goes ahead
+  ([textfile.zig:196](src/store/textfile.zig:196)), and the directory
+  isn't synced. Fix: fail, and sync the directory.
+* **C11. Partial settings PUT not told to `serve`** (Read):
+  `putSettings` returns before `tell("settings")` on a later key's
+  failure ([web/server.zig:757](src/web/server.zig:757)). Fix: one store
+  edit, or tell after any write.
+* **C12. Page loses the reload error after a save** (Read): `saveShare`
+  overwrites `loadShares`'s error and leaves the switches disabled
+  ([index.html:189](src/web/index.html:189)).
+* **C13. zsmbw sends non-ASCII to PowerShell garbled** (Read): stdin is
+  read in the console code page
+  ([windows.zig:264](test/clients/windows.zig:264)). Fix: Base64 values.
+* **C14. CI skips a `CaseFolding.txt`-only push** (Read):
+  `paths-ignore: docs/**` ([ci.yml:18](.github/workflows/ci.yml:18)),
+  though the file is compiled in.
+* **C15. zsmbw `readonly-attr` leaves a read-only file on failure**
+  (Read): the attribute is cleared only on success
+  ([windows.zig:129](test/clients/windows.zig:129)). Fix: `defer` it.
+* **C16. Interop refusal and stop tests can hang** (Read): no timeouts
+  ([run.sh:96](test/interop/run.sh:96)).
+* **C17. Layering test misses escaped import paths** (Reproduced):
+  `"..\x2fstore/…"` passes ([layering.zig:56](test/layering/layering.zig:56)).
+  Fix: tokenize and decode string literals; refuse unknown named modules.
+* **C18. zsmbw ends with a trace when a tool can't start** (Read):
+  `try` on `rsync`, `robocopy`, and others
+  ([macos.zig:271](test/clients/macos.zig:271)); no FAIL line or summary.
+
+#### Clarity, Info, and Tests
+
+* **Spec and docs:** on case-insensitive macOS volumes the volume's own
+  matching applies, not simple folding (AGENTS.md Confinement); a
+  `--user` socket reports uid 0, so root trusts it as root, not by the
+  directory chain ([control.zig:447](src/control/control.zig:447);
+  README, SECURITY.md row 13); [smbd.h](include/smbd.h) doesn't say
+  `smbd_set_config` and the `*_changed` calls run callbacks on the
+  caller's thread; `opens` doesn't count pipes
+  ([server.zig:124](src/smb/server.zig:124)); `check`'s description
+  says type-check but it links ([build.zig:130](build.zig:130)).
+* **Code:** the SMB accept loop repeats `accept.classify`
+  ([server.zig:628](src/smb/server.zig:628)); a write timeout is logged
+  twice ([conn.zig:527](src/smb/conn.zig:527)); a failed `list` sends a
+  bare error name and the CLI says "wasn't asked"
+  ([control.zig:141](src/control/control.zig:141)); `serve --user root`
+  still warns ([serve.zig:82](src/serve.zig:82)); the page ignores a 401
+  ([index.html:122](src/web/index.html:122)); a watchdog firing as its
+  write completes drops silently ([timed.zig:97](src/shared/timed.zig:97));
+  zsmbw prints `EENOTSUP` ([macos.zig:48](test/clients/macos.zig:48))
+  and small wording slips.
+* **Secrets, defense in depth:** the users-file rewrite buffer, activity
+  rows, `Server.init`'s stack frame, and zsmbw's password strings leave
+  unwiped copies on growth; PowerShell script-block logging would record
+  zsmbw's test password.
+* **Release:** provenance is attested before the version and CHANGELOG
+  checks ([ci.yml:234](.github/workflows/ci.yml:234)); `SHA256SUMS`
+  isn't attested.
+* **Behavior to decide:** pending deletes still run when a tightening
+  change drops the client ([files.zig:766](src/smb/files.zig:766));
+  copy-chunk limits are per frame only (16 MiB per 1 KiB frame).
+* **Tests:** no fuzz seed reaches copy-chunk counting
+  ([conn.zig:2514](src/smb/conn.zig:2514)); the reply-recycle test
+  passes without `serve` recycling; the C smoke test's counters aren't
+  atomic and it reads 74 bytes, not the frame (its old `logged > 0`
+  race is gone at HEAD: 1,100 native and 200 Rosetta-for-Linux runs
+  passed); nothing tests a root rewrite keeping another owner; Windows
+  `checkConnections` accepts one share's row; `as_user_ids` doesn't
+  assert `CapPrm`.
 
 ### Root descriptor per tree
 
