@@ -49,6 +49,9 @@ pub const setting_keys = [_][]const u8{
     "encrypt",
 };
 
+/// One setting to change, as a key of `setting_keys` and its value.
+pub const SettingValue = struct { key: []const u8, value: []const u8 };
+
 pub const Share = struct {
     name: []const u8,
     path: []const u8,

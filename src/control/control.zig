@@ -128,35 +128,54 @@ pub const Hooks = struct {
     activity: *const fn (ctx: ?*anyopaque, gpa: Allocator) anyerror![]u8,
     /// Where `serve` reads `part`, freed with `store.freeSource`.
     source: *const fn (ctx: ?*anyopaque, gpa: Allocator, part: Part) anyerror!Source,
+    /// Why the store last failed (`Db.problem`), in `buf`; empty if it
+    /// can't say.
+    problem: ?*const fn (ctx: ?*anyopaque, buf: []u8) []const u8 = null,
 };
 
 /// Room for the longest reply line.
 pub const reply_max = 320;
 
+/// Room for a reply's text: what's left of the line after `err ` and the
+/// newline.
+pub const Text = [reply_max - 8]u8;
+
+/// Why a request failed, as its `err` reply says it (in `buf`): for a
+/// store that can't be read, the store's own message, escaped.
+fn failure(h: Hooks, e: anyerror, buf: *Text) []const u8 {
+    return switch (e) {
+        error.Store, error.HostFailed => {
+            var pb: [store.Problem.max]u8 = undefined;
+            const why = if (h.problem) |p| p(h.ctx, &pb) else "";
+            if (why.len == 0) return "it can't read its files; its log says why";
+            const lead = "it can't read its files: ";
+            @memcpy(buf[0..lead.len], lead);
+            return buf[0 .. lead.len + store.names.escapeInto(buf[lead.len..], why).len];
+        },
+        error.OutOfMemory => "out of memory",
+        error.UnreportablePath => "a store file's path has control characters",
+        else => @errorName(e),
+    };
+}
+
 /// The reply to a change: the connections it dropped, or why it wasn't
 /// applied.
-fn applied(dropped: anyerror!usize) Reply {
-    const n = dropped catch |e| return .{ .err = switch (e) {
-        error.Store, error.HostFailed => "it can't read its files; its log says why",
-        error.OutOfMemory => "out of memory",
-        else => @errorName(e),
-    } };
+fn applied(h: Hooks, dropped: anyerror!usize, buf: *Text) Reply {
+    const n = dropped catch |e| return .{ .err = failure(h, e, buf) };
     return .{ .ok = n };
 }
 
 /// Runs one request line against the hooks. `lines` replies are allocated
-/// with `gpa`, which the caller frees them with.
-pub fn handle(h: Hooks, gpa: Allocator, line: []const u8) Reply {
+/// with `gpa`, which the caller frees them with; `err` text may be in
+/// `buf`.
+pub fn handle(h: Hooks, gpa: Allocator, line: []const u8, buf: *Text) Reply {
     const req = parse(line) orelse return .{ .err = "unknown command" };
     return switch (req) {
-        .share => |name| applied(h.share(h.ctx, name)),
-        .user => |name| applied(h.user(h.ctx, name)),
-        .settings => applied(h.settings(h.ctx)),
+        .share => |name| applied(h, h.share(h.ctx, name), buf),
+        .user => |name| applied(h, h.user(h.ctx, name), buf),
+        .settings => applied(h, h.settings(h.ctx), buf),
         .kick => |id| if (h.kick(h.ctx, id)) .{ .ok = 1 } else .{ .err = "no such connection" },
-        .list => |what| .{ .lines = listLines(h, gpa, what) catch |e| return .{ .err = switch (e) {
-            error.UnreportablePath => "a store file's path has control characters",
-            else => @errorName(e),
-        } } },
+        .list => |what| .{ .lines = listLines(h, gpa, what) catch |e| return .{ .err = failure(h, e, buf) } },
     };
 }
 
@@ -204,8 +223,10 @@ pub fn userLine(w: *Io.Writer, u: User) Io.Writer.Error!void {
 }
 
 /// A `shareLine` (without its newline) read back; its strings point into
-/// `line`. Null when it isn't one.
+/// `line`. Null when it isn't one, or holds a control character, which no
+/// stored name, path, or comment has.
 pub fn parseShareLine(line: []const u8) ?Share {
+    if (!onlyTabs(line)) return null;
     var it = std.mem.splitScalar(u8, line, '\t');
     var s: Share = .{ .name = it.first(), .path = it.next() orelse return null };
     if (s.name.len == 0 or s.path.len == 0) return null;
@@ -219,9 +240,16 @@ pub fn parseShareLine(line: []const u8) ?Share {
     return s;
 }
 
+/// Whether `line`'s only control characters are the tabs between fields.
+fn onlyTabs(line: []const u8) bool {
+    for (line) |ch| if ((ch < 0x20 and ch != '\t') or ch == 0x7f) return false;
+    return true;
+}
+
 /// A `userLine` (without its newline) read back; its name points into
-/// `line`. Null when it isn't one.
+/// `line`. Null when it isn't one, or holds a control character.
 pub fn parseUserLine(line: []const u8) ?User {
+    if (!onlyTabs(line)) return null;
     var it = std.mem.splitScalar(u8, line, '\t');
     const name = it.first();
     const pw = it.next() orelse return null;
@@ -458,8 +486,9 @@ fn serveOne(l: *Listener, stream: net.Stream) void {
     var rbuf: [max_line + 1]u8 = undefined;
     var r: timed.Reader = .init(stream, l.io, &rbuf);
     r.timeout = timeout;
+    var text: Text = undefined;
     const reply: Reply = if (r.interface.takeDelimiter('\n')) |maybe|
-        (if (maybe) |line| handle(l.hooks, l.gpa, line) else Reply{ .err = "empty request" })
+        (if (maybe) |line| handle(l.hooks, l.gpa, line, &text) else Reply{ .err = "empty request" })
     else |_|
         Reply{ .err = "bad request" };
     defer if (reply == .lines) l.gpa.free(reply.lines);
@@ -508,12 +537,15 @@ pub const Place = struct { socket: Owned, dirs: []const Owned };
 const max_depth = 64;
 
 /// Whether a client running as user `me` trusts a control socket whose
-/// server runs as `peer`, at `place`: its own user's or root's, as `serve`
-/// checks its clients; and, for root, also that of the user who owns the
-/// socket file (`serve --user`, which makes it as root and hands it over),
-/// provided no third user could have put it there: it is a socket of
-/// `peer`'s, and each directory from its own to `/` is root's or
-/// `peer`'s, writable by no group or others (sticky or not).
+/// server is `peer`, at `place`: its own user's or root's, as `serve`
+/// checks its clients. `peer` is the user who called `listen`, which
+/// `serve --user NAME` does as root before it becomes NAME, so its socket
+/// is root's to every client. For root, also a socket bound by the user
+/// who owns its file (a `serve` started as that user, as systemd's
+/// `AmbientCapabilities` runs it), provided no third user could have put
+/// it there: it is a socket of `peer`'s, and each directory from its own
+/// to `/` is root's or `peer`'s, writable by no group or others (sticky or
+/// not).
 pub fn trusts(me: u32, peer: u32, place: ?Place) bool {
     if (peer == me or peer == 0) return true;
     if (me != 0) return false;
@@ -640,7 +672,10 @@ pub const ListResult = union(enum) {
     /// No server is running (so nothing is ephemeral).
     no_server,
     denied,
-    /// Anything else, as text (static, or in the caller's buffer).
+    /// The server answered with an error, this one (in the caller's
+    /// buffer, escaped).
+    refused: []const u8,
+    /// It couldn't be asked, as text (static, or in the caller's buffer).
     failed: []const u8,
 };
 
@@ -663,7 +698,7 @@ pub fn fetchList(io: Io, gpa: Allocator, path: []const u8, what: List, buf: []u8
     r.timeout = timeout;
     const head = (r.interface.takeDelimiter('\n') catch return canceledOr(r.err, ListResult{ .failed = "no reply (timed out?)" })) orelse return .{ .failed = "no reply" };
     const count = parseListHead(head) orelse {
-        if (parseReply(head)) |reply| if (reply == .err) return .{ .failed = keep(buf, reply.err) };
+        if (parseReply(head)) |reply| if (reply == .err) return .{ .refused = keep(buf, reply.err) };
         return .{ .failed = "unreadable reply" };
     };
     // The rest is the lines, whatever their length (activity is one long
@@ -690,10 +725,12 @@ pub const Reach = union(enum) {
     /// This user may not ask; the change goes to the file, as it would
     /// without a socket.
     denied,
-    /// That `serve` reads `part` elsewhere (a path in the caller's buffer),
-    /// so the change wouldn't reach it.
+    /// That `serve` reads `part` elsewhere (a path in the caller's buffer,
+    /// escaped for display), so the change wouldn't reach it.
     elsewhere: Source,
-    /// It couldn't be told, as text (static, or in the caller's buffer).
+    /// It answered with an error, this one (in the caller's buffer).
+    refused: []const u8,
+    /// It couldn't be asked, as text (static, or in the caller's buffer).
     failed: []const u8,
 };
 
@@ -707,6 +744,7 @@ pub fn reach(io: Io, gpa: Allocator, path: []const u8, part: Part, mine: Source,
         .lines => |l| l,
         .no_server => return .no_server,
         .denied => return .denied,
+        .refused => |why| return .{ .refused = why },
         .failed => |why| return .{ .failed = why },
     };
     defer gpa.free(lines);
@@ -744,10 +782,10 @@ pub fn elsewhereMessage(buf: []u8, part: Part, theirs: Source, mine: Source) []c
     return w.buffered();
 }
 
+/// Text from the server, kept in `buf` for the caller to show: escaped,
+/// since whoever answers on the socket chose it.
 fn keep(buf: []u8, t: []const u8) []const u8 {
-    const n = @min(buf.len, t.len);
-    @memcpy(buf[0..n], t[0..n]);
-    return buf[0..n];
+    return store.names.escapeInto(buf, t);
 }
 
 // ---------------------------------------------------------------- tests
@@ -836,7 +874,8 @@ const Count = struct {
         // Longer than any reply buffer, as real activity is.
         return std.fmt.allocPrint(gpa, "{{\"connections\":[],\"pad\":\"{s}\"}}\n", .{@as([4000]u8, @splat('x'))});
     }
-    fn listUsers(_: ?*anyopaque, gpa: Allocator) anyerror![]User {
+    fn listUsers(ctx: ?*anyopaque, gpa: Allocator) anyerror![]User {
+        if (from(ctx).store_fails) return error.Store;
         const users = try gpa.alloc(User, 2);
         errdefer gpa.free(users);
         const hal = try gpa.dupe(u8, "hal");
@@ -855,22 +894,29 @@ const Count = struct {
             .users => .stdin,
         };
     }
+    /// Its store's last problem names a file with an escape sequence.
+    fn problem(_: ?*anyopaque, buf: []u8) []const u8 {
+        const t = "cannot read /var/lib/\x1b[2Jzsmbd/users: AccessDenied";
+        @memcpy(buf[0..t.len], t);
+        return buf[0..t.len];
+    }
     fn hooks(c: *Count) Hooks {
-        return .{ .ctx = c, .share = share, .user = user, .settings = settings, .kick = kick, .users = listUsers, .shares = listShares, .activity = activity, .source = source };
+        return .{ .ctx = c, .share = share, .user = user, .settings = settings, .kick = kick, .users = listUsers, .shares = listShares, .activity = activity, .source = source, .problem = problem };
     }
 };
 
 test "requests run the hooks" {
     var c: Count = .{};
     const h = c.hooks();
-    try testing.expectEqual(@as(usize, 2), handle(h, testing.allocator, "share docs").ok);
+    var t: Text = undefined;
+    try testing.expectEqual(@as(usize, 2), handle(h, testing.allocator, "share docs", &t).ok);
     try testing.expectEqualStrings("docs", c.last[0..c.last_len]);
-    try testing.expectEqual(@as(usize, 2), handle(h, testing.allocator, "share Team files").ok);
-    try testing.expectEqual(@as(usize, 1), handle(h, testing.allocator, "user art").ok);
-    try testing.expectEqual(@as(usize, 3), handle(h, testing.allocator, "settings").ok);
-    try testing.expectEqualStrings("unknown command", handle(h, testing.allocator, "reboot").err);
-    try testing.expectEqual(@as(usize, 1), handle(h, testing.allocator, "kick 7").ok);
-    try testing.expectEqualStrings("no such connection", handle(h, testing.allocator, "kick 8").err);
+    try testing.expectEqual(@as(usize, 2), handle(h, testing.allocator, "share Team files", &t).ok);
+    try testing.expectEqual(@as(usize, 1), handle(h, testing.allocator, "user art", &t).ok);
+    try testing.expectEqual(@as(usize, 3), handle(h, testing.allocator, "settings", &t).ok);
+    try testing.expectEqualStrings("unknown command", handle(h, testing.allocator, "reboot", &t).err);
+    try testing.expectEqual(@as(usize, 1), handle(h, testing.allocator, "kick 7", &t).ok);
+    try testing.expectEqualStrings("no such connection", handle(h, testing.allocator, "kick 8", &t).err);
     try testing.expectEqual(@as(usize, 2), c.shares);
     try testing.expectEqual(@as(usize, 1), c.users);
     try testing.expectEqual(@as(usize, 1), c.reloads);
@@ -1040,8 +1086,43 @@ test "a change serve can't apply is reported, not counted as applied" {
     const l = try Listener.start(testing.allocator, testing.io, path, c.hooks(), null);
     defer l.stop();
     var nb: [reply_max]u8 = undefined;
+    // Why, from the store, escaped: it names a file, which may hold anything.
+    const why = "it can't read its files: cannot read /var/lib/\\x1b[2Jzsmbd/users: AccessDenied";
     const r = try notify(testing.io, path, "user hal", &nb);
-    try testing.expectEqualStrings("it can't read its files; its log says why", r.refused);
+    try testing.expectEqualStrings(why, r.refused);
+    // A list it can't make is an answer too, not a failure to ask.
+    try testing.expectEqualStrings(why, (try fetchList(testing.io, testing.allocator, path, .users, &nb)).refused);
+    // Without the store's word for it, the log has it.
+    var h = c.hooks();
+    h.problem = null;
+    var t: Text = undefined;
+    try testing.expectEqualStrings("it can't read its files; its log says why", handle(h, testing.allocator, "user hal", &t).err);
+}
+
+test "a reply's text is shown escaped, and list lines with control characters are refused" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try tmpSocket(&tmp, &pbuf);
+    if (path.len > max_path) return error.SkipZigTest;
+    // Whoever binds the socket says what they like.
+    var server = try (try net.UnixAddress.init(path)).listen(testing.io, .{});
+    defer server.deinit(testing.io);
+    var nb: [reply_max]u8 = undefined;
+    var told = try testing.io.concurrent(notify, .{ testing.io, path, "settings", &nb });
+    const held = try server.accept(testing.io);
+    defer held.close(testing.io);
+    var wbuf: [64]u8 = undefined;
+    var w = held.writer(testing.io, &wbuf);
+    try w.interface.writeAll("err no\x1b]0;owned\x07\xc2\x9b2J\n");
+    try w.interface.flush();
+    try testing.expectEqualStrings("no\\x1b]0;owned\\x07\\x9b2J", (try told.await(testing.io)).refused);
+
+    try testing.expect(parseShareLine("docs\t/srv\x1b[2J") == null);
+    try testing.expect(parseShareLine("docs\t/srv\t# hi\x07") == null);
+    try testing.expect(parseUserLine("hal\x1b[1m\tpassword") == null);
+    try testing.expect(parseUserLine("hal\tpassword\r") == null);
+    try testing.expectEqualStrings("hi", parseShareLine("docs\t/srv\tread-only\t# hi").?.comment);
 }
 
 test "a silent client times out, and the server goes on serving" {
@@ -1256,8 +1337,13 @@ test "fuzz: control requests and replies" {
             };
             _ = parseReply(in);
             _ = parseListHead(in);
-            if (parseShareLine(in)) |sh| try testing.expect(sh.name.len > 0 and sh.path.len > 0);
-            if (parseUserLine(in)) |u| try testing.expect(u.name.len > 0);
+            if (parseShareLine(in)) |sh| try testing.expect(sh.name.len > 0 and sh.path.len > 0 and !store.names.hasControl(sh.path) and !store.names.hasControl(sh.comment));
+            if (parseUserLine(in)) |u| try testing.expect(u.name.len > 0 and !store.names.hasControl(u.name));
+            // Reply text as clients show it: no control character, valid
+            // UTF-8, within the room given.
+            var eb: [reply_max]u8 = undefined;
+            const shown = keep(&eb, in);
+            try testing.expect(!store.names.hasControl(shown) and std.unicode.utf8ValidateSlice(shown));
             if (parseSourceLine(in)) |sl| if (sl.source == .file) {
                 try testing.expect(sl.source.file[0] == '/' and !store.names.hasControl(sl.source.file));
             };

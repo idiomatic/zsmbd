@@ -119,8 +119,29 @@ async function api(method, path, body) {
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   const data = await r.json().catch(() => ({}));
+  // The session ended (sign-out elsewhere, a restart of `zsmbd web`, 12
+  // idle hours): back to the sign-in form, saying why.
+  if (r.status === 401 && path !== "/api/login") {
+    sessionStorage.removeItem(sessionKey);
+    signedOut();
+    show($("login-msg"), "Your session ended; sign in again with the link `zsmbd web` printed.", "warn");
+  }
   if (!r.ok) throw new Error(data.error || r.statusText);
   return data;
+}
+
+// What a saved change came to: the connections it disconnected, and a
+// warning when the running serve didn't apply it or wasn't told.
+function outcome(r, disconnected) {
+  const n = r.disconnected || 0;
+  const parts = [];
+  if (n) parts.push(disconnected(n));
+  if (r.warning) parts.push(r.warning);
+  return parts.join(" ");
+}
+
+function connections(n) {
+  return n + " connection" + (n === 1 ? "" : "s");
 }
 
 function show(el, text, kind) {
@@ -186,15 +207,28 @@ async function saveShare(share, field, box) {
   }
   const boxes = box.closest(".toggles").querySelectorAll("input");
   boxes.forEach((b) => (b.disabled = true));
+  let r;
   try {
-    const r = await api("PUT", "/api/shares", { ...share, [field]: box.checked });
-    await loadShares();
-    show($("shares-msg"), r.disconnected ? share.name + ": " + r.disconnected + " connection" + (r.disconnected === 1 ? "" : "s") + " disconnected." : "", "warn");
+    r = await api("PUT", "/api/shares", { ...share, [field]: box.checked });
   } catch (e) {
     box.checked = !box.checked;
     boxes.forEach((b) => (b.disabled = false));
     show($("shares-msg"), share.name + ": " + e.message, "err");
+    return;
   }
+  // Until the list is redrawn, this row sends what was saved.
+  share[field] = box.checked;
+  const said = outcome(r, (n) => connections(n) + " disconnected.");
+  const loaded = await loadShares();
+  if (loaded === true) {
+    show($("shares-msg"), said ? share.name + ": " + said : "", "warn");
+    return;
+  }
+  // Saved, but the list wasn't redrawn: this row's switches show the
+  // saved state, and work again.
+  boxes.forEach((b) => (b.disabled = false));
+  show($("shares-msg"), share.name + ": saved" + (said ? "; " + said : ".") +
+    " But the shares couldn't be reloaded: " + loaded, "err");
 }
 
 function drawShares(shares) {
@@ -246,11 +280,14 @@ function drawShares(shares) {
   }
 }
 
+// Draws the shares; true, or why they couldn't be loaded (also shown).
 async function loadShares() {
   try {
     drawShares(await api("GET", "/api/shares"));
+    return true;
   } catch (e) {
     show($("shares-msg"), "Can't load the shares: " + e.message, "err");
+    return e.message;
   }
 }
 
@@ -263,6 +300,8 @@ function signedIn() {
 }
 
 function signedOut() {
+  show($("shares-msg"), "");
+  show($("smb-msg"), "");
   $("who").hidden = true;
   $("login-view").hidden = false;
   $("smb-view").hidden = true;
@@ -302,9 +341,9 @@ $("smb-form").addEventListener("submit", async (ev) => {
     const r = await api("PUT", "/api/users", { name: $("smb-user").value, password: pw });
     $("smb-pw").value = $("smb-pw2").value = "";
     // A new password ends the sessions signed in with the old one.
-    const n = r.disconnected || 0;
-    show(msg, "SMB password set." + (n ? " " + n + " connection" + (n === 1 ? "" : "s") +
-      " signed in as this user disconnected; each signs in again with the new password." : ""), "ok");
+    const said = outcome(r, (n) => connections(n) +
+      " signed in as this user disconnected; each signs in again with the new password.");
+    show(msg, "SMB password set." + (said ? " " + said : ""), r.warning ? "warn" : "ok");
   } catch (e) {
     show(msg, "Password not set: " + e.message, "err");
   }

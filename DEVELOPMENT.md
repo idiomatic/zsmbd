@@ -69,10 +69,6 @@ finding.
   folding ([handshake.zig:457](src/smb/handshake.zig:457)); the
   ephemeral-name refusal is bypassed the same way. Fix: prefer an exact
   match; reject fold-equal duplicates (move `fold.zig` to `shared/`).
-* **S14. Root's list commands print socket replies raw** (Read):
-  `listFromServe` and `err` text reach root's terminal with escapes
-  ([cli.zig:353](src/cli.zig:353)). Fix: parse and re-format lines;
-  escape control characters.
 * **S15. Release takes any `dist-*` artifact** (Read): the release job
   merges every matching artifact unchecked
   ([ci.yml:229](.github/workflows/ci.yml:229)), and jobs run unpinned
@@ -112,16 +108,6 @@ finding.
   memory pressure `sendmsg` blocks despite `POLLOUT`
   ([timed.zig:62](src/shared/timed.zig:62)). Fix: watch every write with
   a deadline, or narrow the spec and add a `Limit:`.
-* **C10. Store fsync failure ignored** (Read): the rename goes ahead
-  ([textfile.zig:196](src/store/textfile.zig:196)), and the directory
-  isn't synced. Fix: fail, and sync the directory.
-* **C11. Partial settings PUT not told to `serve`** (Read):
-  `putSettings` returns before `tell("settings")` on a later key's
-  failure ([web/server.zig:757](src/web/server.zig:757)). Fix: one store
-  edit, or tell after any write.
-* **C12. Page loses the reload error after a save** (Read): `saveShare`
-  overwrites `loadShares`'s error and leaves the switches disabled
-  ([index.html:189](src/web/index.html:189)).
 * **C13. zsmbw sends non-ASCII to PowerShell garbled** (Read): stdin is
   read in the console code page
   ([windows.zig:264](test/clients/windows.zig:264)). Fix: Base64 values.
@@ -136,34 +122,21 @@ finding.
 * **C18. zsmbw ends with a trace when a tool can't start** (Read):
   `try` on `rsync`, `robocopy`, and others
   ([macos.zig:271](test/clients/macos.zig:271)); no FAIL line or summary.
-* **C19. The console doesn't show a change `serve` didn't apply**
-  (Read): the control socket now answers `err` when `serve` can't apply
-  a change, and the CLI warns, but the console only logs it
-  ([web/server.zig:461](src/web/server.zig:461)) and answers OK. Fix:
-  return the reason with the response and show it on the page.
 
 #### Clarity, Info, and Tests
 
-* **Spec and docs:** a
-  `--user` socket reports uid 0, so root trusts it as root, not by the
-  directory chain ([control.zig:447](src/control/control.zig:447);
-  README, SECURITY.md row 13); [smbd.h](include/smbd.h) doesn't say
+* **Spec and docs:** [smbd.h](include/smbd.h) doesn't say
   `smbd_set_config` and the `*_changed` calls run callbacks on the
   caller's thread; `opens` doesn't count pipes
   ([server.zig:124](src/smb/server.zig:124)); `check`'s description
   says type-check but it links ([build.zig:130](build.zig:130)).
 * **Code:** the SMB accept loop repeats `accept.classify`
   ([server.zig:628](src/smb/server.zig:628)); a write timeout is logged
-  twice ([conn.zig:527](src/smb/conn.zig:527)); a failed `list` sends a
-  bare error name and the CLI says "wasn't asked"
-  ([control.zig:141](src/control/control.zig:141)); `serve --user root`
-  still warns ([serve.zig:82](src/serve.zig:82)); the page ignores a 401
-  ([index.html:122](src/web/index.html:122)); a watchdog firing as its
+  twice ([conn.zig:527](src/smb/conn.zig:527)); a watchdog firing as its
   write completes drops silently ([timed.zig:97](src/shared/timed.zig:97));
   zsmbw prints `EENOTSUP` ([macos.zig:48](test/clients/macos.zig:48))
   and small wording slips.
-* **Secrets, defense in depth:** the users-file rewrite buffer,
-  `Server.init`'s stack frame, and zsmbw's password strings leave
+* **Secrets, defense in depth:** `Server.init`'s stack frame, and zsmbw's password strings leave
   unwiped copies on growth; PowerShell script-block logging would record
   zsmbw's test password.
 * **Release:** provenance is attested before the version and CHANGELOG

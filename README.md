@@ -236,7 +236,8 @@ address bar. The session is no cookie: the page keeps it for its own tab
 (it survives a reload, and no other port on the host sees it) and sends it
 with each request, so a new tab signs in again with the link. The token
 and its sessions end with the process, and nothing prints the link again:
-restart `zsmbd web` for a new one.
+restart `zsmbd web` for a new one. A page whose session has ended
+returns to the sign-in form, saying so.
 
 The console works like the CLI: it edits the files, then tells a running
 `serve` through its [control socket](#control-socket), which re-reads them
@@ -247,7 +248,10 @@ the live activity and can disconnect a client; with no `serve` answering,
 it lists its files and has no activity. Like the CLI, it refuses a change
 a running `serve` wouldn't read (HTTP 409), or couldn't be asked about
 (502, as are its lists and activity then); every failure of its JSON API
-is `{"error": "…"}`. It holds at most 64 connections, 16 per host;
+is `{"error": "…"}`. A saved change answers `{"ok": true,
+"disconnected": N}`, with a `"warning"` when a running `serve` didn't
+apply it or wasn't told, and the page shows that warning; a settings
+change with several keys is written in one go, or not at all. It holds at most 64 connections, 16 per host;
 each request has 30 s to arrive, and each write of a response 30 s to be
 taken.
 
@@ -282,8 +286,11 @@ naming the file. NAME is a user name, not a number; an unknown user, or
 `--user` from anyone but root naming another user, exits 1, and naming
 yourself does nothing. `--user LOGIN:PASSWORD` (0.3's SMB login) exits 2:
 logins go in `--users FILE`. Root's CLI and console reach the `serve`
-through its socket, which they trust when it belongs to NAME and no other
-user can write its directory or any above it.
+through its socket, which `serve` binds as root before it becomes NAME,
+so they trust it as root's. (A `serve` started as NAME itself, as the
+`AmbientCapabilities` unit below runs it, binds its socket as NAME; root
+trusts that one when the socket belongs to NAME and no other user can
+write its directory or any above it.)
 
 A systemd unit with `--user` (the files in `/var/lib/zsmbd`, owned by
 `zsmbd`):
@@ -358,14 +365,22 @@ of JSON), and `list sources` (where `serve` keeps its settings and shares,
 and its users: a file's absolute path, `memory`, or `stdin`). It replies
 `ok N` (N connections dropped), `err TEXT`, or `list N` and then N lines;
 each read and write gives up after 2 s at both ends. A change `serve`
-couldn't apply (it can't read its files, say) gets `err`, and the CLI
-warns, still exiting 0 since the file was written; the console logs it:
+couldn't apply (it can't read its files, say) gets `err` with the
+store's own message, and the CLI warns, still exiting 0 since the file
+was written; the console answers with a `warning`, which the page shows:
 
 ```
 zsmbd: warning: the change is saved, but
 the running server didn't apply it: it can't
-read its files; its log says why
-``` `user list` and
+read its files: cannot read
+/var/lib/zsmbd/users: AccessDenied
+```
+
+A list `serve` couldn't make is reported the same way ("the running
+serve couldn't list its users: …"), apart from a `serve` that couldn't
+be asked at all. Whatever arrives on the socket is shown with its
+control characters escaped (`\x1b`), and the CLI prints `serve`'s
+lists only after parsing each line. `user list` and
 `share list` use it, and the
 [web console](#web-console) uses all of it. With no server running, the
 CLI says nothing about it.
@@ -393,7 +408,9 @@ defaults.
 
 Every command takes the same flags. A file's directory is created only by
 its first write, so commands that only read create nothing. A rewrite
-keeps a symlink (the file it names is replaced), but only one in a
+goes to a new file, synced to disk, that then replaces the old one, and
+the directory is synced after, so a crash leaves the old file or the new
+one; a failed sync fails the change. A rewrite keeps a symlink (the file it names is replaced), but only one in a
 directory root or the writer owns and no group or others can write; a
 link elsewhere, or to a missing file, is refused ("it goes through a
 symbolic link in DIR, which another user can write"). It keeps the mode,

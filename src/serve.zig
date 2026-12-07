@@ -78,7 +78,7 @@ pub fn run(c: *Cli) !void {
     if (drop_to) |a| {
         try dropPrivileges(a);
         try checkStoreReadable(c, a);
-    } else if (std.c.geteuid() == 0) warnRoot();
+    } else if (user_arg == null and std.c.geteuid() == 0) warnRoot();
 
     sv.warnGuestShares();
     try shutdown.install();
@@ -267,7 +267,7 @@ const Serving = struct {
     srv: *smbd.Server,
 
     fn hooks(s: *Serving) control.Hooks {
-        return .{ .ctx = s, .share = share, .user = user, .settings = settings, .kick = kick, .users = users, .shares = shares, .activity = activity, .source = source };
+        return .{ .ctx = s, .share = share, .user = user, .settings = settings, .kick = kick, .users = users, .shares = shares, .activity = activity, .source = source, .problem = problem };
     }
 
     fn from(ctx: ?*anyopaque) *Serving {
@@ -325,6 +325,11 @@ const Serving = struct {
     /// a file created or moved since the start compares alike.
     fn source(ctx: ?*anyopaque, gpa: Allocator, part: store.Part) anyerror!store.Source {
         return from(ctx).c.db.source(gpa, part);
+    }
+
+    /// Why the store last failed, for the control socket's `err` replies.
+    fn problem(ctx: ?*anyopaque, buf: []u8) []const u8 {
+        return from(ctx).c.db.problem(buf);
     }
 
     /// One line of JSON, which the web console passes to its page unread.

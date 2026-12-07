@@ -190,9 +190,28 @@ pub const File = struct {
             af.file.setOwner(f.io, o.uid, o.gid) catch |e| return f.ioFail(e, "cannot set the owner of", f.path);
         }
         af.file.writeStreamingAll(f.io, data) catch |e| return f.ioFail(e, "cannot write", f.path);
-        af.file.sync(f.io) catch |e| if (e == error.Canceled) return error.Canceled;
+        // On disk before it takes the old file's place, or a crash could
+        // leave an empty or cut-short file there.
+        af.file.sync(f.io) catch |e| return f.ioFail(e, "cannot write", f.path);
         af.replace(f.io) catch |e| return f.ioFail(e, "cannot replace", f.path);
+        // And the rename, or a crash could bring the old file back.
+        if (!syncDir(t.dir)) return fail(f.report, "cannot sync the directory of {s}; the change is written but may not survive a crash", .{f.path});
         f.stamp = try f.current();
+    }
+
+    /// Makes a rename in `dir` durable: false when the sync fails. Some
+    /// file systems refuse to sync a directory (EINVAL, ENOTSUP, or EBADF
+    /// for one opened read-only), which counts as done. Not through `Io`,
+    /// whose sync takes those refusals for bugs.
+    fn syncDir(dir: Io.Dir) bool {
+        while (true) {
+            if (std.c.fsync(dir.handle) == 0) return true;
+            switch (std.c.errno(@as(c_int, -1))) {
+                .INTR => continue,
+                .INVAL, .BADF, .OPNOTSUPP, .ROFS => return true,
+                else => return false,
+            }
+        }
     }
 
     /// Where a write goes: the directory to replace a name in, and the

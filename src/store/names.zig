@@ -6,7 +6,8 @@
 //! start comments, `:` separates a users-file line's fields, and the
 //! control socket's list lines are separated by tabs. Whether a share's
 //! directory exists is policy's question, asked only when a share is
-//! added or changed.
+//! added or changed. Text that comes from elsewhere (a control socket's
+//! reply) is shown escaped (`writeEscaped`).
 
 const std = @import("std");
 
@@ -45,6 +46,60 @@ fn spaceAtEdge(s: []const u8) bool {
 /// may (setting values included): it would reach a terminal or split a line.
 pub fn hasControl(s: []const u8) bool {
     return hasBadChar(s, "");
+}
+
+/// One piece of text as `writeEscaped` shows it: `\xNN` for a control
+/// character (C0, DEL, or C1, U+0080 to U+009F) or a byte that isn't
+/// UTF-8, else the bytes as they are; `len` is how much of the input it
+/// covers.
+const Piece = struct { esc: ?u8, len: usize };
+
+fn pieceAt(s: []const u8, i: usize) Piece {
+    const b = s[i];
+    if (b < 0x80) return .{ .esc = if (b < 0x20 or b == 0x7f) b else null, .len = 1 };
+    const n = std.unicode.utf8ByteSequenceLength(b) catch return .{ .esc = b, .len = 1 };
+    if (i + n > s.len) return .{ .esc = b, .len = 1 };
+    const cp = std.unicode.utf8Decode(s[i..][0..n]) catch return .{ .esc = b, .len = 1 };
+    if (cp <= 0x9f) return .{ .esc = @intCast(cp), .len = n };
+    return .{ .esc = null, .len = n };
+}
+
+/// Writes `s` for a terminal or a log: its control characters, and bytes
+/// that aren't UTF-8, as `\xNN`, so text from another process (a control
+/// socket's reply) can't send escape sequences or split a line.
+pub fn writeEscaped(w: *std.Io.Writer, s: []const u8) std.Io.Writer.Error!void {
+    var i: usize = 0;
+    while (i < s.len) {
+        const p = pieceAt(s, i);
+        if (p.esc) |b| try w.print("\\x{x:0>2}", .{b}) else try w.writeAll(s[i..][0..p.len]);
+        i += p.len;
+    }
+}
+
+/// `s` escaped as `writeEscaped` does, in `buf`, cut before the first
+/// character that wouldn't fit.
+pub fn escapeInto(buf: []u8, s: []const u8) []const u8 {
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < s.len) {
+        const p = pieceAt(s, i);
+        const need: usize = if (p.esc != null) 4 else p.len;
+        if (n + need > buf.len) break;
+        if (p.esc) |b| {
+            _ = std.fmt.bufPrint(buf[n..], "\\x{x:0>2}", .{b}) catch unreachable;
+        } else @memcpy(buf[n..][0..p.len], s[i..][0..p.len]);
+        n += need;
+        i += p.len;
+    }
+    return buf[0..n];
+}
+
+/// `s` escaped as `writeEscaped` does, allocated with `gpa`.
+pub fn escapeAlloc(gpa: std.mem.Allocator, s: []const u8) std.mem.Allocator.Error![]u8 {
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    errdefer out.deinit();
+    writeEscaped(&out.writer, s) catch return error.OutOfMemory;
+    return out.toOwnedSlice();
 }
 
 pub fn userName(name: []const u8) Error!void {
@@ -98,4 +153,19 @@ test "names" {
     try sharePath("/srv/no/such/dir");
     try t.expectError(error.PathNotAbsolute, sharePath("srv"));
     try t.expectError(error.InvalidPath, sharePath("/srv\x1b[2J"));
+}
+
+test "escaping leaves text alone and shows control characters" {
+    const t = std.testing;
+    var buf: [64]u8 = undefined;
+    try t.expectEqualStrings("caf\xc3\xa9 \\ ok", escapeInto(&buf, "caf\xc3\xa9 \\ ok"));
+    try t.expectEqualStrings("a\\x1b]0;x\\x07b\\x09c\\x7f", escapeInto(&buf, "a\x1b]0;x\x07b\tc\x7f"));
+    // C1 controls (CSI as U+009B) and bytes that aren't UTF-8.
+    try t.expectEqualStrings("\\x9b2J\\xff\\xc3", escapeInto(&buf, "\xc2\x9b2J\xff\xc3"));
+    // Cut before what doesn't fit, never inside an escape or a character.
+    try t.expectEqualStrings("ab", escapeInto(buf[0..5], "ab\x1b"));
+    try t.expectEqualStrings("a", escapeInto(buf[0..2], "a\xc3\xa9"));
+    const a = try escapeAlloc(t.allocator, "x\ny");
+    defer t.allocator.free(a);
+    try t.expectEqualStrings("x\\x0ay", a);
 }

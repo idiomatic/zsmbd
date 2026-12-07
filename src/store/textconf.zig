@@ -141,9 +141,15 @@ pub const Conf = struct {
     }
 
     pub fn setSetting(c: *Conf, key: []const u8, value: []const u8) Error!void {
+        return c.setSettings(&.{.{ .key = key, .value = value }});
+    }
+
+    /// Sets each setting in one rewrite: all of them, or, on a failure,
+    /// none.
+    pub fn setSettings(c: *Conf, values: []const db.SettingValue) Error!void {
         var ed = try c.edit();
         defer ed.deinit();
-        try ed.set(ed.global(), key, value);
+        for (values) |v| try ed.set(ed.global(), v.key, v.value);
         try c.commit(&ed);
     }
 

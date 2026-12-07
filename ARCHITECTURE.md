@@ -87,7 +87,8 @@ sessions ended). Both unwind and exit 0. `SA_RESETHAND` lets a second signal
 kill at once, in case a stop hangs.
 
 Other CLI commands change the same files and exit. Files are replaced
-atomically, so the CLI and `zsmbd web` can run beside `serve`, which
+atomically (the new file synced before the rename, the directory after),
+so the CLI and `zsmbd web` can run beside `serve`, which
 rereads a changed file at its next lookup (section 4); both also tell
 `serve` through the control socket (section 8), so it drops connections at
 once and reloads changed settings. Hand edits to settings apply on the next
@@ -1286,7 +1287,8 @@ hold all 64 connections by reconnecting at least every 30 s.
   sends on its own signs a request in, and a console on another port of the
   same host never sees it. A new tab signs in again. Sessions expire after
   12 hours of inactivity (sliding), and end at `POST /api/logout` or with
-  the process.
+  the process. Any 401 but sign-in's sends the page back to the sign-in
+  form, saying the session ended.
 - **CSRF**: every POST, PUT, and DELETE must carry `X-Zsmbd: 1`. Browsers
   won't add a custom header to a cross-origin request without a CORS
   preflight, which the server never grants; nor do they add the bearer
@@ -1310,8 +1312,8 @@ hold all 64 connections by reconnecting at least every 30 s.
 | `GET /api/activity` | Live connections, recent events, and counters, from `serve` (below). |
 | `POST /api/kick` | Drop a connection by ID (`{"id"}`): 404 if `serve` has none, 503 if no `serve` answers. |
 | `GET`, `PUT`, `DELETE /api/shares` | List, create or replace, and delete shares. |
-| `GET`, `PUT`, `DELETE /api/users` | List users (`name`, `has_password`, `ephemeral`); create a user if missing and set its SMB password (`password`, hashed on the server) or clear it (`no_password`), answering `{"ok":true,"disconnected":N}`; delete one. An empty or absent password is left unchanged, setting and clearing at once is refused, and so are unknown fields. |
-| `GET`, `PUT /api/settings` | Read all settings with defaults and help text; update any subset, answering `{"ok":true,"disconnected":N}`. |
+| `GET`, `PUT`, `DELETE /api/users` | List users (`name`, `has_password`, `ephemeral`); create a user if missing and set its SMB password (`password`, hashed on the server) or clear it (`no_password`); delete one; each change answering `{"ok":true,"disconnected":N}`, plus `"warning"` (below). An empty or absent password is left unchanged, setting and clearing at once is refused, and so are unknown fields. |
+| `GET`, `PUT /api/settings` | Read all settings with defaults and help text; update any subset in one rewrite (all or none), answering `{"ok":true,"disconnected":N}`, plus `"warning"` (below). |
 
 Every failure is JSON `{"error"}` with the CLI's messages: 400 for
 validation; 404 for a name not found; 409 for an ephemeral entry, users
@@ -1329,16 +1331,21 @@ imports `smb/`.
 
 - **Changes.** After a share change or deletion it sends `share NAME`;
   after a user's password is set or cleared, or the user deleted, `user
-  NAME`; after a settings save, `settings`. The reply's `ok N` is the
-  `disconnected` count of `PUT` and `DELETE /api/shares`, `PUT
-  /api/users`, and `PUT /api/settings` (which the page doesn't use yet); with no `serve` answering it is 0, and `serve` sees the
-  change at its next lookup.
+  NAME`; after a settings save (every key in one rewrite,
+  `Db.setSettings`), `settings`. The reply's `ok N` is the
+  `disconnected` count of `PUT` and `DELETE /api/shares` and
+  `/api/users`, and `PUT /api/settings` (`Admin.Told`); with no `serve`
+  answering it is 0, and `serve` sees the change at its next lookup. When
+  a running `serve` answers `err`, or can't be told, the change is still
+  saved and the response adds `"warning":"The change is saved, but …"`,
+  which the page shows beside the share or the password form.
 - **Lists.** `GET /api/shares` and `GET /api/users` ask `serve` for
   `list shares` and `list users`, so its ephemeral entries show, marked,
   read back with `control.parseShareLine` and `parseUserLine`. With no
   `serve` answering (or permission denied on its socket), they list the
   files; when one answers but its list can't be had, 502 ("the running
-  serve couldn't be asked for its shares (…)").
+  serve couldn't be asked for its shares (…)", or, when it answered
+  `err`, "the running serve couldn't list its shares: …").
 - **Ephemeral entries.** Before a change, the console looks the name up in
   those lists and answers 409 if `serve` marks it ephemeral. With a
   control path set, it writes nothing unless the lists came back or no
@@ -1449,13 +1456,15 @@ for what only it knows.
   fails, `serve` runs without a socket and warns, as for other socket
   failures. The private directory's path is at most 3 bytes longer than
   the socket's (`.zXXXX/s` beside a very short name); the 100-byte limit
-  is checked on the socket's. Clients check the server's user first (`control.trusts`):
-  every client trusts a `serve` running as itself or root, and a root
-  client also one running as the socket file's owner, when the file is a
-  socket and its directory and every one above it belong to root or that
-  owner with no group or other write permission (sticky `/tmp` included;
-  more than 64 levels aren't trusted), so no third user could have bound
-  it. So root's CLI and console reach a `serve --user`. A
+  is checked on the socket's. Clients check the server's user first (`control.trusts`),
+  which is the user who called `listen` (`SO_PEERCRED`, `getpeereid`):
+  every client trusts a socket bound by itself or root, and so a `serve
+  --user`'s, which binds as root before it drops; a root client also
+  trusts one bound by the socket file's owner (a `serve` started as that
+  user), when the file is a socket and its directory and every one above
+  it belong to root or that owner with no group or other write permission
+  (sticky `/tmp` included; more than 64 levels aren't trusted), so no
+  third user could have bound it. A
   leftover socket is replaced only when connecting to it is refused; a
   live one, one that can't be tried (another user's), and a file of any
   other kind are left in place, and `serve` runs without a socket (a
@@ -1480,18 +1489,29 @@ for what only it knows.
   ```
 
   `N` after `ok` counts connections dropped. A change `serve` couldn't
-  apply (its hooks fail: it can't read its files, the settings don't
-  parse, or memory ran out) is `err`, not `ok 0` (`control.applied`):
-  `err it can't read its files; its log says why`, `err out of memory`,
-  or the error's name. The CLI then warns "the change is saved, but the
-  running server didn't apply it: TEXT" (still exit 0: the file was
-  written), and the console logs "serve refused …". A request names only what
+  apply, or a list it couldn't make (its hooks fail: it can't read its
+  files, the settings don't parse, or memory ran out) is `err`, not
+  `ok 0` (`control.applied`, `control.failure`): `err it can't read its
+  files: PROBLEM`, with the store's message (`Hooks.problem`, from
+  `Db.problem`) escaped and cut to the reply line, or `; its log says
+  why` without one; `err out of memory`; or the error's name. The CLI
+  then warns "the change is saved, but the running server didn't apply
+  it: TEXT" (still exit 0: the file was written), and the console answers
+  with a `warning`; for a list, the CLI warns "the running serve couldn't
+  list its users: TEXT", apart from "a running serve couldn't be asked
+  (…)" when no reply came (`ListResult.refused` and `failed`, likewise
+  `Reach`). Clients show any reply text escaped (`names.escapeInto`:
+  C0, DEL, and C1 controls and bytes that aren't UTF-8 as `\xNN`), since
+  the socket's binder chose it. A request names only what
   changed, so it can make the server do no more than re-check. The hooks
   return `serve`'s `User` and `Share` records, serialized only on the
   socket as the lines `user list` and `share list` print
   (`control.userLine` and `shareLine`: tab-separated, with `ephemeral` on
   `serve`'s own entries); `parseUserLine` and `parseShareLine` read them
-  back. `list sources` answers `config\tPATH|memory` and
+  back, refusing a line with a control character other than its tabs,
+  and the CLI prints `serve`'s lists re-formatted from them, each field
+  escaped (`cli.printShares`, `printUsers`), or, for a line that doesn't
+  parse, warns and prints the files' list. `list sources` answers `config\tPATH|memory` and
   `users\tPATH|memory|stdin`, each path canonical (section 4); a path with
   a control character is `err a store file's path has control
   characters`, and `parseSourceLine` accepts only those forms. Clients

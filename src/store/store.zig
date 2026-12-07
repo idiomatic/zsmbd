@@ -24,6 +24,7 @@ pub const Part = types.Part;
 pub const Error = types.Error;
 pub const Change = types.Change;
 pub const Share = types.Share;
+pub const SettingValue = types.SettingValue;
 pub const User = types.User;
 pub const freeShares = types.freeShares;
 pub const freeUsers = types.freeUsers;
@@ -155,6 +156,13 @@ pub const Db = struct {
         db.mutex.lockUncancelable(db.io);
         defer db.mutex.unlock(db.io);
         return db.conf.setSetting(key, value);
+    }
+
+    /// Sets several settings in one rewrite of the file: all, or none.
+    pub fn setSettings(db: *Db, values: []const SettingValue) Error!void {
+        db.mutex.lockUncancelable(db.io);
+        defer db.mutex.unlock(db.io);
+        return db.conf.setSettings(values);
     }
 
     // ------------------------------------------------------------ users
@@ -323,6 +331,26 @@ test "sources name each part's file by its canonical path" {
     try testing.expectError(error.Store, db.setSetting("workgroup", "X"));
     var pb: [Problem.max]u8 = undefined;
     try testing.expect(std.mem.indexOf(u8, db.problem(&pb), "c.conf:1: expected") != null);
+}
+
+test "several settings change in one rewrite, all or none" {
+    const saved = std.testing.log_level;
+    std.testing.log_level = .err;
+    defer std.testing.log_level = saved;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    var db = try Db.openAt(testing.allocator, testing.io, .{ .config = try tf.tmpPath(&tmp, &buf, "c.conf") });
+    defer db.close();
+    try db.setSettings(&.{ .{ .key = "workgroup", .value = "HOME" }, .{ .key = "encrypt", .value = "yes" } });
+    const text = try tf.readBack(&tmp, "c.conf");
+    defer testing.allocator.free(text);
+    try testing.expect(std.mem.indexOf(u8, text, "\nworkgroup = HOME\nencrypt = yes\n") != null);
+    // A key the file can't take refuses the whole change.
+    try testing.expectError(error.Store, db.setSettings(&.{ .{ .key = "workgroup", .value = "AWAY" }, .{ .key = "bad key", .value = "x" } }));
+    const after = try tf.readBack(&tmp, "c.conf");
+    defer testing.allocator.free(after);
+    try testing.expectEqualStrings(text, after);
 }
 
 test "users from stdin are the only users, and none can change" {

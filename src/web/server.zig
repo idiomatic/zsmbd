@@ -447,22 +447,33 @@ pub const Admin = struct {
 
     // ------------------------------------------------------------ serve
 
+    /// What telling `serve` of a saved change came to, as a change's
+    /// response gives it: `{"ok":true,"disconnected":N}`, with `"warning"`
+    /// when a running `serve` didn't apply the change or wasn't told.
+    const Told = struct {
+        ok: bool = true,
+        disconnected: usize = 0,
+        warning: ?[]const u8 = null,
+    };
+
     /// Tells `serve` about a change (`share NAME`, `user NAME`, or
-    /// `settings`) and returns how many connections it dropped; 0 when no
-    /// `serve` answers, which then sees the change at its next connection.
-    fn tell(a: *Admin, comptime fmt: []const u8, args: anytype) error{Canceled}!usize {
-        const path = a.control orelse return 0;
+    /// `settings`): how many connections it dropped, or why it didn't
+    /// apply the change (in `arena`). No warning when no `serve` answers,
+    /// which then sees the change at its next connection.
+    fn tell(a: *Admin, arena: Allocator, comptime fmt: []const u8, args: anytype) (error{Canceled} || Allocator.Error)!Told {
+        const path = a.control orelse return .{};
         var line: [control.max_line]u8 = undefined;
-        const text = std.fmt.bufPrint(&line, fmt, args) catch return 0;
+        const text = std.fmt.bufPrint(&line, fmt, args) catch return .{};
         var buf: [control.reply_max]u8 = undefined;
-        switch (try control.notify(a.io, path, text, &buf)) {
-            .done => |n| return n,
-            .no_server => {},
-            .refused => |why| std.log.warn("serve refused `{s}`: {s}", .{ text, why }),
-            .denied => std.log.warn("serve was not told `{s}`: permission denied on {s}", .{ text, path }),
-            .failed => |why| std.log.warn("serve was not told `{s}`: {s}", .{ text, why }),
-        }
-        return 0;
+        const warning = switch (try control.notify(a.io, path, text, &buf)) {
+            .done => |n| return .{ .disconnected = n },
+            .no_server => return .{},
+            .refused => |why| try std.fmt.allocPrint(arena, "The change is saved, but the running serve didn't apply it: {s}", .{why}),
+            .denied => "The change is saved, but the running serve wasn't told (permission denied on its control socket); it reaches clients on their next connection.",
+            .failed => |why| try std.fmt.allocPrint(arena, "The change is saved, but the running serve wasn't told ({s}); it reaches clients on their next connection.", .{why}),
+        };
+        std.log.warn("`{s}`: {s}", .{ text, warning });
+        return .{ .warning = warning };
     }
 
     /// What `serve` gave for a `list`.
@@ -472,7 +483,8 @@ pub const Admin = struct {
         /// No `serve` answers (or this user may not ask it, as `reaches`
         /// treats that): the files are all there is.
         none,
-        /// A `serve` runs but couldn't be asked, with why (in the arena).
+        /// A `serve` runs but couldn't be asked, or couldn't list them,
+        /// with why, a clause (in the arena).
         unavailable: []const u8,
     };
 
@@ -487,9 +499,13 @@ pub const Admin = struct {
                 std.log.warn("serve was not asked for its {t}: permission denied on {s}", .{ what, path });
                 break :blk .none;
             },
+            .refused => |why| blk: {
+                std.log.warn("serve couldn't list its {t}: {s}", .{ what, why });
+                break :blk .{ .unavailable = try std.fmt.allocPrint(arena, "the running serve couldn't list its {t}: {s}", .{ what, why }) };
+            },
             .failed => |why| blk: {
                 std.log.warn("serve was not asked for its {t}: {s}", .{ what, why });
-                break :blk .{ .unavailable = try arena.dupe(u8, why) };
+                break :blk .{ .unavailable = try std.fmt.allocPrint(arena, "the running serve couldn't be asked for its {t} ({s})", .{ what, why }) };
             },
         };
     }
@@ -539,7 +555,7 @@ pub const Admin = struct {
                 return false;
             },
             .unavailable => |why| {
-                try respondUnchanged(req, arena, .shares, why);
+                try respondUnchanged(req, arena, why);
                 return false;
             },
         }
@@ -554,7 +570,7 @@ pub const Admin = struct {
                 return false;
             },
             .unavailable => |why| {
-                try respondUnchanged(req, arena, .users, why);
+                try respondUnchanged(req, arena, why);
                 return false;
             },
         }
@@ -574,6 +590,7 @@ pub const Admin = struct {
                 var msg: [2 * std.fs.max_path_bytes + 256]u8 = undefined;
                 try respondError(req, .conflict, control.elsewhereMessage(&msg, part, theirs, mine));
             },
+            .refused => |why| try respondError(req, .bad_gateway, try std.fmt.allocPrint(arena, "nothing was changed: the running serve couldn't say which files it reads: {s}", .{why})),
             .failed => |why| try respondError(req, .bad_gateway, try std.fmt.allocPrint(arena, "nothing was changed: the running serve couldn't be asked which files it reads ({s})", .{why})),
         }
         return false;
@@ -621,6 +638,7 @@ pub const Admin = struct {
             .lines => |l| std.mem.trimEnd(u8, l, "\n"),
             .no_server => no_activity,
             .denied => return respondError(req, .bad_gateway, "serve's activity is unavailable: permission denied on its control socket"),
+            .refused => |why| return respondError(req, .bad_gateway, try std.fmt.allocPrint(arena, "serve's activity is unavailable: {s}", .{why})),
             .failed => |why| return respondError(req, .bad_gateway, try std.fmt.allocPrint(arena, "serve's activity is unavailable ({s})", .{why})),
         };
         return req.respond(json, .{ .extra_headers = &json_headers });
@@ -645,7 +663,7 @@ pub const Admin = struct {
     fn listShares(a: *Admin, req: *http.Server.Request, arena: Allocator) !void {
         return switch (try a.shares(arena)) {
             .listed => |l| respondJson(req, arena, l),
-            .unavailable => |why| respondUnlisted(req, arena, .shares, why),
+            .unavailable => |why| respondError(req, .bad_gateway, why),
         };
     }
 
@@ -661,8 +679,7 @@ pub const Admin = struct {
             return a.respondStoreError(req, e);
         // Tightening revokes access clients already have, so they reconnect
         // under the new rules; relaxing changes apply to new connections.
-        const disconnected = try a.tell("share {s}", .{in.name});
-        return respondJson(req, arena, .{ .ok = true, .disconnected = disconnected });
+        return respondTold(req, arena, try a.tell(arena, "share {s}", .{in.name}));
     }
 
     fn deleteShare(a: *Admin, req: *http.Server.Request, arena: Allocator, query: []const u8) !void {
@@ -670,14 +687,13 @@ pub const Admin = struct {
         if (!try a.shareChangeable(req, arena, name)) return;
         if (!try a.reaches(req, arena, .config)) return;
         if (!(a.db.deleteShare(name) catch |e| return a.respondStoreError(req, e))) return respondError(req, .not_found, "no such share");
-        const disconnected = try a.tell("share {s}", .{name});
-        return respondJson(req, arena, .{ .ok = true, .disconnected = disconnected });
+        return respondTold(req, arena, try a.tell(arena, "share {s}", .{name}));
     }
 
     fn listUsers(a: *Admin, req: *http.Server.Request, arena: Allocator) !void {
         return switch (try a.users(arena)) {
             .listed => |l| respondJson(req, arena, l),
-            .unavailable => |why| respondUnlisted(req, arena, .users, why),
+            .unavailable => |why| respondError(req, .bad_gateway, why),
         };
     }
 
@@ -707,8 +723,7 @@ pub const Admin = struct {
             a.db.putUser(if (existing) |u| u.name else in.name, change) catch |e| return a.respondStoreError(req, e);
         // A new or cleared password ends the user's SMB sessions: a new
         // one, because whoever knew the old one may be among them.
-        const disconnected = if (change == .keep) 0 else try a.tell("user {s}", .{in.name});
-        return respondJson(req, arena, .{ .ok = true, .disconnected = disconnected });
+        return respondTold(req, arena, if (change == .keep) .{} else try a.tell(arena, "user {s}", .{in.name}));
     }
 
     fn deleteUser(a: *Admin, req: *http.Server.Request, arena: Allocator, query: []const u8) !void {
@@ -719,8 +734,7 @@ pub const Admin = struct {
             error.NotFound => return respondError(req, .not_found, "no such user"),
             else => return a.respondStoreError(req, e),
         };
-        _ = try a.tell("user {s}", .{name});
-        return respondJson(req, arena, .{ .ok = true });
+        return respondTold(req, arena, try a.tell(arena, "user {s}", .{name}));
     }
 
     fn getSettings(a: *Admin, req: *http.Server.Request, arena: Allocator) !void {
@@ -737,11 +751,9 @@ pub const Admin = struct {
         const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{}) catch
             return respondError(req, .bad_request, "expected a JSON object");
         if (parsed != .object) return respondError(req, .bad_request, "expected a JSON object");
-        // Every value is checked before the first write, so a bad one
-        // changes nothing; each key is written on its own, though, so a
-        // store failure partway keeps the keys written before it (the
-        // page sends one at a time).
-        var values: std.ArrayList(struct { key: []const u8, value: []const u8 }) = .empty;
+        // Every value is checked first, then all are written in one
+        // rewrite: a bad value, or a failed write, changes nothing.
+        var values: std.ArrayList(db_mod.SettingValue) = .empty;
         var it = parsed.object.iterator();
         while (it.next()) |e| {
             const raw: []const u8 = switch (e.value_ptr.*) {
@@ -754,9 +766,8 @@ pub const Admin = struct {
             try values.append(arena, .{ .key = e.key_ptr.*, .value = v });
         }
         if (!try a.reaches(req, arena, .config)) return;
-        for (values.items) |kv| a.db.setSetting(kv.key, kv.value) catch |e| return a.respondStoreError(req, e);
-        const disconnected = try a.tell("settings", .{});
-        return respondJson(req, arena, .{ .ok = true, .disconnected = disconnected });
+        a.db.setSettings(values.items) catch |e| return a.respondStoreError(req, e);
+        return respondTold(req, arena, try a.tell(arena, "settings", .{}));
     }
 };
 
@@ -770,15 +781,17 @@ fn respondJson(req: *http.Server.Request, arena: Allocator, value: anytype) !voi
     return req.respond(json, .{ .extra_headers = &json_headers });
 }
 
-/// 502 for a list the running `serve` couldn't be asked for.
-fn respondUnlisted(req: *http.Server.Request, arena: Allocator, what: control.List, why: []const u8) !void {
-    return respondError(req, .bad_gateway, try std.fmt.allocPrint(arena, "the running serve couldn't be asked for its {t} ({s})", .{ what, why }));
+/// The response to a saved change: `Told`, its `warning` left out when
+/// there is none.
+fn respondTold(req: *http.Server.Request, arena: Allocator, told: Admin.Told) !void {
+    const json = try std.json.Stringify.valueAlloc(arena, told, .{ .emit_null_optional_fields = false });
+    return req.respond(json, .{ .extra_headers = &json_headers });
 }
 
-/// 502 for a change refused because the running `serve` couldn't be asked
-/// whether the entry is one of its ephemeral ones.
-fn respondUnchanged(req: *http.Server.Request, arena: Allocator, what: control.List, why: []const u8) !void {
-    return respondError(req, .bad_gateway, try std.fmt.allocPrint(arena, "nothing was changed: the running serve couldn't be asked for its {t} ({s})", .{ what, why }));
+/// 502 for a change refused because the running `serve` couldn't say
+/// whether the entry is one of its ephemeral ones (`why`, a clause).
+fn respondUnchanged(req: *http.Server.Request, arena: Allocator, why: []const u8) !void {
+    return respondError(req, .bad_gateway, try std.fmt.allocPrint(arena, "nothing was changed: {s}", .{why}));
 }
 
 /// 127.0.0.0/8, ::1, or 127.0.0.0/8 mapped into IPv6.
@@ -1151,6 +1164,8 @@ const TestConsole = struct {
         /// couldn't answer in time; `list sources` still answers.
         lists_fail: bool = false,
         tabbed_share: bool = true,
+        /// It can't apply a settings change (it can't read its files).
+        settings_fail: bool = false,
         /// `user NAME` requests, each dropping one connection.
         user_calls: std.atomic.Value(usize) = .init(0),
 
@@ -1165,7 +1180,8 @@ const TestConsole = struct {
             return 1;
         }
         /// A settings reload drops two connections.
-        fn settings(_: ?*anyopaque) anyerror!usize {
+        fn settings(ctx: ?*anyopaque) anyerror!usize {
+            if (from(ctx).settings_fail) return error.Store;
             return 2;
         }
         fn kick(_: ?*anyopaque, _: u64) bool {
@@ -1366,6 +1382,41 @@ test "a new password ends the user's SMB sessions" {
     try std.testing.expectEqualStrings("HTTP/1.1 200", &set.status);
     try std.testing.expectEqualStrings("{\"ok\":true,\"disconnected\":2}", set.body);
     try std.testing.expectEqual(@as(usize, 3), t.serve.user_calls.load(.acquire));
+}
+
+test "a change serve didn't apply is saved, with a warning saying so" {
+    const saved = std.testing.log_level;
+    std.testing.log_level = .err;
+    defer std.testing.log_level = saved;
+    var t: TestConsole = undefined;
+    try t.init();
+    defer t.deinit();
+    t.serve.same_files = true;
+    t.serve.tabbed_share = false;
+    t.serve.settings_fail = true;
+    // Two keys, written together.
+    const set = try t.request("PUT", "/api/settings", "{\"encrypt\":true,\"workgroup\":\"HOME\"}");
+    try std.testing.expectEqualStrings("HTTP/1.1 200", &set.status);
+    try std.testing.expectEqualStrings("{\"ok\":true,\"disconnected\":0,\"warning\":\"The change is saved, but the running serve didn't apply it: it can't read its files; its log says why\"}", set.body);
+    const wg = (try t.db.getSetting(std.testing.allocator, "workgroup")).?;
+    defer std.testing.allocator.free(wg);
+    try std.testing.expectEqualStrings("HOME", wg);
+    // A serve that has gone: no warning, the next one reads the files.
+    t.admin.control = null;
+    try std.testing.expectEqualStrings("{\"ok\":true,\"disconnected\":0}", (try t.request("PUT", "/api/settings", "{\"encrypt\":false}")).body);
+}
+
+test "a list serve couldn't make says so, not that it wasn't asked" {
+    const saved = std.testing.log_level;
+    std.testing.log_level = .err;
+    defer std.testing.log_level = saved;
+    var t: TestConsole = undefined;
+    try t.init();
+    defer t.deinit();
+    t.serve.lists_fail = true;
+    const list = try t.request("GET", "/api/users", "");
+    try std.testing.expectEqualStrings("HTTP/1.1 502", &list.status);
+    try std.testing.expectEqualStrings("{\"error\":\"the running serve couldn't list its users: Unavailable\"}", list.body);
 }
 
 test "the page runs only its own script, named by hash" {

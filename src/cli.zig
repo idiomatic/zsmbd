@@ -350,14 +350,74 @@ fn listFromServe(c: *Cli, what: control.List) !bool {
     switch (try control.fetchList(c.io, c.gpa, path, what, &buf)) {
         .lines => |l| {
             defer c.gpa.free(l);
-            try c.out.writeAll(l);
-            return true;
+            const printed = switch (what) {
+                .shares => try printShares(c.gpa, c.out, l),
+                .users => try printUsers(c.gpa, c.out, l),
+                .activity, .sources => unreachable,
+            };
+            if (printed) return true;
+            std.debug.print("zsmbd: warning: the running serve sent a list that can't be read; its ephemeral entries aren't shown\n", .{});
         },
         .no_server => return false,
-        .denied => std.debug.print("zsmbd: warning: a running server wasn't asked (permission denied on {s}); its ephemeral entries aren't shown\n", .{path}),
-        .failed => |why| std.debug.print("zsmbd: warning: a running server wasn't asked ({s}); its ephemeral entries aren't shown\n", .{why}),
+        .denied => std.debug.print("zsmbd: warning: a running serve couldn't be asked (permission denied on {s}); its ephemeral entries aren't shown\n", .{path}),
+        .refused => |why| std.debug.print("zsmbd: warning: the running serve couldn't list its {t}: {s}; its ephemeral entries aren't shown\n", .{ what, why }),
+        .failed => |why| std.debug.print("zsmbd: warning: a running serve couldn't be asked ({s}); its ephemeral entries aren't shown\n", .{why}),
     }
     return false;
+}
+
+/// Prints `serve`'s `list shares` reply `lines` as `share list` prints the
+/// store's, each field escaped, since whoever answers on the socket chose
+/// them; false, printing nothing, when a line isn't one.
+pub fn printShares(gpa: Allocator, out: *Io.Writer, lines: []const u8) !bool {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var shares: std.ArrayList(db_mod.Share) = .empty;
+    var it = std.mem.splitScalar(u8, lines, '\n');
+    while (it.next()) |l| {
+        if (l.len == 0) continue;
+        var s = control.parseShareLine(l) orelse return false;
+        s.name = try db_mod.names.escapeAlloc(a, s.name);
+        s.path = try db_mod.names.escapeAlloc(a, s.path);
+        s.comment = try db_mod.names.escapeAlloc(a, s.comment);
+        try shares.append(a, s);
+    }
+    for (shares.items) |s| try control.shareLine(out, s);
+    return true;
+}
+
+/// As `printShares`, for `list users`.
+pub fn printUsers(gpa: Allocator, out: *Io.Writer, lines: []const u8) !bool {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var users: std.ArrayList(db_mod.User) = .empty;
+    var it = std.mem.splitScalar(u8, lines, '\n');
+    while (it.next()) |l| {
+        if (l.len == 0) continue;
+        var u = control.parseUserLine(l) orelse return false;
+        u.name = try db_mod.names.escapeAlloc(a, u.name);
+        try users.append(a, u);
+    }
+    for (users.items) |u| try control.userLine(out, u);
+    return true;
+}
+
+test "serve's lists print as the store's, escaped, or not at all" {
+    const gpa = std.testing.allocator;
+    var buf: [256]u8 = undefined;
+    var w: Io.Writer = .fixed(&buf);
+    try std.testing.expect(try printShares(gpa, &w, "docs\t/srv/d\xc2\x9b2J\tread-only\t# team\nhome\t/srv/h\tephemeral\n"));
+    try std.testing.expectEqualStrings("docs\t/srv/d\\x9b2J\tread-only\t# team\nhome\t/srv/h\tephemeral\n", w.buffered());
+    w = .fixed(&buf);
+    try std.testing.expect(try printUsers(gpa, &w, "hal\tpassword\nart\tno password\tephemeral\n"));
+    try std.testing.expectEqualStrings("hal\tpassword\nart\tno password\tephemeral\n", w.buffered());
+    // A terminal escape, or anything else that isn't a list line: nothing.
+    w = .fixed(&buf);
+    try std.testing.expect(!try printUsers(gpa, &w, "hal\tpassword\n\x1b]52;c;b3duZWQ=\x07\tpassword\n"));
+    try std.testing.expect(!try printShares(gpa, &w, "docs\n"));
+    try std.testing.expectEqualStrings("", w.buffered());
 }
 
 /// Refuses (exit 1) a change to `part` that a running `serve` on this
@@ -374,6 +434,10 @@ fn reaches(c: *Cli, part: db_mod.Part) !void {
         .elsewhere => |theirs| {
             var msg: [2 * std.fs.max_path_bytes + 256]u8 = undefined;
             std.debug.print("zsmbd: {s}\n", .{control.elsewhereMessage(&msg, part, theirs, mine)});
+            return error.Reported;
+        },
+        .refused => |why| {
+            std.debug.print("zsmbd: nothing was changed: the running serve couldn't say which files it reads: {s}; --socket none skips asking\n", .{why});
             return error.Reported;
         },
         .failed => |why| {

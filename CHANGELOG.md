@@ -11,6 +11,7 @@ the version lives in [build.zig.zon](build.zig.zon), and each release is tagged 
 - `zsmbw`, the client workload ([test/clients](test/clients/README.md)): `zig build clients` cross-compiles it for macOS and Windows guests, where it checks the OS's own SMB client step by step through file APIs; `zsmbw client` also mounts the shares, checks the connection, and runs the OS's copy tools.
 
 ### Changed
+- Console change responses (shares, users, and settings) give `disconnected` for every change and add a `warning` when `serve` didn't apply it.
 - Case-insensitive name matching folds Unicode case (simple case folding), not just ASCII, and `?` in a pattern matches one character, not one byte.
 - libsmbd: `smbd_set_config` returns the number of connections it dropped (check `>= 0`, not `== SMBD_OK`); in Zig, `Server.setConfig` returns the count, `Server.activity` returns a snapshot that `smbd.writeActivityJson` serializes (replacing `writeActivity`), and `Host.log` takes an `EventKind`.
 - zsmbd is simpler, and several features are gone; the list below says what to do instead. zsmbd now needs no library beyond libc, so a musl build is fully static.
@@ -35,6 +36,15 @@ the version lives in [build.zig.zon](build.zig.zon), and each release is tagged 
 - `serve --web`, `zsmbd web start` and `web stop`, and the control socket's `web start`, `web stop`, and `msg` replies: run `zsmbd web` instead.
 
 ### Fixed
+- `user list` and `share list` print a running `serve`'s lists only after reading each line, with control characters escaped, and show its error messages escaped too.
+- A change to the config or users file fails if it can't be synced to disk, and the directory is synced after the rename, so a crash leaves the old file or the new one.
+- A web console settings change with several keys is written all at once, or not at all.
+- After saving a share, the console keeps the error if the list can't be reloaded, and the share's switches work again.
+- The console shows when a running `serve` didn't apply a saved change, or wasn't told of it.
+- When `serve` can't read its files, the CLI and console now give its reason, and say that `serve` couldn't list its users or shares instead of that it wasn't asked.
+- `serve --user root`, started as root, no longer warns to give `--user`.
+- The console returns to its sign-in form when its session has ended.
+- Rewriting the users file leaves no unwiped copies of its hashes in memory.
 - On macOS, a file named in another Unicode normalization (or case) is tracked under its one stored name, so renaming a directory through one spelling sees opens made through another, and a pending delete removes only the file it was asked for.
 - Run as root, the server refuses to open a file with more than one hard link, which a local user could have linked into a share from elsewhere on its volume; `serve --user` serves such files.
 - libsmbd builds when fetched as a Zig package: its Unicode case-folding table, which the package left out, now sits beside the code that embeds it (`src/smb/CaseFolding.txt`), and CI builds a host against the fetched package.
