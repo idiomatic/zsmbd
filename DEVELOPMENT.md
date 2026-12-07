@@ -181,6 +181,18 @@ finding.
   `checkConnections` accepts one share's row; `as_user_ids` doesn't
   assert `CapPrm`.
 
+### Hard-link override
+
+A server running as root refuses files with more than one hard link
+([AGENTS.md](AGENTS.md), Hard links as root), which also shuts out
+hard-link backups and `git clone --local` inside a share. Add a switch
+that lets an administrator who trusts every local user who can write the
+share's volume open them anyway. Undecided: a per-share option in the
+config file (`[name]`'s `hard_links = yes`, shown in `share list` and the
+console) or one for `serve`; its name; and whether it warns at start, as
+a root `serve` without `--user` does. libsmbd gets it through `Share` (or
+`Config`), replacing `Server.refuse_linked`'s fixed rule.
+
 ### Root descriptor per tree
 
 Every CREATE walks the share's root from `/` before the client's name,
