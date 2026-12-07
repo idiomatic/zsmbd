@@ -34,20 +34,11 @@ accepted as a limit (noted where it applies, with why).
 From the 2026-12-07 code review and security audit of `4ad39a0`
 (covering `12a4687..4ad39a0`), in eight parts run one at a time. Each
 finding is marked Reproduced or Read (from code); the earlier findings
-were all fixed or accepted. S1–S4, S7, C1, C2, and C14 are fixed, the High
-findings among them; fix the remaining Medium findings next.
+were all fixed or accepted. S1–S5, S7, C1, C2, and C14 are fixed, the High
+findings among them; S6 is the last Medium finding.
 
 #### Medium
 
-* **S5. Hard links bring outside files in** (Read; link creation
-  reproduced on macOS and Linux with `protected_hardlinks=0`): a
-  local user's hard link is an ordinary in-share name; under a root
-  `serve`, clearing the read-only attribute runs `fchmod` as root
-  ([files.zig:1563](src/smb/files.zig:1563)), then writing succeeds
-  (`/etc/sudoers`). Fix: under euid 0, refuse to open or chmod a
-  non-directory with `st_nlink > 1` owned by someone other than the
-  share root's owner, or at least a `Limit:` and a SECURITY.md gap
-  pointing to `--user`.
 * **S6. NFC and NFD spellings defeat path checks on APFS**
   (Reproduced): host paths keep the client's spelling, and
   `underFold`/`eqlFold` ([vfs.zig:790](src/smb/vfs.zig:790)) compare

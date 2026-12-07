@@ -582,6 +582,8 @@ fn attachFile(ctx: *Ctx, o: *Open, res: *const vfs.Resolved, p: Plan) !Checked(v
     // Limit: a file made here whose stat fails stays, unidentified.
     const info = if (o.fd >= 0) try vfs.statFd(o.fd) else try vfs.statAt(res.dir, res.name);
     if (p.make) made = info;
+    // Checked on what was opened, before anything (a truncation) acts on it.
+    if (!p.make and srv.refuse_linked and info.kind != .dir and info.nlink > 1) return .{ .fail = Status.access_denied };
     if (try register(ctx, o, info)) |s| {
         if (made) |m| unmake(srv, path, m);
         return .{ .fail = s };
@@ -2558,10 +2560,45 @@ test "on a case-insensitive file system, a rename moves every spelling's handles
     try testing.expect(!f.exists("BAR"));
 }
 
+test "run as root, a file with another hard link is refused before anything acts on it" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const io = testing.io;
+    f.srv.refuse_linked = true;
+    try f.tmp.dir.writeFile(io, .{ .sub_path = "elsewhere", .data = "secret" });
+    try f.tmp.dir.hardLink("elsewhere", f.tmp.dir, "linked", io, .{});
+    for ([_]u32{ Disposition.open, Disposition.open_if, Disposition.overwrite, Disposition.overwrite_if, Disposition.supersede }) |d| {
+        const r = try f.create("linked", rw, share_all, d, 0);
+        try testing.expectEqual(Status.access_denied, r.status);
+    }
+    const r = try f.create("linked", Access.read_attributes, share_all, Disposition.open, 0);
+    try testing.expectEqual(Status.access_denied, r.status);
+    const kept = try f.tmp.dir.readFileAlloc(io, "elsewhere", testing.allocator, .limited(64));
+    defer testing.allocator.free(kept);
+    try testing.expectEqualStrings("secret", kept);
+    // A file with one link, and a directory, open as ever.
+    try f.tmp.dir.writeFile(io, .{ .sub_path = "single", .data = "x" });
+    try f.tmp.dir.createDir(io, "d", .default_dir);
+    const one = try f.create("single", rw, share_all, Disposition.open, 0);
+    try testing.expectEqual(Status.success, one.status);
+    try testing.expectEqual(Status.success, try f.close(one.fid));
+    const dir = try f.create("d", Access.read_data, share_all, Disposition.open, CreateOptions.directory_file);
+    try testing.expectEqual(Status.success, dir.status);
+    try testing.expectEqual(Status.success, try f.close(dir.fid));
+    // Once the other name is gone, the file is the share's own.
+    try f.tmp.dir.deleteFile(io, "elsewhere");
+    const own = try f.create("linked", Access.read_data, share_all, Disposition.open, 0);
+    try testing.expectEqual(Status.success, own.status);
+    try testing.expectEqual(Status.success, try f.close(own.fid));
+}
+
 test "a hard link across shares: each handle acts on its own share's name" {
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
+    // Not as root, which refuses files with other links (the test above).
+    f.srv.refuse_linked = false;
     const gpa = testing.allocator;
     try f.tmp.dir.createDir(testing.io, "w", .default_dir);
     try f.tmp.dir.createDir(testing.io, "r", .default_dir);

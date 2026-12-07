@@ -35,6 +35,7 @@ the version lives in [build.zig.zon](build.zig.zon), and each release is tagged 
 - `serve --web`, `zsmbd web start` and `web stop`, and the control socket's `web start`, `web stop`, and `msg` replies: run `zsmbd web` instead.
 
 ### Fixed
+- Run as root, the server refuses to open a file with more than one hard link, which a local user could have linked into a share from elsewhere on its volume; `serve --user` serves such files.
 - libsmbd builds when fetched as a Zig package: its Unicode case-folding table, which the package left out, now sits beside the code that embeds it (`src/smb/CaseFolding.txt`), and CI builds a host against the fetched package.
 - The release job's check that a tag is on `main` names the branch in full, so a tag can't stand in for it.
 - A local user who could write inside a share could swap a directory for a symlink between zsmbd's check and its use, reaching outside the share when `serve` ran as root; every operation now walks its path one component at a time through descriptors, and the kernel never follows a symlink.

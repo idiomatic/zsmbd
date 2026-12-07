@@ -470,7 +470,10 @@ start (`zsmbd: --share NAME: a stored entry has that name`, exit 1).
 - NT hashes are password-equivalent. zsmbd keeps the users file at mode
   0600 or tighter, and warns when others can read it.
 - A root `serve` handles requests as root unless given
-  [`--user NAME`](#port-445-without-root-serve---user), and warns.
+  [`--user NAME`](#port-445-without-root-serve---user), and warns. As
+  root it refuses to open files with more than one hard link, since a
+  local user could have linked one in from elsewhere on the volume;
+  `--user` serves them.
 - Failed SMB logons are answered one per 500 ms per host (an IPv4 address
   or IPv6 /64), however many connections it opens: about two guesses a
   second. Limit: a host flooding failures delays its own later ones, a

@@ -1188,6 +1188,19 @@ child ZFS dataset, whose root has its parent's inode) don't collide. The
 volume ID. A rename across devices is `STATUS_NOT_SAME_DEVICE`, so clients
 copy instead.
 
+**Hard links as root.** A hard link is an ordinary name in the share,
+and a local user can make one to any file on the share's volume (macOS
+asks no permission on the file; Linux does only with
+`fs.protected_hardlinks`), so a server running as root, which may read and
+write anything, refuses to open a file with more than one link
+(`Server.refuse_linked`, set from `geteuid()` at `init`):
+`attachFile` checks the `fstat` of the descriptor it opened, before a
+truncation or anything else acts on it, and answers
+`STATUS_ACCESS_DENIED`; directories can't be hard-linked and are exempt.
+**Limit:** files hard-linked within the share can't be opened under root
+either; `serve --user NAME` serves them, the kernel's permissions then
+deciding.
+
 ### 7.8 Share browsing: [`rpc.zig`](src/smb/rpc.zig)
 
 Clients list shares by opening the pipe `srvsvc` on `IPC$` and speaking

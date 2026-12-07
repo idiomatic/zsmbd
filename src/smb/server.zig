@@ -415,6 +415,12 @@ pub const Server = struct {
     /// only, so they can check its cost.
     watch_visits: usize = 0,
 
+    /// Refuse files with more than one hard link: set when the server
+    /// runs as root, which may read and write any file, so that a local
+    /// user who links one in from elsewhere on the share's volume (which
+    /// needs no permission on it on macOS, or on Linux without
+    /// fs.protected_hardlinks) can't have it served. Tests set it.
+    refuse_linked: bool = false,
     stats: Stats = .{},
     next_id: std.atomic.Value(u64) = .init(1),
 
@@ -428,6 +434,7 @@ pub const Server = struct {
             .guid = undefined,
             .digest_key = undefined,
             .start_ms = Io.Clock.real.now(io).toMilliseconds(),
+            .refuse_linked = std.c.geteuid() == 0,
             .cfg = .{ .server_name = &.{}, .workgroup = &.{} },
         };
         io.random(&srv.guid);

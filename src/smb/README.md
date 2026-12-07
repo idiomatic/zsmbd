@@ -190,6 +190,11 @@ baseline `x86_64`, are for them.
   target, as on Windows and in Samba; a replacing rename replaces a link
   at the destination, not its target (even one leading out of the share,
   whose target isn't touched).
+- **Hard links:** a server running as root refuses to open a file with
+  more than one hard link (`STATUS_ACCESS_DENIED`), which a local user
+  could have linked in from anywhere on the volume. **Limit:** that
+  includes files hard-linked within the share; a host not running as root
+  serves them.
 - **Limit:** an absolute link target must spell the share root as its
   canonical path (`/tmp/…` for a share under `/private/tmp` is refused),
   since targets are checked lexically.
