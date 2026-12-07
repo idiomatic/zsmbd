@@ -111,6 +111,9 @@ can't stay out of the arguments:
 
 Notes:
 
+* `HOST` is the Mac's address on its VMs' bridge, here `192.168.64.1`,
+  but it can differ between boots (`ifconfig bridge100` shows it), and it
+  exists only while a VM runs: start the VM, then `serve` on it.
 * On macOS, a process's first access to a network volume waits on a
   privacy prompt ("would like to access files on a network volume");
   allow it once in the guest's window before scripting.
