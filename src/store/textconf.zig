@@ -246,7 +246,7 @@ fn parseConf(gpa: Allocator, prob: ?*Problem, file: []const u8, text: []const u8
                     continue;
                 }
                 names.shareName(name) catch |e| return fail(prob, "{s}:{d}: {s}", .{ file, n, names.describe(e) });
-                for (shares.items) |x| if (std.ascii.eqlIgnoreCase(x.name, name)) return fail(prob, "{s}:{d}: share [{s}] appears twice", .{ file, n, name });
+                for (shares.items) |x| if (names.sameShare(x.name, name)) return fail(prob, "{s}:{d}: share [{s}] appears twice", .{ file, n, name });
                 const sh = try shares.addOne(gpa);
                 sh.* = .{ .name = &.{}, .path = &.{}, .comment = &.{} };
                 sh.name = try gpa.dupe(u8, name);
@@ -354,7 +354,7 @@ const Editor = struct {
     fn section(ed: *Editor, name: []const u8) ?Range {
         for (ed.lines.items, 0..) |_, i| {
             const h = ed.headerAt(i) orelse continue;
-            if (!isGlobal(h) and std.ascii.eqlIgnoreCase(h, name)) return .{ .header = i, .start = i + 1, .end = ed.endOf(i + 1) };
+            if (!isGlobal(h) and names.sameShare(h, name)) return .{ .header = i, .start = i + 1, .end = ed.endOf(i + 1) };
         }
         return null;
     }
@@ -621,7 +621,7 @@ test "errors name their line, and unknown settings are errors" {
             p.shares.deinit(testing.allocator);
         }
     };
-    for ([_][]const u8{ "encrpyt = yes\n", "[data]\ncomment = x\n\n[pub]\npath = /srv\n" }) |text| {
+    for ([_][]const u8{ "encrpyt = yes\n", "[data]\ncomment = x\n\n[pub]\npath = /srv\n", "[\u{212A}ey]\npath = /srv\n[key]\npath = /srv\n" }) |text| {
         var p: Parsed = .{};
         defer p.deinit();
         try testing.expectError(error.Store, parseConf(gpa, null, "c", text, &p.settings, &p.shares));

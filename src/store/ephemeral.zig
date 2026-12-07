@@ -7,6 +7,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const types = @import("types.zig");
+const names = @import("names.zig");
 const Share = types.Share;
 
 pub const User = struct {
@@ -32,7 +33,7 @@ pub const Ephemeral = struct {
     }
 
     pub fn findShare(e: *const Ephemeral, name: []const u8) ?*const Share {
-        for (e.shares.items) |*s| if (std.ascii.eqlIgnoreCase(s.name, name)) return s;
+        for (e.shares.items) |*s| if (names.sameShare(s.name, name)) return s;
         return null;
     }
 

@@ -50,7 +50,7 @@ pub const Spec = struct {
         try auth.validateShareName(name);
         try auth.validateSharePath(s.gpa, share.path);
         try auth.validateComment(text);
-        for (s.shares.items) |x| if (std.ascii.eqlIgnoreCase(x.name, name)) return error.DuplicateShare;
+        for (s.shares.items) |x| if (store.names.sameShare(x.name, name)) return error.DuplicateShare;
         const copy = try share.dupe(s.gpa);
         errdefer copy.free(s.gpa);
         try s.shares.append(s.gpa, copy);
@@ -96,6 +96,8 @@ test "share specs" {
     try testing.expect(!s.shares.items[1].read_only and !s.shares.items[1].guest_ok);
     try testing.expectEqualStrings("", s.shares.items[1].comment);
     try testing.expectError(error.DuplicateShare, s.addShare("DOCS:/"));
+    try s.addShare("\u{e9}t\u{e9}:/");
+    try testing.expectError(error.DuplicateShare, s.addShare("\u{c9}T\u{c9}:/"));
     try testing.expectError(error.InvalidShareSpec, s.addShare("nopath"));
     try testing.expectError(error.InvalidOption, s.addShare("x:/:ro,"));
     try testing.expectError(error.InvalidOption, s.addShare("x:/:readonly"));
@@ -108,11 +110,11 @@ test "share specs" {
     try s.addShare("up:../");
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const cwd = std.mem.sliceTo(std.c.getcwd(&buf, buf.len).?, 0);
-    try testing.expectEqualStrings(cwd, s.shares.items[3].path);
-    try testing.expectEqualStrings(std.fs.path.dirname(cwd) orelse "/", s.shares.items[4].path);
+    try testing.expectEqualStrings(cwd, s.shares.items[4].path);
+    try testing.expectEqualStrings(std.fs.path.dirname(cwd) orelse "/", s.shares.items[5].path);
     try testing.expectError(error.PathNotDirectory, s.addShare("x:/nonexistent/skynet"));
     try testing.expectError(error.InvalidComment, s.addShare("x:/:ro:bad\x01"));
-    try testing.expectEqual(@as(usize, 5), s.shares.items.len);
+    try testing.expectEqual(@as(usize, 6), s.shares.items.len);
 }
 
 test "logins from users-file text" {

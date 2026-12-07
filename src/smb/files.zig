@@ -434,10 +434,10 @@ fn plan(req: CreateRequest, old: ?vfs.Info) Checked(Plan) {
     return .{ .ok = .{ .action = action, .make = false, .trunc = trunc, .is_dir = i.isDir() } };
 }
 
-/// The access an open gets.
-fn grant(tree: *const Tree, req: CreateRequest, p: Plan, old: ?vfs.Info, rel: []const u8) Checked(u32) {
+/// The access an open of what `res` names gets.
+fn grant(tree: *const Tree, req: CreateRequest, p: Plan, res: *const vfs.Resolved, rel: []const u8) Checked(u32) {
     const max = tree.maxAccess();
-    const ro_attr = if (old) |i| readOnlyFile(i) else false;
+    const ro_attr = if (res.info) |i| readOnlyFile(i) else false;
     var access = mapGeneric(req.desired);
     if (access & Access.maximum_allowed != 0) {
         // Rights asked for besides are checked as they are, below.
@@ -453,7 +453,9 @@ fn grant(tree: *const Tree, req: CreateRequest, p: Plan, old: ?vfs.Info, rel: []
     if (access == 0) return denied;
     if (req.has(CreateOptions.delete_on_close)) {
         if (access & Access.delete == 0) return denied;
-        if (ro_attr) return .{ .fail = Status.cannot_delete };
+        // A link's delete removes the link, whatever its target's
+        // attribute, as `markDelete` does.
+        if (ro_attr and res.link == null) return .{ .fail = Status.cannot_delete };
         if (rel.len == 0) return denied;
     }
     return .{ .ok = access };
@@ -487,7 +489,7 @@ fn create(ctx: *Ctx, msg: []const u8, b: []const u8, out: *Buf) !Reply {
         .ok => |x| x,
         .fail => |s| return st(s),
     };
-    const access = switch (grant(ctx.tree, req, p, res.info, rel)) {
+    const access = switch (grant(ctx.tree, req, p, &res, rel)) {
         .ok => |x| x,
         .fail => |s| return st(s),
     };
@@ -582,6 +584,9 @@ fn attachFile(ctx: *Ctx, o: *Open, res: *const vfs.Resolved, p: Plan) !Checked(v
     // Limit: a file made here whose stat fails stays, unidentified.
     const info = if (o.fd >= 0) try vfs.statFd(o.fd) else try vfs.statAt(res.dir, res.name);
     if (p.make) made = info;
+    // What is there now is what was planned for: not a FIFO or a directory
+    // swapped in for a file since `resolve` looked.
+    if (!p.make and info.kind != if (p.is_dir) vfs.Kind.dir else vfs.Kind.file) return .{ .fail = Status.access_denied };
     // Checked on what was opened, before anything (a truncation) acts on it.
     if (!p.make and srv.refuse_linked and info.kind != .dir and info.nlink > 1) return .{ .fail = Status.access_denied };
     if (try register(ctx, o, info)) |s| {
@@ -610,12 +615,15 @@ fn openHost(dir: vfs.Fd, name: [:0]const u8, p: Plan, access: u32) !vfs.Fd {
 /// `releaseNode` deletes: unless it is no longer what was made (`made`),
 /// or another open has it now.
 fn unmake(srv: *Server, path: [:0]const u8, made: vfs.Info) void {
+    // Walked to before the lock, which covers only calls through it.
+    const e = vfs.entryOf(path) catch return;
+    defer e.close();
     srv.lock();
     defer srv.unlock();
-    const now = vfs.lstatPath(path) catch return;
+    const now = vfs.lstatEntry(e) catch return;
     if (now.dev != made.dev or now.ino != made.ino) return;
     if (srv.nodes.contains(.{ .dev = made.dev, .ino = made.ino })) return;
-    removeName(srv, path, made.isDir());
+    removeEntry(srv, e, made.isDir());
 }
 
 /// Add `o` to its node and the connection's table. Returns a failure status
@@ -731,6 +739,8 @@ pub fn closeOpen(conn: *Conn, o: *Open) void {
     const srv = conn.srv;
     // The parent of a file deleted or written, to notify.
     var changed: ?[:0]u8 = null;
+    const walked = walkDoomed(srv, conn.gpa, o);
+    defer walked.deinit(conn.gpa);
     {
         srv.lock();
         defer srv.unlock();
@@ -741,7 +751,7 @@ pub fn closeOpen(conn: *Conn, o: *Open) void {
                 srv.files -= 1;
             },
         };
-        if (o.node) |n| changed = releaseNode(srv, conn.gpa, n, o);
+        if (o.node) |n| changed = releaseNode(srv, conn.gpa, n, o, &walked);
     }
     if (o.kind == .dir) conn.cleanupNotifies(o.volatile_id);
     discardOpen(conn.gpa, o);
@@ -754,7 +764,7 @@ pub fn closeOpen(conn: *Conn, o: *Open) void {
 /// Take `o` off node `n`, under the server lock, deleting the pending
 /// name on the last close. Returns a copy of the path when the file was
 /// deleted or written (null if the copy fails).
-fn releaseNode(srv: *Server, gpa: Allocator, n: *Node, o: *Open) ?[:0]u8 {
+fn releaseNode(srv: *Server, gpa: Allocator, n: *Node, o: *Open, walked: *const Doomed) ?[:0]u8 {
     defer srv.dropNodeIfUnused(n);
     for (n.opens.items, 0..) |x, i| if (x == o) {
         _ = n.opens.swapRemove(i);
@@ -768,7 +778,7 @@ fn releaseNode(srv: *Server, gpa: Allocator, n: *Node, o: *Open) ?[:0]u8 {
     const doomed: ?[:0]const u8 = if (!last) null else if (o.delete_on_close) o.namePath() else n.delete_path;
     // Under the lock, so no CREATE finds the file between the node's end
     // and the unlink (a syscall, not socket I/O).
-    if (doomed) |p| removeName(srv, p, n.is_dir);
+    if (doomed) |p| walked.remove(srv, p, n.is_dir);
     const changed: ?[:0]const u8 = doomed orelse if (o.modified) o.path else null;
     const copy = if (changed) |p| gpa.dupeSentinel(u8, p, 0) catch null else null;
     // Pending until the last close; this open's name is the one to go.
@@ -799,19 +809,69 @@ const no_path: [:0]u8 = @constCast(@as([:0]const u8, ""));
 
 /// Names removed without the server lock held, which tests check is none.
 var removed_unlocked: usize = 0;
+/// Paths walked under the server lock to remove a name, which tests check.
+var removals_walked_locked: usize = 0;
 
-/// Remove the directory entry at `path`, under the server lock: a
-/// directory, or a file or a symlink (to a directory too: rmdir(2) won't
-/// follow a final link).
+/// The name a close would delete were it the last (its own on
+/// delete-on-close, else the node's pending delete), copied and walked to
+/// before the server lock is taken, so that the lock covers only the
+/// unlink, not a walk from `/` (one `openat` per component, which a deep
+/// tree or a slow file system makes long).
+const Doomed = struct {
+    path: ?[:0]u8 = null,
+    /// Its directory, open, and its name there; null when the walk failed.
+    entry: ?vfs.Entry = null,
+
+    fn deinit(d: Doomed, gpa: Allocator) void {
+        if (d.entry) |e| e.close();
+        if (d.path) |p| gpa.free(p);
+    }
+
+    /// Remove `path`, the name the close deletes, under the server lock:
+    /// through the entry walked to, when it is that name; else (it changed
+    /// since: another handle's delete, or the copy failed) by walking now.
+    fn remove(d: *const Doomed, srv: *Server, path: [:0]const u8, is_dir: bool) void {
+        if (d.path) |p| if (std.mem.eql(u8, p, path)) {
+            // A failed walk found no directory to remove it from.
+            if (d.entry) |e| removeEntry(srv, e, is_dir);
+            return;
+        };
+        removeName(srv, path, is_dir);
+    }
+};
+
+/// `Doomed` for `o`, which is closing.
+fn walkDoomed(srv: *Server, gpa: Allocator, o: *const Open) Doomed {
+    const copy = copy: {
+        srv.lock();
+        defer srv.unlock();
+        const n = o.node orelse return .{};
+        const p: [:0]const u8 = if (o.delete_on_close) o.namePath() else n.delete_path orelse return .{};
+        break :copy gpa.dupeSentinel(u8, p, 0) catch return .{};
+    };
+    return .{ .path = copy, .entry = vfs.entryOf(copy) catch null };
+}
+
+/// Remove the directory entry at `path`, walked to under the server lock.
 fn removeName(srv: *Server, path: [:0]const u8, is_dir: bool) void {
+    if (builtin.is_test) removals_walked_locked += 1;
+    const e = vfs.entryOf(path) catch return;
+    defer e.close();
+    removeEntry(srv, e, is_dir);
+}
+
+/// Remove the directory entry `e`, under the server lock: a directory, or
+/// a file or a symlink (to a directory too: rmdir(2) won't follow a final
+/// link).
+fn removeEntry(srv: *Server, e: vfs.Entry, is_dir: bool) void {
     if (builtin.is_test and srv.mutex.tryLock()) {
         srv.unlock();
         removed_unlocked += 1;
     }
-    if (is_dir) vfs.rmdir(path) catch |e| switch (e) {
-        error.NotDir => vfs.unlink(path) catch {},
+    if (is_dir) vfs.rmdirEntry(e) catch |err| switch (err) {
+        error.NotDir => vfs.unlinkEntry(e) catch {},
         else => {},
-    } else vfs.unlink(path) catch {};
+    } else vfs.unlinkEntry(e) catch {};
 }
 
 /// Make `o`'s name the node's pending delete, under the server lock.
@@ -1516,11 +1576,14 @@ fn setFile(ctx: *Ctx, o: *Open, class: u8, data: []const u8) !?u32 {
         },
         FileInfo.disposition => {
             if (data.len < 1) return Status.info_length_mismatch;
-            return if (data[0] != 0) markDelete(ctx, o) else unmarkDelete(ctx, o);
+            return if (data[0] != 0) markDelete(ctx, o, .refuse) else unmarkDelete(ctx, o);
         },
         FileInfo.disposition_ex => {
             if (data.len < 4) return Status.info_length_mismatch;
-            return if (wire.get32(data, 0) & 1 != 0) markDelete(ctx, o) else unmarkDelete(ctx, o);
+            const flags = wire.get32(data, 0);
+            if (flags & proto.DispositionFlags.delete == 0) return unmarkDelete(ctx, o);
+            const ro: ReadOnly = if (flags & proto.DispositionFlags.ignore_readonly_attribute != 0) .ignore else .refuse;
+            return markDelete(ctx, o, ro);
         },
         FileInfo.rename => return rename(ctx, o, data),
         FileInfo.position => {
@@ -1579,9 +1642,14 @@ fn isRoot(srv: *Server, o: *const Open) bool {
     return o.rel_path.len == 0;
 }
 
+/// What a delete makes of the read-only attribute: FileDispositionInformation
+/// is refused by it; FileDispositionInformationEx may ask to ignore it
+/// (FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE, MS-FSCC 2.4.11.2).
+const ReadOnly = enum { refuse, ignore };
+
 /// Mark the file for deletion when its last handle closes: this open's
 /// name (the link itself, when it is one, whatever its target holds).
-fn markDelete(ctx: *Ctx, o: *Open) !?u32 {
+fn markDelete(ctx: *Ctx, o: *Open, ro: ReadOnly) !?u32 {
     if (!mayDelete(ctx.srv(), o)) return Status.access_denied;
     const gpa = ctx.gpa();
     const srv = ctx.srv();
@@ -1592,7 +1660,7 @@ fn markDelete(ctx: *Ctx, o: *Open) !?u32 {
     };
     if (!is_link) {
         const i = try statOpen(srv, gpa, o);
-        if (!i.isDir() and i.mode & 0o222 == 0) return Status.cannot_delete;
+        if (ro == .refuse and readOnlyFile(i)) return Status.cannot_delete;
         if (i.isDir()) {
             // An open for DELETE alone may have no descriptor: list by
             // path, which fails as the host refused it (ACCESS_DENIED).
@@ -1707,56 +1775,99 @@ fn renameTarget(gpa: Allocator, o: *Open, res: vfs.Resolved, new_rel: []const u8
     return .{ .ok = .{ .path = try gpa.dupeSentinel(u8, res.entry(), 0), .how = .replace } };
 }
 
-/// The status refusing a replacing rename onto `path` (in the share at
-/// `root`) as it is now, or null: never a directory, nor a file that is
-/// open (its opens' paths would then name the renamed file), a symlink
-/// there judged by what it leads to in the share. The caller holds the
-/// server lock, so nothing opens it before the rename.
-fn replaceRefusal(srv: *Server, gpa: Allocator, root: []const u8, path: [:0]const u8) !?u32 {
-    const rel = relUnder(root, path) orelse return Status.access_denied;
-    const r = vfs.resolve(gpa, root, rel) catch |e| switch (e) {
-        // Gone, dangling, or a link out of the share: no open has it.
-        error.NotFound, error.PathNotFound, error.AccessDenied => return null,
-        else => |x| return x,
-    };
-    defer r.deinit(gpa);
-    const i = r.info orelse return null;
-    if (i.isDir() or srv.nodes.contains(.{ .dev = i.dev, .ino = i.ino })) return Status.access_denied;
-    return null;
-}
+/// What a replacing rename would replace, judged before the server lock
+/// (the judging walks from the share's root, following links): the entry
+/// there, and what it leads to in the share.
+const Replaced = struct {
+    /// The entry itself (a symlink, not its target); null for none.
+    entry: ?state.NodeKey,
+    /// What it leads to in the share; null for nothing (gone, dangling, or
+    /// a link out of the share), which no open has.
+    leads: ?vfs.Info,
+
+    /// Judge what is at `to`, host path `path` in the share at `root`;
+    /// the status refusing the rename outright, or what is there.
+    fn judge(gpa: Allocator, root: []const u8, to: vfs.Entry, path: [:0]const u8) !Checked(Replaced) {
+        const rel = relUnder(root, path) orelse return .{ .fail = Status.access_denied };
+        const entry = try keyAt(to);
+        const r = vfs.resolve(gpa, root, rel) catch |e| switch (e) {
+            error.NotFound, error.PathNotFound, error.AccessDenied => return .{ .ok = .{ .entry = entry, .leads = null } },
+            else => |x| return x,
+        };
+        defer r.deinit(gpa);
+        return .{ .ok = .{ .entry = entry, .leads = r.info } };
+    }
+
+    /// Under the server lock, so nothing opens it before the rename: the
+    /// status refusing it, or null. Never a directory, nor a file that is
+    /// open (its opens' paths would then name the renamed file), a symlink
+    /// there judged by what it leads to; nor an entry changed since it was
+    /// judged.
+    fn refusal(r: Replaced, srv: *Server, to: vfs.Entry) ?u32 {
+        const now = keyAt(to) catch return Status.access_denied;
+        const same = if (now) |k| if (r.entry) |was| k.dev == was.dev and k.ino == was.ino else false else r.entry == null;
+        if (!same) return Status.access_denied;
+        const i = r.leads orelse return null;
+        if (i.isDir() or srv.nodes.contains(.{ .dev = i.dev, .ino = i.ino })) return Status.access_denied;
+        return null;
+    }
+
+    /// The identity of the entry `e` names, a symlink itself; null for none.
+    fn keyAt(e: vfs.Entry) !?state.NodeKey {
+        const i = vfs.lstatEntry(e) catch |err| switch (err) {
+            error.NotFound => return null,
+            else => |x| return x,
+        };
+        return .{ .dev = i.dev, .ino = i.ino };
+    }
+};
 
 /// Rename `o`'s name on the host, and every open of its file that the
-/// name named, under the server lock. Appends to `moved` the directory
-/// opens whose path moved (for their notifies). Returns the status
-/// refusing it, or null.
+/// name named. Both names are walked to (and a replaced one judged)
+/// first; the server lock then covers only checks of the tables and
+/// calls through the descriptors walked to. Appends to `moved` the
+/// directory opens whose path moved (for their notifies). Returns the
+/// status refusing it, or null.
 fn moveFile(ctx: *Ctx, o: *Open, old_path: [:0]const u8, target: RenameTarget, new_rel: []const u8, moved: *std.ArrayList(u64)) !?u32 {
     const srv = ctx.srv();
     const gpa = ctx.gpa();
+    const from = try vfs.entryOf(old_path);
+    defer from.close();
+    const to = try vfs.entryOf(target.path);
+    defer to.close();
+    const replaced: ?Replaced = if (target.how != .replace) null else switch (try Replaced.judge(gpa, ctx.tree.root, to, target.path)) {
+        .ok => |r| r,
+        .fail => |s| return s,
+    };
     srv.lock();
     defer srv.unlock();
     // Moved by another connection since `old_path` was read.
     if (!std.mem.eql(u8, o.namePath(), old_path)) return Status.access_denied;
-    // A directory can't be renamed while anything beneath it is open.
+    // A directory can't be renamed while anything beneath it is open, or
+    // pending delete: that name would then name something else.
     var it = srv.nodes.valueIterator();
-    while (it.next()) |n| for (n.*.opens.items) |e| {
-        if (vfs.underFold(e.path, old_path)) return Status.access_denied;
-        if (e.link) |l| if (vfs.underFold(l, old_path)) return Status.access_denied;
-    };
+    while (it.next()) |n| {
+        for (n.*.opens.items) |e| {
+            if (vfs.underFold(e.path, old_path)) return Status.access_denied;
+            if (e.link) |l| if (vfs.underFold(l, old_path)) return Status.access_denied;
+        }
+        if (n.*.delete_path) |d| if (vfs.underFold(d, old_path)) return Status.access_denied;
+    }
     var moves: Moves = .{ .gpa = gpa };
     defer moves.deinit();
     try moves.plan(srv, o.node.?, ctx.tree, old_path, target.path, new_rel);
     switch (target.how) {
-        .case_only => try renameCase(srv.io, gpa, old_path, target.path, vfs.renameNew),
-        .no_replace => vfs.renameNew(old_path, target.path) catch |e| switch (e) {
+        .case_only => try renameCase(srv.io, from, to, vfs.renameNewEntry),
+        .no_replace => vfs.renameNewEntry(from, to) catch |e| switch (e) {
             error.Exists => return Status.object_name_collision,
             else => |x| return x,
         },
         .replace => {
-            if (try replaceRefusal(srv, gpa, ctx.tree.root, target.path)) |s| return s;
-            try vfs.rename(old_path, target.path);
+            if (replaced.?.refusal(srv, to)) |s| return s;
+            try vfs.renameEntry(from, to);
         },
     }
-    moves.apply(o.node.?, old_path, target.how == .case_only, moved);
+    moves.apply(o.node.?, old_path, from, target.how == .case_only, moved);
     return null;
 }
 
@@ -1834,15 +1945,16 @@ const Moves = struct {
     /// After the host rename: move the exact matches, and the other
     /// spellings where the file system folds case (the old name is gone
     /// for them, or, after a case-only rename, still answers).
-    fn apply(m: *Moves, n: *Node, old: [:0]const u8, case_only: bool, moved: *std.ArrayList(u64)) void {
-        const folds = case_only and !vfs.absent(old);
+    /// `from` is the old name's entry, walked to before the lock.
+    fn apply(m: *Moves, n: *Node, old: [:0]const u8, from: vfs.Entry, case_only: bool, moved: *std.ArrayList(u64)) void {
+        const folds = case_only and !gone(from, old, old);
         for (m.list.items) |*x| {
             const slot: *[:0]u8 = if (x.open) |e| switch (x.field) {
                 .path => &e.path,
                 .link => &e.link.?,
                 .delete => unreachable,
             } else &n.delete_path.?;
-            const go = x.exact or if (case_only) folds else vfs.absent(slot.*);
+            const go = x.exact or if (case_only) folds else gone(from, old, slot.*);
             if (!go) continue;
             const g = x.gpa;
             g.free(slot.*);
@@ -1857,6 +1969,18 @@ const Moves = struct {
             if (x.field == .path and e.kind == .dir) moved.append(m.gpa, e.volatile_id) catch {};
         }
     }
+
+    /// Whether nothing is at `p`, a spelling of `old`, whose entry is
+    /// `from`: looked up in `from`'s directory when only their last names
+    /// differ, as host paths built from the names on disk (macOS) always
+    /// do. Otherwise, as only in a Linux casefolding directory, `p` is
+    /// walked, under the server lock (a `Limit:` in AGENTS.md).
+    fn gone(from: vfs.Entry, old: []const u8, p: [:0]const u8) bool {
+        if (!std.mem.eql(u8, vfs.dirname(p), vfs.dirname(old))) return vfs.absent(p);
+        const name = p[p.len - vfs.basename(p).len ..];
+        _ = vfs.lstatAt(from.dir, name) catch |e| return e == error.NotFound;
+        return false;
+    }
 };
 
 /// Host path `p` relative to `root`, when it is strictly beneath it (an
@@ -1870,18 +1994,20 @@ fn relUnder(root: []const u8, p: []const u8) ?[]const u8 {
 /// chance, or a name planted beside it, takes one.
 const case_rename_tries = 8;
 
-/// Renames `old` to `new`, which differ only in case, through a random
-/// temporary name beside them, never replacing anything there, with
-/// `renameNew` (`vfs.renameNew`; tests make a step fail). Where both
-/// spellings reach the same file (a case-insensitive file system on
-/// Linux), rename(2) of one to the other succeeds without doing anything.
-fn renameCase(io: std.Io, gpa: Allocator, old: [:0]const u8, new: [:0]const u8, comptime renameNew: fn ([:0]const u8, [:0]const u8) vfs.Error!void) !void {
+/// Renames entry `old` to `new`, names that differ only in case, through
+/// a random temporary name in `new`'s directory, never replacing anything
+/// there, with `renameNew` (`vfs.renameNewEntry`; tests make a step
+/// fail). Where both spellings reach the same file (a case-insensitive
+/// file system on Linux), rename(2) of one to the other succeeds without
+/// doing anything.
+fn renameCase(io: std.Io, old: vfs.Entry, new: vfs.Entry, comptime renameNew: fn (vfs.Entry, vfs.Entry) vfs.Error!void) !void {
     var tries: usize = 0;
     while (true) : (tries += 1) {
         var r: [8]u8 = undefined;
         io.random(&r);
-        const tmp = try std.fmt.allocPrintSentinel(gpa, "{s}/.zsmbd-rename-{x}", .{ vfs.dirname(new), std.mem.readInt(u64, &r, .little) }, 0);
-        defer gpa.free(tmp);
+        var buf: [32]u8 = undefined;
+        const name = std.fmt.bufPrintSentinel(&buf, ".zsmbd-rename-{x}", .{std.mem.readInt(u64, &r, .little)}, 0) catch unreachable;
+        const tmp: vfs.Entry = .{ .dir = new.dir, .name = name };
         renameNew(old, tmp) catch |e| switch (e) {
             error.Exists => if (tries + 1 < case_rename_tries) continue else return e,
             else => return e,
@@ -3481,6 +3607,25 @@ test "a replacing rename checks the target under the lock it renames in" {
     try testing.expectEqualStrings("art", f.body()[16..]);
 }
 
+test "a replaced target that changed between its judging and the lock is refused" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const gpa = testing.allocator;
+    const path = try std.fmt.allocPrintSentinel(gpa, "{s}/b.txt", .{f.tree.root}, 0);
+    defer gpa.free(path);
+    const to = try vfs.entryOf(path);
+    defer to.close();
+    // Judged while nothing is there, then a local user puts a file there.
+    const r = (try Replaced.judge(gpa, f.tree.root, to, path)).ok;
+    try testing.expectEqual(@as(?u32, null), r.refusal(&f.srv, to));
+    try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "b.txt", .data = "art" });
+    try testing.expectEqual(@as(?u32, Status.access_denied), r.refusal(&f.srv, to));
+    // Judged again, it may go.
+    const again = (try Replaced.judge(gpa, f.tree.root, to, path)).ok;
+    try testing.expectEqual(@as(?u32, null), again.refusal(&f.srv, to));
+}
+
 test "a case-only rename replaces nothing beside it" {
     var f: Fixture = undefined;
     try f.init();
@@ -3619,11 +3764,97 @@ test "lock ranges past 2^64 - 1 are invalid" {
     try testing.expectEqual(Status.success, try f.lockRange(a.fid, 1, max, proto.LockFlags.shared | proto.LockFlags.fail_immediately));
 }
 
-test "a pending delete unlinks under the server lock" {
+test "a lock on the last byte conflicts" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const a = try f.create("locked", rw, share_all, Disposition.create, 0);
+    const b = try f.create("locked", rw, share_all, Disposition.open, 0);
+    const ex = proto.LockFlags.exclusive | proto.LockFlags.fail_immediately;
+    const max = std.math.maxInt(u64);
+    try testing.expectEqual(Status.success, try f.lockRange(a.fid, max, 1, ex));
+    try testing.expectEqual(Status.lock_not_granted, try f.lockRange(b.fid, max, 1, ex));
+    try testing.expectEqual(Status.lock_not_granted, try f.lockRange(b.fid, max - 1, 2, ex));
+    try testing.expectEqual(Status.lock_not_granted, try f.lockRange(b.fid, 1, max, ex));
+    // The bytes before it are free.
+    try testing.expectEqual(Status.success, try f.lockRange(b.fid, 0, max, proto.LockFlags.shared | proto.LockFlags.fail_immediately));
+}
+
+test "a delete through a link to a read-only file removes the link, asked either way" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const io = testing.io;
+    try f.tmp.dir.writeFile(io, .{ .sub_path = "ro", .data = "ro" });
+    try f.chmod("ro", 0o444);
+    try f.tmp.dir.symLink(io, "ro", "L", .{});
+    try f.tmp.dir.symLink(io, "ro", "M", .{});
+    const a = try f.create("L", Access.delete, share_all, Disposition.open, CreateOptions.delete_on_close);
+    try testing.expectEqual(Status.success, a.status);
+    try testing.expectEqual(Status.success, try f.close(a.fid));
+    const b = try f.create("M", Access.delete, share_all, Disposition.open, 0);
+    try testing.expectEqual(Status.success, b.status);
+    try testing.expectEqual(Status.success, try f.setInfo(b.fid, FileInfo.disposition, &.{1}));
+    try testing.expectEqual(Status.success, try f.close(b.fid));
+    try testing.expect(!try f.hasEntry("L"));
+    try testing.expect(!try f.hasEntry("M"));
+    try testing.expect(f.exists("ro"));
+    // Without a link, the attribute still refuses it.
+    try testing.expectEqual(Status.cannot_delete, (try f.create("ro", Access.delete, share_all, Disposition.open, CreateOptions.delete_on_close)).status);
+}
+
+test "FileDispositionInformationEx may ignore the read-only attribute" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "ro", .data = "ro" });
+    try f.chmod("ro", 0o444);
+    const d = try f.create("ro", Access.delete, share_all, Disposition.open, 0);
+    try testing.expectEqual(Status.success, d.status);
+    var flags: [4]u8 = undefined;
+    std.mem.writeInt(u32, &flags, proto.DispositionFlags.delete, .little);
+    try testing.expectEqual(Status.cannot_delete, try f.setInfo(d.fid, FileInfo.disposition_ex, &flags));
+    try testing.expectEqual(Status.cannot_delete, try f.setInfo(d.fid, FileInfo.disposition, &.{1}));
+    std.mem.writeInt(u32, &flags, proto.DispositionFlags.delete | proto.DispositionFlags.ignore_readonly_attribute, .little);
+    try testing.expectEqual(Status.success, try f.setInfo(d.fid, FileInfo.disposition_ex, &flags));
+    try testing.expectEqual(Status.success, try f.close(d.fid));
+    try testing.expect(!f.exists("ro"));
+}
+
+test "a directory holding a handed-over pending delete can't be renamed" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const io = testing.io;
+    try f.tmp.dir.createDir(io, "d", .default_dir);
+    try f.tmp.dir.writeFile(io, .{ .sub_path = "f", .data = "f" });
+    try f.tmp.dir.symLink(io, "../f", "d/L", .{});
+    // The delete through d\L outlives its handle, on the file f's handle
+    // keeps open.
+    const o1 = try f.create("d\\L", Access.read_data | Access.delete, share_all, Disposition.open, CreateOptions.delete_on_close);
+    try testing.expectEqual(Status.success, o1.status);
+    const o2 = try f.create("f", Access.read_data, share_all, Disposition.open, 0);
+    try testing.expectEqual(Status.success, o2.status);
+    try testing.expectEqual(Status.success, try f.close(o1.fid));
+    const dh = try f.create("d", Access.delete | Access.read_data, share_all, Disposition.open, CreateOptions.directory_file);
+    try testing.expectEqual(Status.success, dh.status);
+    try testing.expectEqual(Status.access_denied, try f.rename(dh.fid, "e", false));
+    try testing.expectEqual(Status.success, try f.close(dh.fid));
+    try testing.expectEqual(Status.success, try f.close(o2.fid));
+    try testing.expect(!try f.hasEntry("d/L"));
+    try testing.expect(f.exists("f"));
+}
+
+test "a pending delete unlinks under the server lock, walked to before it" {
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
     removed_unlocked = 0;
+    removals_walked_locked = 0;
+    try f.tmp.dir.createDir(testing.io, "d", .default_dir);
+    const c = try f.create("d\\doomed.txt", rw | Access.delete, share_all, Disposition.create, CreateOptions.delete_on_close);
+    try testing.expectEqual(Status.success, try f.close(c.fid));
+    try testing.expect(!f.exists("d/doomed.txt"));
     const a = try f.create("doomed.txt", rw | Access.delete, share_all, Disposition.create, CreateOptions.delete_on_close);
     try testing.expectEqual(Status.success, try f.close(a.fid));
     const b = try f.create("doomed.txt", rw | Access.delete, share_all, Disposition.create, 0);
@@ -3631,6 +3862,7 @@ test "a pending delete unlinks under the server lock" {
     try testing.expectEqual(Status.success, try f.close(b.fid));
     try testing.expect(!f.exists("doomed.txt"));
     try testing.expectEqual(@as(usize, 0), removed_unlocked);
+    try testing.expectEqual(@as(usize, 0), removals_walked_locked);
 }
 
 test "a case-only rename whose second step fails puts the name back" {
@@ -3645,15 +3877,19 @@ test "a case-only rename whose second step fails puts the name back" {
     defer gpa.free(new);
     const Failing = struct {
         var calls: usize = 0;
-        /// `vfs.renameNew`, failing its second call: the step from the
-        /// temporary name to the new one.
-        fn renameNew(a: [:0]const u8, b: [:0]const u8) vfs.Error!void {
+        /// `vfs.renameNewEntry`, failing its second call: the step from
+        /// the temporary name to the new one.
+        fn renameNew(a: vfs.Entry, b: vfs.Entry) vfs.Error!void {
             calls += 1;
             if (calls == 2) return error.Io;
-            return vfs.renameNew(a, b);
+            return vfs.renameNewEntry(a, b);
         }
     };
-    try testing.expectError(error.Io, renameCase(testing.io, gpa, old, new, Failing.renameNew));
+    const from = try vfs.entryOf(old);
+    defer from.close();
+    const to = try vfs.entryOf(new);
+    defer to.close();
+    try testing.expectError(error.Io, renameCase(testing.io, from, to, Failing.renameNew));
     try testing.expectEqual(@as(usize, 3), Failing.calls);
     // Only the old name is there, spelled as it was, and holds the file.
     const fd = try vfs.openDir(f.tree.root);

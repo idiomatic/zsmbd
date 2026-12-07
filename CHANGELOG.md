@@ -37,6 +37,14 @@ the version lives in [build.zig.zon](build.zig.zon), and each release is tagged 
 - `serve --web`, `zsmbd web start` and `web stop`, and the control socket's `web start`, `web stop`, and `msg` replies: run `zsmbd web` instead.
 
 ### Fixed
+- A file swapped for a FIFO or a device just as a client opens it is refused at once, instead of stalling that client's connection.
+- Deleting a file when its last handle closes, renaming, and cleaning up after a failed create no longer hold the server-wide lock while walking long paths, so one deep or slow path doesn't stall other clients.
+- Share names that differ only in Unicode case (such as `É` and `é`) can no longer both be configured, and a client always reaches the share spelled exactly as it asked.
+- A directory can't be renamed while a delete is pending on a name beneath it, so that delete can't later remove something else.
+- Byte-range locks that reach the last byte of a file's range now conflict as they should.
+- A symbolic link whose target goes through another link and then `..` now reaches the same file the host does.
+- Deleting a symbolic link to a read-only file works the same whether delete-on-close is requested at open or later.
+- Clients can delete a read-only file when they ask to ignore the read-only attribute (FileDispositionInformationEx), as Windows allows.
 - A password changed while a client was signing in with the old one no longer leaves that client signed in.
 - A failed sign-in no longer keeps a connection open past the 60-second sign-in deadline; such a client is dropped without an answer.
 - Session keys copied for pending change notifications, and the hashing contexts of a sign-in, are wiped from memory when no longer needed.
@@ -54,7 +62,7 @@ the version lives in [build.zig.zon](build.zig.zon), and each release is tagged 
 - Rewriting the users file leaves no unwiped copies of its hashes in memory.
 - On macOS, a file named in another Unicode normalization (or case) is tracked under its one stored name, so renaming a directory through one spelling sees opens made through another, and a pending delete removes only the file it was asked for.
 - Run as root, the server refuses to open a file with more than one hard link, which a local user could have linked into a share from elsewhere on its volume; `serve --user` serves such files.
-- libsmbd builds when fetched as a Zig package: its Unicode case-folding table, which the package left out, now sits beside the code that embeds it (`src/smb/CaseFolding.txt`), and CI builds a host against the fetched package.
+- libsmbd builds when fetched as a Zig package: its Unicode case-folding table, which the package left out, now sits beside the code that embeds it (`src/shared/CaseFolding.txt`), and CI builds a host against the fetched package.
 - The release job's check that a tag is on `main` names the branch in full, so a tag can't stand in for it.
 - A local user who could write inside a share could swap a directory for a symlink between zsmbd's check and its use, reaching outside the share when `serve` ran as root; every operation now walks its path one component at a time through descriptors, and the kernel never follows a symlink.
 - A client that sent a frame a few bytes at a time, or stopped reading a large reply, could hold its connection indefinitely; each frame now has a deadline (60 s plus 16 KiB/s), and every write over 2 KiB, console and control-socket replies included, is cut off at its timeout.

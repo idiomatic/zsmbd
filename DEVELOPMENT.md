@@ -39,20 +39,6 @@ finding.
 
 #### Low
 
-* **S11. FIFO swapped in blocks CREATE** (Reproduced): `openAt` opens
-  without `O_NONBLOCK` and never re-checks the kind
-  ([files.zig:598](src/smb/files.zig:598)), so a local user's FIFO blocks
-  the connection's task uncancelably and `stop` waits. Fix: open
-  nonblocking, `fstat`, refuse the wrong kind, then clear the flag.
-* **S12. Path walks under the server lock** (Read): `replaceRefusal`,
-  `removeName`, `unmake`, and `Moves.apply` walk from `/` holding
-  `srv.lock` ([files.zig:1753](src/smb/files.zig:1753)). Fix: walk
-  first, act under the lock through held descriptors.
-* **S13. Fold-equal share names shadow each other** (Read): the store
-  rejects duplicates by ASCII case, TREE_CONNECT matches by Unicode
-  folding ([handshake.zig:457](src/smb/handshake.zig:457)); the
-  ephemeral-name refusal is bypassed the same way. Fix: prefer an exact
-  match; reject fold-equal duplicates (move `fold.zig` to `shared/`).
 * **S15. Release takes any `dist-*` artifact** (Read): the release job
   merges every matching artifact unchecked
   ([ci.yml:229](.github/workflows/ci.yml:229)), and jobs run unpinned
@@ -62,27 +48,6 @@ finding.
   exits 0 on an improperly formatted line
   ([zig.sh:24](.github/zig.sh:24)); today's pins are sound. Fix: compare
   the hash in the script and validate the pin's form.
-* **C3. Pending delete survives a parent rename** (Reproduced):
-  `moveFile` ignores `Node.delete_path`
-  ([files.zig:1738](src/smb/files.zig:1738)), so a handed-over pending
-  delete removes whatever later has the old name. Fix: refuse the rename
-  as for opens; test.
-* **C4. Last-byte locks never conflict** (Reproduced): `Lock.overlaps`
-  saturates at 2^64 − 1 ([server.zig:43](src/smb/server.zig:43)). Fix:
-  compare inclusive last bytes; test.
-* **C5. Lexical `..` after a symlinked component** (Reproduced):
-  `linkTarget` ([vfs.zig:795](src/smb/vfs.zig:795)) cancels `..` against
-  a target component that is a link, so the server serves a different
-  file than the host (inside the share). Fix: walk such `..` physically,
-  or refuse and add a `Limit:`; correct the comment.
-* **C6. Delete-on-close through a link to a read-only file** (Reproduced):
-  CREATE refuses with CANNOT_DELETE ([files.zig:456](src/smb/files.zig:456)),
-  SET_INFO allows it. Fix: check the target's attribute only without a
-  link; test.
-* **C7. Delete ignores `FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE`**
-  (Read): [files.zig:1519](src/smb/files.zig:1519) reads only the DELETE
-  bit (MS-FSCC 2.4.11.2), which is why zsmbw's leftover read-only file
-  can't be cleaned up (C15).
 * **C13. zsmbw sends non-ASCII to PowerShell garbled** (Read): stdin is
   read in the console code page
   ([windows.zig:264](test/clients/windows.zig:264)). Fix: Base64 values.
@@ -110,8 +75,6 @@ finding.
 * **Release:** provenance is attested before the version and CHANGELOG
   checks ([ci.yml:234](.github/workflows/ci.yml:234)); `SHA256SUMS`
   isn't attested.
-* **Behavior to decide:** pending deletes still run when a tightening
-  change drops the client ([files.zig:766](src/smb/files.zig:766)).
 * **Tests:** Windows
   `checkConnections` accepts one share's row; `as_user_ids` doesn't
   assert `CapPrm`.

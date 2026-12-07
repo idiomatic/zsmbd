@@ -550,7 +550,7 @@ pub const Admin = struct {
     /// couldn't be asked whether it is) and returns false.
     fn shareChangeable(a: *Admin, req: *http.Server.Request, arena: Allocator, name: []const u8) !bool {
         switch (try a.shares(arena)) {
-            .listed => |list| for (list) |x| if (x.ephemeral and std.ascii.eqlIgnoreCase(x.name, name)) {
+            .listed => |list| for (list) |x| if (x.ephemeral and db_mod.names.sameShare(x.name, name)) {
                 try a.respondStoreError(req, error.Ephemeral);
                 return false;
             },

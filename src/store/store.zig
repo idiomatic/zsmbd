@@ -140,7 +140,7 @@ pub const Db = struct {
         defer db.mutex.unlock(db.io);
         const stored = try db.conf.listShares(db.gpa);
         defer types.freeShares(db.gpa, stored);
-        for (stored) |s| if (std.ascii.eqlIgnoreCase(s.name, share.name)) return error.NameTaken;
+        for (stored) |s| if (names.sameShare(s.name, share.name)) return error.NameTaken;
         db.ephemeral.addShare(db.gpa, share) catch |e| return if (e == error.OutOfMemory) e else error.NameTaken;
     }
 
@@ -280,6 +280,11 @@ test "ephemeral entries are listed, can't change, and can't take a stored name" 
     try db.putUser("hal", .{ .set = @splat(1) });
 
     try testing.expectError(error.NameTaken, db.addEphemeralShare(.{ .name = "KEPT", .path = "/" }));
+    // Names equal under Unicode case folding are one share's, as
+    // TREE_CONNECT matches them.
+    try db.putShare(.{ .name = "\u{c9}t\u{c9}", .path = "/tmp" });
+    try testing.expectError(error.NameTaken, db.addEphemeralShare(.{ .name = "\u{e9}t\u{e9}", .path = "/" }));
+    try testing.expect(try db.deleteShare("\u{e9}T\u{e9}"));
     try testing.expectError(error.NameTaken, db.addEphemeralUser("HAL", null));
     try db.addEphemeralShare(.{ .name = "docs", .path = "/", .read_only = true });
     try db.addEphemeralUser("art", @splat(2));

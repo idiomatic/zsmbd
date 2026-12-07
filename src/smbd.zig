@@ -36,7 +36,8 @@ test {
     _ = @import("smb/auth/ntlm.zig");
     _ = @import("smb/auth/spnego.zig");
     _ = @import("smb/vfs.zig");
-    _ = @import("smb/fold.zig");
+    _ = @import("shared/fold.zig");
+    _ = @import("shared/fold_fuzz.zig");
     _ = @import("smb/files.zig");
     _ = @import("smb/conn.zig");
     _ = @import("smb/handshake.zig");

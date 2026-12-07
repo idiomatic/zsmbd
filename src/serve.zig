@@ -356,7 +356,7 @@ const Serving = struct {
         if (!s.srv.signingRequired()) return;
         const all = s.c.db.listShares(s.c.gpa) catch return;
         defer store.freeShares(s.c.gpa, all);
-        for (all) |sh| if (std.ascii.eqlIgnoreCase(sh.name, name)) warnGuest(sh);
+        for (all) |sh| if (store.names.sameShare(sh.name, name)) warnGuest(sh);
     }
 };
 

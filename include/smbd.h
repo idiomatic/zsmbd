@@ -103,7 +103,9 @@ typedef struct smbd_host {
     /* Required. Adds every share with smbd_shares_add, then
        returns 0; nonzero fails the client's request. Called on
        each tree connect and share listing, so changes apply to
-       the next connection. */
+       the next connection. A client's share name matches the
+       one spelled the same, else one equal by Unicode simple
+       case folding: list no two names that fold equal. */
     int (*list_shares)(void *ctx, smbd_shares *out);
     /* Required. For SMB user `user` (case-insensitive), writes
        the NT hash (see smbd_nt_hash) to `hash` and returns 1;

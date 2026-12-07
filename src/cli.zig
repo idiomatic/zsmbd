@@ -307,7 +307,7 @@ fn shareCmd(c: *Cli) !void {
             // Adding over an existing share would quietly reset its options.
             const shares = try c.db.listShares(c.gpa);
             defer db_mod.freeShares(c.gpa, shares);
-            for (shares) |s| if (std.ascii.eqlIgnoreCase(s.name, name)) return error.ShareExists;
+            for (shares) |s| if (db_mod.names.sameShare(s.name, name)) return error.ShareExists;
             try reaches(c, .config);
             try c.db.putShare(.{ .name = name, .path = path });
         },
@@ -324,7 +324,7 @@ fn shareCmd(c: *Cli) !void {
             const shares = try c.db.listShares(c.gpa);
             defer db_mod.freeShares(c.gpa, shares);
             var share = for (shares) |s| {
-                if (std.ascii.eqlIgnoreCase(s.name, name)) break s;
+                if (db_mod.names.sameShare(s.name, name)) break s;
             } else return error.NotFound;
             switch (sub) {
                 .comment => share.comment = comment.?,

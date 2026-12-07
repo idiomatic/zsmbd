@@ -33,7 +33,10 @@ tasks and must be thread-safe:
 | `log(ctx, level, conn_id, kind, msg)` | nothing; `kind` is an `smbd.EventKind` (`.smb`, `.auth`, `.tree`, `.share`, or `.user`), and `msg` lasts only for the call; `conn_id` 0 is the server |
 
 Errors are `smbd.Error`: `OutOfMemory`, or `HostFailed`, which fails the
-request, not the server. Share and user names match case-insensitively.
+request, not the server. Share and user names match case-insensitively:
+a share by its exact spelling first, then by Unicode simple case folding,
+so a host should list no two names that fold equal (zsmbd's store refuses
+them); each such share is still reached by its own spelling.
 A share's `path` must be an absolute directory; libsmbd resolves it on
 every TREE_CONNECT, so changes reach the next connection unannounced. It
 resolves as realpath(3) does, but walks from `/` a component at a time
@@ -189,8 +192,9 @@ baseline `x86_64`, are for them.
   a symlink gets the client `STATUS_ACCESS_DENIED`, not a path outside
   the share. Each walk costs about 2 system calls per component of the
   root and of the name.
-- **Symlinks** are followed only when their target, worked out lexically
-  (libsmbd reads the link), stays in the share; one leaving it is
+- **Symlinks** are followed only when their target (libsmbd reads the
+  link) stays in the share, a `..` after one of the target's names taken
+  physically, as the kernel does when that name is itself a link; one leaving it is
   `STATUS_ACCESS_DENIED`, even when the target doesn't exist. Chains end
   at 40 links. Deleting or renaming a symlink acts on the link, not its
   target, as on Windows and in Samba; a replacing rename replaces a link
@@ -203,13 +207,13 @@ baseline `x86_64`, are for them.
   serves them.
 - **Limit:** an absolute link target must spell the share root as its
   canonical path (`/tmp/…` for a share under `/private/tmp` is refused),
-  since targets are checked lexically.
+  since a target's leading part is compared with the root as text.
 - **One path per file on macOS:** host paths are built from the names
   stored on disk, since macOS volumes find a name in either Unicode
   normalization (and, by default, any case), so every spelling of a name
   reaches the same opens and locks.
 - **Case:** a name not found as given is matched by Unicode simple case
-  folding ([CaseFolding.txt](CaseFolding.txt)),
+  folding ([CaseFolding.txt](../shared/CaseFolding.txt)),
   and `?` matches one code point. **Limit:** NTFS upper-cases each UTF-16
   unit instead, so the Kelvin sign and `k`, `ẞ` and `ß`, the Ångström sign
   and `å`, and names beyond the BMP match here but not on Windows.

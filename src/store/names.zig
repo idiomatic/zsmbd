@@ -10,6 +10,7 @@
 //! reply) is shown escaped (`writeEscaped`).
 
 const std = @import("std");
+const fold = @import("../shared/fold.zig");
 
 pub const Error = error{
     InvalidUserName,
@@ -114,7 +115,14 @@ pub fn shareName(name: []const u8) Error!void {
         return error.InvalidShareName;
     if (spaceAtEdge(name)) return error.InvalidShareName;
     // `[global]` holds a configuration file's settings.
-    if (std.ascii.eqlIgnoreCase(name, "IPC$") or std.ascii.eqlIgnoreCase(name, "global")) return error.ReservedShareName;
+    if (sameShare(name, "IPC$") or sameShare(name, "global")) return error.ReservedShareName;
+}
+
+/// Whether share names `a` and `b` name one share: equal under Unicode
+/// simple case folding, as TREE_CONNECT matches a client's name (libsmbd's
+/// `vfs.eqlFold`), so no two shares are told apart only by case.
+pub fn sameShare(a: []const u8, b: []const u8) bool {
+    return fold.eql(a, b);
 }
 
 pub fn comment(text: []const u8) Error!void {

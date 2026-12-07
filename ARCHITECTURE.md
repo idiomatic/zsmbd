@@ -124,9 +124,13 @@ src/
                      control socket, SMB)
     secret.zig       lists of secrets, wiped as they
                      grow, shrink, and go
+    fold.zig         Unicode simple case folding (SMB
+                     names, and share names in the store)
+    CaseFolding.txt  its table's source, embedded
     fuzz.zig         fuzz harness (zig build test --fuzz)
     wire_fuzz.zig    wire.zig's fuzz target (libsmbd's
                      test binary only)
+    fold_fuzz.zig    fold.zig's, likewise
   store/
     store.zig        Db: config, users, ephemeral;
                      one mutex
@@ -151,7 +155,6 @@ src/
                      SESSION_SETUP, TREE_CONNECT
     files.zig        file commands: CREATE ... SET_INFO
     vfs.zig          POSIX access confined to a share
-    fold.zig         Unicode simple case folding
     rpc.zig          DCE/RPC srvsvc share listing
     proto.zig        SMB2/3, MS-FSCC, NTSTATUS constants
     auth/
@@ -385,7 +388,11 @@ errors with `auth.describe`.
   names are 1–64 UTF-8 characters without `\ / : @ "` or
   control characters, not starting with `#` or `;`. Share names are 1–80
   characters without Windows-illegal characters; `IPC$` and `global` are
-  reserved. Neither starts or ends with a space. The files trim spaces and
+  reserved. Two share names equal under Unicode simple case folding are
+  one name (`names.sameShare`, [fold.zig](src/shared/fold.zig)), as
+  TREE_CONNECT matches them: a second is refused, in the config file, by
+  `share add`, and for `serve --share`. Neither starts or ends with a
+  space. The files trim spaces and
   treat `#` and `;` lines as comments, so such a name would read back as
   another (or nothing), and `[global]` holds settings.
 - **Share paths** must be absolute, not end with a space (the file trims
@@ -557,13 +564,24 @@ file, other clients' included. POSIX lacks them, so the server keeps a
   the node's `delete_path` to the `namePath` of the open that asked, so one
   hard link's delete removes no other; new opens get
   `STATUS_DELETE_PENDING`, and the last close removes that name
-  (`removeName`: `unlink`, or `rmdir`, falling back to `unlink` on
-  `ENOTDIR` for a link to a directory). A refused open changes nothing.
+  (`removeEntry`: `unlink`, or `rmdir`, falling back to `unlink` on
+  `ENOTDIR` for a link to a directory). A closing handle walks to the
+  name it would delete (`walkDoomed`) before it takes the server lock,
+  which then covers only the `unlinkat` through that directory; a name
+  that changed meanwhile (another handle's delete) is walked under the
+  lock instead (`removeName`). A refused open changes nothing. A
+  delete through a link removes the link whatever its target's read-only
+  attribute, asked at CREATE or by SET_INFO;
+  `FileDispositionInformationEx` with
+  `FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE` deletes a read-only file
+  (MS-FSCC 2.4.11.2). Pending deletes run when a connection ends, also
+  one a tightening change dropped, as Windows deletes at handle close.
   When a delete-on-close handle closes while others remain, it hands its
   own path string to the node (`handOver`), so the delete survives without
   an allocation.
-- **Byte-range locks.** Kept as `(offset, length, exclusive, owner)`. LOCK
-  checks overlaps with other owners; READ and WRITE check conflicting locks
+- **Byte-range locks.** Kept as `(offset, length, exclusive, owner)`.
+  Overlap compares inclusive last bytes, so a range ending at byte
+  2^64 − 1 conflicts too. LOCK checks overlaps with other owners; READ and WRITE check conflicting locks
   of other opens. They bind SMB clients only; local processes don't see
   them. A file holds at most 4,096 (`max_node_locks`), since READ, WRITE,
   and copy chunks scan them under the server lock; section 7.6 has the
@@ -579,7 +597,7 @@ takes a reference on every registered connection under the lock, unlocks,
 and calls each one's `completeNotifies`, which completes the CHANGE_NOTIFYs
 pending on that directory, or with watch-tree anything beneath it. Paths
 match by Unicode simple case folding (`vfs.eqlFold`, `underFold`;
-[fold.zig](src/smb/fold.zig)): they keep each client's spelling, which on a
+[fold.zig](src/shared/fold.zig)): they keep each client's spelling, which on a
 case-insensitive file system names one directory many ways, and on a
 case-sensitive one a mismatch costs only a needless re-list.
 
@@ -917,8 +935,10 @@ to drop (they apply even so) runs out of memory.
 The path `\\server\share` is split; the server part isn't checked, and the
 share must be 1 to 80 characters without `\ / : * ? " < > |` or control
 characters (else `STATUS_BAD_NETWORK_NAME`). `IPC$` is synthesized
-(`ipcTarget`); other shares are looked up in the host's list,
-by Unicode simple case folding, at each connect, so edits reach new connections without
+(`ipcTarget`); other shares are looked up in the host's list
+(`findShare`: the name spelled as the client spelled it, else one equal by
+Unicode simple case folding, so names an embedder lists that fold equal
+each stay reachable) at each connect, so edits reach new connections without
 a restart (`shareTarget`). The share's path is resolved by
 `vfs.shareRoot` and must be a directory (else `STATUS_BAD_NETWORK_NAME`,
 logged), so a renamed or removed directory fails cleanly instead of
@@ -1017,7 +1037,10 @@ Commands:
   `maximumAccess`) leave out write data, append data (add subdirectory),
   and delete child, keeping `DELETE` (MS-FSA 2.1.5.1.2.1).
   The handle is allocated (`newOpen`) before the host is touched;
-  `attachFile` opens the file (`openHost`)
+  `attachFile` opens the file (`openHost`; `vfs.openAt` opens
+  nonblocking, refuses anything but a regular file, then clears
+  `O_NONBLOCK`, so a FIFO swapped in since resolution can't block the
+  connection; what was opened must be the kind planned)
   and registers it on the node, checking share modes and delete-pending in
   the same locked step, so two racing opens can't both pass; overwrite and
   supersede truncate only after that. Delete-on-close is set only after the
@@ -1070,16 +1093,19 @@ Commands:
   attribute, which maps to the owner write bit; security descriptor
   changes are accepted and ignored. Renames name the target from the share
   root (a nonzero `RootDirectory` is `STATUS_INVALID_PARAMETER`); they
-  refuse a target that is a directory or open, checked under the same
-  lock hold as the host rename (`replaceRefusal`), so a target that
-  appeared since resolution is covered, and a directory with
-  anything open beneath it in any spelling. A target that is the same file
+  refuse a target that is a directory or open (`Replaced`: judged by
+  walking from the root before the server lock, then under it the
+  target's entry must be the one judged, and its file not open, so a
+  target opened since is covered), and a directory with anything open, or
+  pending delete, beneath it in any spelling. Both names are walked to
+  before the lock (`entryOf`), which covers only the checks and the
+  `renameat` through those descriptors. A target that is the same file
   is a case-only rename only when the names fold equal; another name of it
   (a hard link, or a symlink to it) is `STATUS_OBJECT_NAME_COLLISION`, or
   `STATUS_ACCESS_DENIED` with replace-if-exists. A case-only rename goes
   through a temporary name, since on a case-insensitive file system Linux's
   rename(2) between two spellings of one file does nothing: a random
-  64-bit number in hex after `.zsmbd-rename-`, each step with `vfs.renameNew`
+  64-bit number in hex after `.zsmbd-rename-`, each step with `vfs.renameNewEntry`
   (never replacing), up to 8 tries (`case_rename_tries`), then
   `STATUS_OBJECT_NAME_COLLISION`. A rename
   updates every open of the file whose `path` or `link` is the old name in
@@ -1128,7 +1154,7 @@ share. The same portable walk runs on Linux and macOS:
   read-only.
 - Each component of the client's name is `fstatat(AT_SYMLINK_NOFOLLOW)`ed
   in the directory reached. If missing, a match by Unicode simple case
-  folding ([fold.zig](src/smb/fold.zig)) is sought in the directory,
+  folding ([fold.zig](src/shared/fold.zig)) is sought in the directory,
   giving Windows and macOS clients the case-insensitivity they expect on
   case-sensitive file systems. On a macOS volume that already ignores
   case (`fpathconf`'s `_PC_CASE_SENSITIVE`, `vfs.foldsCase`), the miss
@@ -1145,10 +1171,14 @@ share. The same portable walk runs on Linux and macOS:
   another case without saying how the name is stored, so the client's
   spelling stays there.
 - A symbolic link is read by zsmbd (`readlinkat`), its target worked out
-  lexically against the link's physical directory (`linkTarget`), and
-  followed only if that stays under the share root, by walking again
-  from the root's descriptor; otherwise the lookup fails with access
-  denied, even when the target doesn't exist. More than 40 links
+  against the link's physical directory (`linkTarget`): a `..` before
+  the target's first name lexically, as that directory is physical; one
+  after a name is left for the walk, which takes it physically, from the
+  directory it reached (`Walk.up`), as the kernel does when that name is
+  itself a link. It is followed only if it stays under the share root,
+  by walking again from the root's descriptor; otherwise (a `..` above the
+  root included) the lookup fails with access denied, even when the
+  target doesn't exist. More than 40 links
   (`max_links`) or a dangling link is absent.
 - A final symlink is followed for opening, but delete and rename act on
   the link itself, as on Windows and in Samba: the open records it as
@@ -1181,7 +1211,7 @@ directory beneath; a root descriptor kept per tree would save the root's.
 
 - **Limit:** an absolute link target must spell the root as its
   canonical path (`/tmp/…` for a share under `/private/tmp` is refused),
-  since targets are checked lexically.
+  since a target's leading part is compared with the root as text.
 - **Limit:** an open's descriptor follows its file or directory if a
   local user moves it out of the share.
 - **Limit:** names fold by Unicode simple case folding, but NTFS
@@ -1663,7 +1693,7 @@ cover and why.
   teardown, directories swapped for symlinks, and running out of memory
   at every allocation of each command); path resolution (swaps across
   every operation, in-share links, Unicode case, `EINTR` retries); case
-  folding against [CaseFolding.txt](src/smb/CaseFolding.txt);
+  folding against [CaseFolding.txt](src/shared/CaseFolding.txt);
   the request loop (frame limits, compounds, credits, the fail-closed
   signature check, the sign-in deadline, trickling readers and writers
   cut off at the frame's deadline); the handshake

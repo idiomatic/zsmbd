@@ -43,9 +43,10 @@ pub const Lock = struct {
 
     pub fn overlaps(l: Lock, off: u64, len: u64) bool {
         if (len == 0 or l.len == 0) return false;
-        const a_end = l.off +| l.len;
-        const b_end = off +| len;
-        return l.off < b_end and off < a_end;
+        // Inclusive last bytes, so a range ending at byte 2^64 - 1 has one.
+        const a_last = l.off +| (l.len - 1);
+        const b_last = off +| (len - 1);
+        return l.off <= b_last and off <= a_last;
     }
 };
 

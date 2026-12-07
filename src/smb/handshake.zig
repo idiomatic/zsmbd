@@ -470,6 +470,15 @@ fn ipcTarget(gpa: Allocator) !Target {
     return .{ .share = share, .root = try gpa.dupeSentinel(u8, "", 0) };
 }
 
+/// The share a client's `name` names: the one spelled so, else one equal
+/// ignoring case. A host may list names that differ only in case (zsmbd's
+/// store refuses them), and each stays reachable by its own spelling.
+fn findShare(shares: []const host_mod.Share, name: []const u8) ?host_mod.Share {
+    for (shares) |sh| if (std.mem.eql(u8, sh.name, name)) return sh;
+    for (shares) |sh| if (vfs.eqlFold(sh.name, name)) return sh;
+    return null;
+}
+
 /// Share `name` as session `s` may reach it, or the status that refuses it.
 fn shareTarget(c: *Conn, s: *const Session, name: []const u8) !union(enum) { ok: Target, refused: u32 } {
     const gpa = c.gpa;
@@ -478,9 +487,7 @@ fn shareTarget(c: *Conn, s: *const Session, name: []const u8) !union(enum) { ok:
     if (s.anonymous and (c.neg.signing_required or c.srv.signingRequired())) return .{ .refused = Status.access_denied };
     const shares = try c.srv.host.listShares(gpa);
     defer host_mod.freeShares(gpa, shares);
-    const sh = for (shares) |sh| {
-        if (vfs.eqlFold(sh.name, name)) break sh;
-    } else return .{ .refused = Status.bad_network_name };
+    const sh = findShare(shares, name) orelse return .{ .refused = Status.bad_network_name };
     if (s.anonymous and !sh.guest_ok) return .{ .refused = Status.access_denied };
     const root = vfs.shareRoot(gpa, sh.path) catch |e| switch (e) {
         error.OutOfMemory => return e,
@@ -589,6 +596,19 @@ test "shareName" {
     try testing.expect(shareName("\\\\hal9000\\a\\b") == null);
     try testing.expect(shareName("hal9000\\data") == null);
     try testing.expect(shareName("\\\\hal9000\\da:ta") == null);
+}
+
+test "a share name finds its own spelling before another case's" {
+    const shares = [_]host_mod.Share{
+        .{ .name = "key", .path = "/srv/key" },
+        .{ .name = "\u{212A}ey", .path = "/srv/kelvin" },
+        .{ .name = "\u{c9}t\u{c9}", .path = "/srv/ete" },
+    };
+    try testing.expectEqualStrings("/srv/key", findShare(&shares, "key").?.path);
+    try testing.expectEqualStrings("/srv/kelvin", findShare(&shares, "\u{212A}ey").?.path);
+    try testing.expectEqualStrings("/srv/key", findShare(&shares, "KEY").?.path);
+    try testing.expectEqualStrings("/srv/ete", findShare(&shares, "\u{e9}t\u{e9}").?.path);
+    try testing.expect(findShare(&shares, "keys") == null);
 }
 
 const TestConn = conn_mod.TestConn;

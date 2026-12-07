@@ -268,6 +268,12 @@ pub const QueryDirFlags = struct {
     pub const reopen: u8 = 0x10;
 };
 
+/// FileDispositionInformationEx's flags (MS-FSCC 2.4.11.2).
+pub const DispositionFlags = struct {
+    pub const delete: u32 = 0x01;
+    pub const ignore_readonly_attribute: u32 = 0x10;
+};
+
 pub const LockFlags = struct {
     pub const shared: u32 = 0x01;
     pub const exclusive: u32 = 0x02;
