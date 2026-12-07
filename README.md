@@ -493,7 +493,8 @@ start (`zsmbd: --share NAME: a stored entry has that name`, exit 1).
   `--user` serves them.
 - Failed SMB logons are answered one per 500 ms per host (an IPv4 address
   or IPv6 /64), however many connections it opens: about two guesses a
-  second. Limit: a host flooding failures delays its own later ones, a
+  second; one whose turn would come after the 60 s sign-in deadline is
+  dropped unanswered. Limit: a host flooding failures delays its own later ones, a
   real user's behind the same NAT too.
 - The web console listens on localhost by default and has no TLS; reach it
   remotely through an SSH tunnel (`ssh -L 8445:127.0.0.1:8445 HOST`) or a

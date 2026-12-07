@@ -11,6 +11,7 @@ the version lives in [build.zig.zon](build.zig.zon), and each release is tagged 
 - `zsmbw`, the client workload ([test/clients](test/clients/README.md)): `zig build clients` cross-compiles it for macOS and Windows guests, where it checks the OS's own SMB client step by step through file APIs; `zsmbw client` also mounts the shares, checks the connection, and runs the OS's copy tools.
 
 ### Changed
+- libsmbd's header says which calls run host callbacks on the caller's thread, and states the Linux limit on writes of up to 2 KiB under TCP memory pressure.
 - Console change responses (shares, users, and settings) give `disconnected` for every change and add a `warning` when `serve` didn't apply it.
 - Case-insensitive name matching folds Unicode case (simple case folding), not just ASCII, and `?` in a pattern matches one character, not one byte.
 - libsmbd: `smbd_set_config` returns the number of connections it dropped (check `>= 0`, not `== SMBD_OK`); in Zig, `Server.setConfig` returns the count, `Server.activity` returns a snapshot that `smbd.writeActivityJson` serializes (replacing `writeActivity`), and `Host.log` takes an `EventKind`.
@@ -36,6 +37,12 @@ the version lives in [build.zig.zon](build.zig.zon), and each release is tagged 
 - `serve --web`, `zsmbd web start` and `web stop`, and the control socket's `web start`, `web stop`, and `msg` replies: run `zsmbd web` instead.
 
 ### Fixed
+- A password changed while a client was signing in with the old one no longer leaves that client signed in.
+- A failed sign-in no longer keeps a connection open past the 60-second sign-in deadline; such a client is dropped without an answer.
+- Session keys copied for pending change notifications, and the hashing contexts of a sign-in, are wiped from memory when no longer needed.
+- Share, user, and server names that aren't valid UTF-8 no longer break the web console's activity view; they show with replacement characters.
+- The activity view's open count now includes named-pipe (`IPC$`) opens.
+- A failed reply write is logged once, with its cause, and a write that times out just as it completes is reported.
 - `user list` and `share list` print a running `serve`'s lists only after reading each line, with control characters escaped, and show its error messages escaped too.
 - A change to the config or users file fails if it can't be synced to disk, and the directory is synced after the rename, so a crash leaves the old file or the new one.
 - A web console settings change with several keys is written all at once, or not at all.

@@ -1,5 +1,6 @@
-//! What an accept loop does after `accept` fails: the web console's and
-//! the control socket's (and the SMB server's rules, which these follow).
+//! What an accept loop does after `accept` fails: the web console's, the
+//! control socket's, and the SMB server's (`classify`; libsmbd logs to its
+//! host, not through `handle`, which uses `std.log`).
 
 const std = @import("std");
 const Io = std.Io;

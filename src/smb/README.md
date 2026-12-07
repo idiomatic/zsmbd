@@ -87,7 +87,11 @@ task in the server's `Io.Group`.
   `reconcileUser` drops the user's clients when `ntHash` returns null, and
   otherwise those whose sessions signed in with another NT hash (a changed
   password), logging "NAME changed password: N connection(s) dropped"; a
-  session keeps only a keyed SHA-256 of its hash, not the hash. Both fail
+  session keeps only a keyed SHA-256 of its hash, not the hash. A logon
+  that a `reconcileUser` overlapped looks the hash up again, so none
+  signs in with a password just changed. Both run the host's callbacks
+  (`log`, and `listShares` or `ntHash`) on the caller's thread, as
+  `setConfig` runs `log`; don't hold a lock those take. Both fail
   with the host's error (`listShares` or `ntHash`) or `OutOfMemory`,
   dropping no one.
 - `kick(conn_id)` drops one client.
@@ -99,7 +103,9 @@ task in the server's `Io.Group`.
   they are left out, counted by each connection's `sessions_omitted` and
   each session's `trees_omitted`, and `truncated` is true.
   `smbd.writeActivityJson(&activity, writer)` writes it as the JSON that
-  zsmbd's console and `smbd_activity_json` give (under about 720 KiB).
+  zsmbd's console and `smbd_activity_json` give (under about 720 KiB),
+  with U+FFFD for each byte of text that isn't UTF-8. `opens` counts
+  pipe opens too.
 - `countersNow()` returns the `smbd.Counters` alone; `stats` holds them
   as atomics.
 
@@ -255,9 +261,12 @@ arrive within 60 s (`Server.io_timeout`) plus its size at 16 KiB/s
 (`Server.min_frame_rate`), about 5.3 minutes for the largest; a reply
 frame must be taken as fast; else the client is dropped. A write of over
 2 KiB has a watchdog task that shuts the socket down at its deadline.
-**Limit:** without a task to spare, a write goes unwatched. Failed logons are answered one per 500 ms per host (an
-IPv4 address or IPv6 /64), across all its connections, for at most 1,024
-hosts at once; successes never wait. **Limit:** a host flooding failures
+**Limit:** without a task to spare, a write goes unwatched. **Limit:** on
+Linux, while all of TCP is short of memory, a write of up to 2 KiB can
+block past its deadline. Failed logons are answered one per 500 ms per
+host (an IPv4 address or IPv6 /64), across all its connections, for at
+most 1,024 hosts at once, but no later than the sign-in deadline, when
+the client is dropped unanswered; successes never wait. **Limit:** a host flooding failures
 delays its own later ones, a real user's behind the same NAT too.
 
 Past these limits a request gets `STATUS_INSUFFICIENT_RESOURCES`:

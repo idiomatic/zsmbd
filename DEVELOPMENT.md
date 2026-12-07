@@ -39,22 +39,6 @@ finding.
 
 #### Low
 
-* **S8. Password change races a logon** (Reproduced as a forced
-  interleaving): a change landing between a logon's hash lookup and
-  `admitSession` ([handshake.zig:366](src/smb/handshake.zig:366)) leaves
-  a session signed in with the old password. Fix: look the hash up again
-  after the row is added, or a user epoch `admitSession` checks.
-* **S9. Failed-logon wait outlasts the sign-in deadline** (Read): queued
-  waits reach 128 s for one host's 256 connections
-  ([handshake.zig:332](src/smb/handshake.zig:332)), past the 60 s
-  stated. Fix: sleep at most to the deadline, then drop unanswered.
-* **S10. Key copies in pending notifies never wiped** (Read):
-  `Notify.protection` ([conn.zig:114](src/smb/conn.zig:114)) outlives
-  the session and is freed unwiped, as are vacated list slots; HMAC
-  contexts keyed with the NT hash or session keys
-  ([ntlm.zig:284](src/smb/auth/ntlm.zig:284)) and `hashDigest`'s buffer
-  aren't wiped. Fix: wipe on every free and removal; correct SECURITY.md's
-  Secrets row.
 * **S11. FIFO swapped in blocks CREATE** (Reproduced): `openAt` opens
   without `O_NONBLOCK` and never re-checks the kind
   ([files.zig:598](src/smb/files.zig:598)), so a local user's FIFO blocks
@@ -99,15 +83,6 @@ finding.
   (Read): [files.zig:1519](src/smb/files.zig:1519) reads only the DELETE
   bit (MS-FSCC 2.4.11.2), which is why zsmbw's leftover read-only file
   can't be cleaned up (C15).
-* **C8. Non-UTF-8 names become byte arrays in activity JSON**
-  (Reproduced): `std.json` writes invalid UTF-8 as numbers
-  ([activity_json.zig:29](src/smb/activity_json.zig:29)), breaking the
-  page and the ~720 KiB bound. Fix: sanitize at entry and count what's
-  written; test.
-* **C9. Writes up to 2 KiB can block on Linux** (Read): under global TCP
-  memory pressure `sendmsg` blocks despite `POLLOUT`
-  ([timed.zig:62](src/shared/timed.zig:62)). Fix: watch every write with
-  a deadline, or narrow the spec and add a `Limit:`.
 * **C13. zsmbw sends non-ASCII to PowerShell garbled** (Read): stdin is
   read in the console code page
   ([windows.zig:264](test/clients/windows.zig:264)). Fix: Base64 values.
@@ -125,32 +100,19 @@ finding.
 
 #### Clarity, Info, and Tests
 
-* **Spec and docs:** [smbd.h](include/smbd.h) doesn't say
-  `smbd_set_config` and the `*_changed` calls run callbacks on the
-  caller's thread; `opens` doesn't count pipes
-  ([server.zig:124](src/smb/server.zig:124)); `check`'s description
+* **Spec and docs:** `check`'s description
   says type-check but it links ([build.zig:130](build.zig:130)).
-* **Code:** the SMB accept loop repeats `accept.classify`
-  ([server.zig:628](src/smb/server.zig:628)); a write timeout is logged
-  twice ([conn.zig:527](src/smb/conn.zig:527)); a watchdog firing as its
-  write completes drops silently ([timed.zig:97](src/shared/timed.zig:97));
-  zsmbw prints `EENOTSUP` ([macos.zig:48](test/clients/macos.zig:48))
+* **Code:** zsmbw prints `EENOTSUP` ([macos.zig:48](test/clients/macos.zig:48))
   and small wording slips.
-* **Secrets, defense in depth:** `Server.init`'s stack frame, and zsmbw's password strings leave
+* **Secrets, defense in depth:** zsmbw's password strings leave
   unwiped copies on growth; PowerShell script-block logging would record
   zsmbw's test password.
 * **Release:** provenance is attested before the version and CHANGELOG
   checks ([ci.yml:234](.github/workflows/ci.yml:234)); `SHA256SUMS`
   isn't attested.
 * **Behavior to decide:** pending deletes still run when a tightening
-  change drops the client ([files.zig:766](src/smb/files.zig:766));
-  copy-chunk limits are per frame only (16 MiB per 1 KiB frame).
-* **Tests:** no fuzz seed reaches copy-chunk counting
-  ([conn.zig:2514](src/smb/conn.zig:2514)); the reply-recycle test
-  passes without `serve` recycling; the C smoke test's counters aren't
-  atomic and it reads 74 bytes, not the frame (its old `logged > 0`
-  race is gone at HEAD: 1,100 native and 200 Rosetta-for-Linux runs
-  passed); Windows
+  change drops the client ([files.zig:766](src/smb/files.zig:766)).
+* **Tests:** Windows
   `checkConnections` accepts one share's row; `as_user_ids` doesn't
   assert `CapPrm`.
 

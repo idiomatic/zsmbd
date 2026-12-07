@@ -8,6 +8,7 @@
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -39,7 +40,8 @@ static int nt_hash(void *ctx, const char *user,
     return smbd_nt_hash("daisy", hash) == SMBD_OK ? 1 : -1;
 }
 
-static int logged, odd_kinds;
+/* Written from libsmbd's threads. */
+static atomic_int logged, odd_kinds;
 
 static void log_line(void *ctx, int level, uint64_t conn_id,
                      const char *kind, const char *msg) {
@@ -48,8 +50,8 @@ static void log_line(void *ctx, int level, uint64_t conn_id,
     (void)ctx, (void)level, (void)conn_id, (void)msg;
     size_t i = 0;
     while (i < 5 && strcmp(kind, kinds[i]) != 0) i++;
-    if (i == 5) odd_kinds++;
-    logged++;
+    if (i == 5) atomic_fetch_add(&odd_kinds, 1);
+    atomic_fetch_add(&logged, 1);
 }
 
 static void put16(unsigned char *p, unsigned v) {
@@ -60,6 +62,17 @@ static void put16(unsigned char *p, unsigned v) {
 static void put32(unsigned char *p, unsigned v) {
     put16(p, v & 0xffff);
     put16(p + 2, v >> 16);
+}
+
+/* Reads exactly `n` bytes; false on EOF or error. */
+static bool read_all(int fd, unsigned char *p, size_t n) {
+    while (n > 0) {
+        ssize_t got = read(fd, p, n);
+        if (got <= 0) return false;
+        p += got;
+        n -= (size_t)got;
+    }
+    return true;
 }
 
 /* Sends an SMB 3.1.1 NEGOTIATE with a preauth context on `fd`
@@ -87,13 +100,13 @@ static unsigned negotiate(int fd) {
     memset(ctx + 14, 0x24, 32);
     if (write(fd, m, sizeof m) != (ssize_t)sizeof m) return 0;
 
+    /* The whole reply, by its NetBIOS length, so nothing of it
+       is left to read. */
     unsigned char r[1024];
-    size_t got = 0;
-    while (got < 4 + 64 + 6) {
-        ssize_t n = read(fd, r + got, sizeof r - got);
-        if (n <= 0) return 0;
-        got += (size_t)n;
-    }
+    if (!read_all(fd, r, 4) || r[0] != 0) return 0;
+    size_t len = (size_t)r[1] << 16 | (size_t)r[2] << 8 | r[3];
+    if (len < 64 + 6 || len > sizeof r - 4) return 0;
+    if (!read_all(fd, r + 4, len)) return 0;
     unsigned char *rh = r + 4;
     if (memcmp(rh, "\xfeSMB", 4) != 0) return 0;
     if (rh[8] | rh[9] | rh[10] | rh[11]) return 0; /* status */
@@ -159,6 +172,9 @@ int main(void) {
     CHECK(smbd_set_config(srv, NULL) == SMBD_EINVAL);
     cfg.signing_required = true;
     CHECK(smbd_set_config(srv, &cfg) == 2);
+    /* "settings tightened", logged on this thread before
+       smbd_set_config returned. */
+    CHECK(atomic_load(&logged) > 0);
     CHECK(smbd_set_config(srv, &cfg) == 0);
 
     smbd_stop(srv);
@@ -167,8 +183,7 @@ int main(void) {
     char c;
     CHECK(read(fd, &c, 1) == 0); /* dropped */
     CHECK(read(pair[1], &c, 1) == 0);
-    CHECK(logged > 0); /* the host's log callback was called */
-    CHECK(odd_kinds == 0);
+    CHECK(atomic_load(&odd_kinds) == 0);
     CHECK(smbd_get_stats(srv, &st) == SMBD_OK);
     CHECK(st.connections_now == 0);
     CHECK(smbd_listen(srv, "127.0.0.1", 0) == SMBD_ESTOPPED);

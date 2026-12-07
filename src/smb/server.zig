@@ -16,6 +16,7 @@ const conn_mod = @import("conn.zig");
 const Conn = conn_mod.Conn;
 const Open = conn_mod.Open;
 const activity_json = @import("activity_json.zig");
+const accept = @import("../shared/accept.zig");
 
 /// The settings a host chooses. `setConfig` copies them.
 pub const Config = struct {
@@ -121,7 +122,7 @@ pub const Activity = struct {
         /// The client's address and port.
         peer: []const u8,
         connected_ms: i64,
-        /// Its file, directory, and pipe opens.
+        /// Its file, directory, and pipe opens (`IPC$` included).
         opens: u32,
         sessions: []Session,
         sessions_omitted: u32,
@@ -309,21 +310,36 @@ test "peers count per IPv4 address and per IPv6 /64" {
 
 /// `s` made safe to log: client-chosen names (user, workstation) could hold
 /// newlines or terminal escapes that forge log lines, so control characters
-/// become `?`; and a message cut at the buffer's end loses its partial last
-/// character, so it stays UTF-8.
+/// become `?`; a message cut at the buffer's end loses its partial last
+/// character; and each byte of any other invalid UTF-8 sequence (a host's
+/// Latin-1 share path, say) becomes `?`, so the text is UTF-8 throughout,
+/// its length unchanged.
 fn cleanText(s: []u8) []u8 {
-    for (s) |*b| if (b.* < 0x20 or b.* == 0x7f) {
-        b.* = '?';
-    };
-    var end = s.len;
-    // Back up over the trailing bytes of a character cut short.
-    var i = end;
-    while (i > 0 and i > end -| 4 and s[i - 1] & 0xC0 == 0x80) i -= 1;
-    if (i > 0 and s[i - 1] >= 0xC0) {
-        const want = std.unicode.utf8ByteSequenceLength(s[i - 1]) catch 1;
-        if (end - (i - 1) < want) end = i - 1;
+    var i: usize = 0;
+    while (i < s.len) {
+        const b = s[i];
+        if (b < 0x80) {
+            if (b < 0x20 or b == 0x7f) s[i] = '?';
+            i += 1;
+            continue;
+        }
+        const n = std.unicode.utf8ByteSequenceLength(b) catch 0;
+        // A character cut short at the end: its lead and the rest are
+        // continuation bytes.
+        if (n > s.len - i and b >= 0xC0) {
+            for (s[i + 1 ..]) |x| {
+                if (x & 0xC0 != 0x80) break;
+            } else return s[0..i];
+        }
+        const valid = n != 0 and n <= s.len - i and if (std.unicode.utf8Decode(s[i..][0..n])) |_| true else |_| false;
+        if (valid) {
+            i += n;
+        } else {
+            s[i] = '?';
+            i += 1;
+        }
     }
-    return s[0..end];
+    return s;
 }
 
 test "log text loses control characters and cut characters" {
@@ -335,6 +351,9 @@ test "log text loses control characters and cut characters" {
     try std.testing.expectEqualStrings("caf\xc3\xa9", cleanText(&c));
     var d = "\xe2\x98".*;
     try std.testing.expectEqualStrings("", cleanText(&d));
+    // Latin-1, an overlong slash, and a surrogate, not at the end.
+    var e = "caf\xe9 \xc0\xaf \xed\xa0\x80 ok".*;
+    try std.testing.expectEqualStrings("caf? ?? ??? ok", cleanText(&e));
 }
 
 /// Take `n` bytes of `room`, if there are that many.
@@ -386,6 +405,10 @@ pub const Server = struct {
     /// When each host's latest failed logon is answered, for hosts with
     /// one still waiting or in the future (`logonWait`).
     logon_slots: std.ArrayList(LogonSlot) = .empty,
+    /// Counts `reconcileUser` calls, each before it looks the user up, so
+    /// a logon that saw it change since its own lookup checks the hash
+    /// again (`userEpoch`).
+    user_epoch: u64 = 0,
     /// How long a client may take to send a frame at all after logging off
     /// its last session, and, beyond its size at `frame_rate`, to send a
     /// frame once its first byte came, or take one written to it
@@ -439,6 +462,8 @@ pub const Server = struct {
         };
         io.random(&srv.guid);
         io.random(&srv.digest_key);
+        // This frame's copy, once returned (or abandoned).
+        defer std.crypto.secureZero(u8, &srv.digest_key);
         _ = try srv.setConfig(cfg);
         return srv;
     }
@@ -457,8 +482,12 @@ pub const Server = struct {
     /// A keyed SHA-256 of NT hash `nt`, which a session keeps in place of
     /// the hash, so `reconcileUser` can tell that its password changed.
     pub fn hashDigest(srv: *const Server, nt: *const [16]u8) [32]u8 {
+        var h: std.crypto.auth.hmac.sha2.HmacSha256 = .init(&srv.digest_key);
+        // Its buffer holds the NT hash, and its outer pad the key.
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&h));
+        h.update(nt);
         var out: [32]u8 = undefined;
-        std.crypto.auth.hmac.sha2.HmacSha256.create(&out, nt, &srv.digest_key);
+        h.final(&out);
         return out;
     }
 
@@ -602,6 +631,17 @@ pub const Server = struct {
         try srv.addRow(w);
     }
 
+    /// How many `reconcileUser` calls have begun. A logon reads it before
+    /// looking up its NT hash, and again after `admitSession`; if it
+    /// changed, a user change may have scanned the rows before the
+    /// session's was added, so the logon looks the hash up again and gives
+    /// up the session if it differs.
+    pub fn userEpoch(srv: *Server) u64 {
+        srv.lock();
+        defer srv.unlock();
+        return srv.user_epoch;
+    }
+
     /// Copy of the current configuration; caller frees with Config.free.
     pub fn configCopy(srv: *Server, gpa: Allocator) !Config {
         srv.lock();
@@ -666,7 +706,6 @@ pub const Server = struct {
     /// its connection, and the writes waiting on it, no longer.
     pub const min_frame_rate = 16 * 1024;
 
-    const accept_backoff_ms = 100;
     /// Each connection is a task with its own buffers, so their number is
     /// capped; a client past it is refused at once.
     pub const max_connections = 1024;
@@ -678,17 +717,16 @@ pub const Server = struct {
     fn acceptLoop(srv: *Server, listener: *Io.net.Server) void {
         var last_refusal_ms: i64 = std.math.minInt(i64) / 2;
         while (true) {
-            const stream = listener.accept(srv.io) catch |e| switch (e) {
-                error.Canceled, error.SocketNotListening => return,
-                // These persist while the listener stays readable, so
-                // retrying at once would spin; wait for descriptors or
-                // memory to come back.
-                error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded, error.SystemResources, error.NetworkDown => {
-                    srv.logAt(.warn, 0, .smb, "accept: {s}; retrying in {d} ms", .{ @errorName(e), accept_backoff_ms });
-                    srv.io.sleep(.fromMilliseconds(accept_backoff_ms), .awake) catch return;
+            // The rules of the console's and control socket's loops, logged
+            // to the host instead.
+            const stream = listener.accept(srv.io) catch |e| switch (accept.classify(e)) {
+                .stop => return,
+                .back_off => {
+                    srv.logAt(.warn, 0, .smb, "accept: {s}; retrying in {d} ms", .{ @errorName(e), accept.backoff_ms });
+                    srv.io.sleep(.fromMilliseconds(accept.backoff_ms), .awake) catch return;
                     continue;
                 },
-                else => {
+                .retry => {
                     srv.logAt(.warn, 0, .smb, "accept: {s}", .{@errorName(e)});
                     continue;
                 },
@@ -860,12 +898,6 @@ pub const Server = struct {
         const now = srv.nowMs();
         srv.lock();
         defer srv.unlock();
-        var open_counts: std.AutoHashMapUnmanaged(u64, u32) = .empty;
-        var nodes = srv.nodes.valueIterator();
-        while (nodes.next()) |n| for (n.*.opens.items) |o| {
-            const gop = try open_counts.getOrPut(a, o.conn.id);
-            gop.value_ptr.* = if (gop.found_existing) gop.value_ptr.* + 1 else 1;
-        };
 
         // Each connection's rows grouped by session, in one pass over them:
         // `groups` holds a session row's index and its trees' (scratch,
@@ -930,7 +962,8 @@ pub const Server = struct {
                 .id = c.id,
                 .peer = try a.dupe(u8, c.peer[0..c.peer_len]),
                 .connected_ms = c.connected_ms,
-                .opens = open_counts.get(c.id) orelse 0,
+                // Its table changes only under the lock held here.
+                .opens = @intCast(c.opens.map.count()),
                 .sessions = sessions.items,
                 .sessions_omitted = sessions_omitted,
             };
@@ -1063,6 +1096,12 @@ pub const Server = struct {
     /// a changed password shuts out whoever knew the old one. Fails if the
     /// host can't look the user up, or memory runs out.
     pub fn reconcileUser(srv: *Server, name: []const u8) !usize {
+        // Before the lookup: a logon whose row this scan misses sees the
+        // count change, and looks the hash up again after this one did
+        // (`userEpoch`).
+        srv.lock();
+        srv.user_epoch +%= 1;
+        srv.unlock();
         var nt = try srv.host.ntHash(name);
         defer if (nt) |*h| std.crypto.secureZero(u8, h);
         var digest: ?[32]u8 = if (nt) |*h| srv.hashDigest(h) else null;

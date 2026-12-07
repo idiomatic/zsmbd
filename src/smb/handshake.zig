@@ -322,14 +322,21 @@ fn setupStep(c: *Conn, s: *Session, client_mode: u8, token: []const u8, out: *Bu
     if (kind != 3) return logonFailure(c, null);
     var lookup: Lookup = .{ .c = c };
     defer std.crypto.secureZero(u8, &lookup.digest);
+    const epoch = c.srv.userEpoch();
     var res = ntlm.authenticate(&s.auth.?, nm, &lookup, lookupNtHash) catch |e| switch (e) {
         error.LogonFailure => {
             // Slow guessing: the answer waits, behind the client host's
             // earlier failures on any connection (`Server.logonWait`), and
             // each guess needs a new session, so a host gets one guess per
-            // `logon_delay`.
+            // `logon_delay`. It waits no later than the sign-in deadline,
+            // after which `serve` drops the connection unanswered.
             const io = c.srv.io;
-            io.sleep(c.srv.logonWait(c.host, std.Io.Clock.awake.now(io)), .awake) catch {};
+            const now = std.Io.Clock.awake.now(io);
+            const wait = c.srv.logonWait(c.host, now);
+            const until: std.Io.Clock.Timestamp = .{ .raw = now.addDuration(wait), .clock = .awake };
+            const by = if (c.pendingDeadline()) |d| d.toClock(io, .awake) else until;
+            const timeout: std.Io.Timeout = .{ .deadline = if (by.compare(.lt, until)) by else until };
+            timeout.sleep(io) catch {};
             return logonFailure(c, nm);
         },
         error.Malformed => return logonFailure(c, nm),
@@ -371,6 +378,14 @@ fn setupStep(c: *Conn, s: *Session, client_mode: u8, token: []const u8, out: *Bu
         },
         error.OutOfMemory => return error.OutOfMemory,
     };
+    if (!res.anonymous and c.srv.userEpoch() != epoch and !hashStill(c, res.user, &digest)) {
+        // The user changed while this logon ran, and that change's scan may
+        // have missed the row: the password it signed in with is gone.
+        // `sessionSetup` removes the session and its row.
+        _ = c.srv.stats.logon_failures.fetchAdd(1, .monotonic);
+        c.srv.log(c.id, .auth, "logon failure for {s}: the user changed during the logon", .{res.user});
+        return .{ .status = Status.logon_failure };
+    }
     const mic: ?[16]u8 = if (check_mic) res.mic(.server_to_client, s.mech_types) else null;
     const resp: []u8 = if (ct.spnego)
         try spnego.negTokenResp(gpa, .accept_completed, false, null, if (mic) |*m| m[0..] else null)
@@ -419,6 +434,16 @@ fn lookupNtHash(l: *Lookup, name: []const u8) ntlm.LookupError![16]u8 {
     const nt = if (h) |*x| x else return error.NoSuchUser;
     l.digest = c.srv.hashDigest(nt);
     return nt.*;
+}
+
+/// Whether user `name` still has the NT hash whose digest is `digest`;
+/// false when they have none, or the host can't say.
+fn hashStill(c: *Conn, name: []const u8, digest: *const [32]u8) bool {
+    var h = (c.srv.host.ntHash(name) catch return false) orelse return false;
+    defer std.crypto.secureZero(u8, &h);
+    var now = c.srv.hashDigest(&h);
+    defer std.crypto.secureZero(u8, &now);
+    return std.crypto.timing_safe.eql([32]u8, now, digest.*);
 }
 
 // ---------------------------------------------------------------- TREE_CONNECT
@@ -1389,6 +1414,88 @@ test "a client that only echoes is dropped at its sign-in deadline" {
     try testing.expect(dropped);
     const took = start.untilNow(io).raw.toMilliseconds();
     try testing.expect(took >= 250 and id > 3);
+}
+
+test "a password changed during a logon refuses the session the old one signed in" {
+    const gpa = testing.allocator;
+    var t: TestConn = undefined;
+    try t.init();
+    defer t.deinit();
+    try t.host.putUser("hal", "daisy");
+    // A host whose first lookup returns the old hash and, at that moment,
+    // changes the password and tells the server, as `serve` does: the
+    // reconcile's scan comes before the logon's row is added.
+    const Racing = struct {
+        th: *host_mod.TestHost,
+        srv: *@import("server.zig").Server,
+        raced: bool = false,
+        dropped: usize = 0,
+
+        fn ntHash(ctx: ?*anyopaque, name: []const u8) host_mod.Error!?[16]u8 {
+            const r: *@This() = @ptrCast(@alignCast(ctx.?));
+            const old = try r.th.host().ntHash(name);
+            if (!r.raced) {
+                r.raced = true;
+                r.th.users.items[0].nt = crypto.ntHash(testing.allocator, "open the pod bay doors") catch return error.OutOfMemory;
+                r.dropped = r.srv.reconcileUser(name) catch return error.HostFailed;
+            }
+            return old;
+        }
+        fn listShares(ctx: ?*anyopaque, a: Allocator) host_mod.Error![]host_mod.Share {
+            const r: *@This() = @ptrCast(@alignCast(ctx.?));
+            return r.th.host().listShares(a);
+        }
+        fn log(_: ?*anyopaque, _: host_mod.Level, _: u64, _: host_mod.EventKind, _: []const u8) void {}
+    };
+    var racing: Racing = .{ .th = &t.host, .srv = &t.srv };
+    t.srv.host = .{ .ctx = &racing, .vtable = &.{ .listShares = Racing.listShares, .ntHash = Racing.ntHash, .log = Racing.log } };
+    var out = Buf.init(gpa);
+    defer out.deinit();
+    try testing.expectEqual(Status.logon_failure, try logon(&t, 0, "hal", "daisy", &out));
+    try testing.expect(racing.raced);
+    // The reconcile found nobody to drop; the logon itself gave up.
+    try testing.expectEqual(@as(usize, 0), racing.dropped);
+    try testing.expectEqual(@as(u32, 0), t.conn.sessions.count());
+    try testing.expectEqual(@as(usize, 0), t.srv.watchRows());
+    // The new password signs in.
+    try testing.expectEqual(Status.success, try logon(&t, 2, "hal", "open the pod bay doors", &out));
+}
+
+test "a failed logon's wait ends at the sign-in deadline, unanswered" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var th: host_mod.TestHost = .{ .gpa = gpa };
+    defer th.deinit();
+    try th.putUser("hal", "daisy");
+    var srv: @import("server.zig").Server = try .init(gpa, io, th.host(), .{ .server_name = "hal9000", .signing_required = false });
+    defer srv.deinit();
+    // The wait would last 5 s; the deadline comes first.
+    srv.signin_timeout = .{ .raw = .fromMilliseconds(500), .clock = .awake };
+    srv.logon_delay = .fromSeconds(5);
+    const addr: std.Io.net.IpAddress = try .parse("127.0.0.1", 0);
+    var listener = try addr.listen(io, .{});
+    defer listener.deinit(io);
+    const client = try listener.socket.address.connect(io, .{ .mode = .stream });
+    defer client.close(io);
+    const start: std.Io.Clock.Timestamp = .now(io, .awake);
+    try srv.adopt(try listener.accept(io));
+    defer {
+        srv.stop();
+        srv.wait() catch {};
+    }
+    var rb: [64 * 1024]u8 = undefined;
+    var wb: [4096]u8 = undefined;
+    var r = client.reader(io, &rb);
+    var w = client.writer(io, &wb);
+    const link: Wire = .{ .w = &w.interface, .r = &r.interface };
+    var out = Buf.init(gpa);
+    defer out.deinit();
+    const neg = try negotiateRequest(gpa, 0, &.{0x0311}, sha512_id, &.{}, &.{});
+    defer gpa.free(neg);
+    try link.exchange(neg, &out);
+    try testing.expectError(error.EndOfStream, logonVia(link, 1, "hal", "dave", &out));
+    const took = start.untilNow(io).raw.toMilliseconds();
+    try testing.expect(took >= 400 and took < 3000);
 }
 
 test "a session is refused if encryption became required since its logon began" {

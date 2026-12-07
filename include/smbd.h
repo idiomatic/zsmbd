@@ -10,9 +10,12 @@
  * Threads: each client is served on a thread of libsmbd's own.
  * Host callbacks run on those threads, concurrently, so they
  * must be thread-safe, and must not call smbd_stop or smbd_free.
- * Every other function may be called from any thread, except
- * that smbd_listen, smbd_stop, and smbd_free must not race each
- * other on one server.
+ * smbd_set_config, smbd_share_changed, and smbd_user_changed
+ * also call back (log, list_shares, nt_hash) on the calling
+ * thread before they return, so don't hold a lock across them
+ * that those callbacks take. Every other function may be
+ * called from any thread, except that smbd_listen, smbd_stop,
+ * and smbd_free must not race each other on one server.
  *
  * Signals: while any server exists, libsmbd installs do-nothing
  * handlers for SIGIO (used to interrupt blocked threads) and
@@ -38,10 +41,13 @@
  * Clients have 60 s from connecting to sign in (or reach a
  * guest share), or are dropped. Failed logons are answered
  * one per 500 ms per host (an IPv4 address or an IPv6 /64),
- * across its connections; successes never wait. Once a
- * frame's first byte arrives, the whole frame must arrive
- * within 60 s plus its size at 16 KiB/s, and each reply
- * frame must be taken as fast, or the client is dropped.
+ * across its connections, but no later than the 60 s, when
+ * the client is dropped unanswered; successes never wait.
+ * Once a frame's first byte arrives, the whole frame must
+ * arrive within 60 s plus its size at 16 KiB/s, and each
+ * reply frame must be taken as fast, or the client is
+ * dropped (on Linux, a reply of up to 2 KiB may wait longer
+ * while all of TCP is short of memory).
  *
  * Files: on a read-only file, MAXIMUM_ALLOWED (and MxAc)
  * leaves out write data, append data, and delete child, but
@@ -210,8 +216,9 @@ int smbd_get_stats(smbd_server *server, smbd_stats *out);
    counters, as JSON (under about 720 KiB). Session and tree
    rows past 256 KiB are left out: each connection's
    "sessions_omitted" and each session's "trees_omitted"
-   count them (0 when none), and "truncated" is true. Free
-   with smbd_free_string; NULL on no memory. */
+   count them (0 when none), and "truncated" is true. Names
+   that aren't valid UTF-8 are strings with U+FFFD for each
+   bad byte. Free with smbd_free_string; NULL on no memory. */
 char *smbd_activity_json(smbd_server *server);
 void smbd_free_string(char *s);
 

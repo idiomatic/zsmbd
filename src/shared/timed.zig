@@ -60,9 +60,14 @@ pub const Reader = struct {
 };
 
 /// The most one write may send without a watchdog (`Writer`): no more
-/// than this fits once poll says the socket has room, so it can't block
-/// (BSD's default send low-water mark is 2,048 bytes; Linux reports room
-/// only with at least a third of the buffer free).
+/// than this fits in the socket's own buffer once poll says it has room,
+/// so it doesn't wait on the peer (BSD's default send low-water mark is
+/// 2,048 bytes; Linux reports room only with at least a third of the
+/// buffer free). On Linux it can still block while all of TCP is short of
+/// memory (`tcp_mem`), which poll doesn't report: an accepted limit
+/// (AGENTS.md, Write watchdog), since a watchdog for every write would
+/// cost each small reply a task hand-off, and the host is in trouble
+/// already.
 pub const max_unwatched_write = 2048;
 
 /// A socket writer whose every write gives up after `timeout`
@@ -94,16 +99,21 @@ pub const Writer = struct {
         if (sendLen(io_w.buffered(), data, splat) > max_unwatched_write) if (w.timeout.toTimestamp(w.io)) |by| {
             watchdog = w.io.concurrent(shutAt, .{ w, by }) catch null;
         };
-        defer if (watchdog) |*f| f.cancel(w.io);
-        errdefer if (w.timed_out.load(.acquire)) {
-            w.err = error.Timeout;
-        };
-        const res = w.io.operateTimeout(.{ .net_write = .{
+        const sent = w.io.operateTimeout(.{ .net_write = .{
             .socket_handle = w.stream.socket.handle,
             .header = io_w.buffered(),
             .data = data,
             .splat = splat,
-        } }, w.timeout) catch |e| {
+        } }, w.timeout);
+        // Once canceled, the watchdog has shut the socket down or never
+        // will; if it did, the write timed out, even one that just went
+        // out whole, since the connection is gone either way.
+        if (watchdog) |*f| f.cancel(w.io);
+        if (w.timed_out.load(.acquire)) {
+            w.err = error.Timeout;
+            return error.WriteFailed;
+        }
+        const res = sent catch |e| {
             w.err = e;
             return error.WriteFailed;
         };
@@ -163,4 +173,24 @@ test "a peer that stops reading is cut off at the write's timeout" {
     try testing.expectEqual(@as(?anyerror, error.Timeout), w.err);
     // A short write goes out unwatched, as before.
     try testing.expectEqual(@as(usize, 9), sendLen("ab", &.{ "cde", "f" }, 4));
+}
+
+test "a watchdog that fires as its write goes out is reported" {
+    const testing = std.testing;
+    const io = testing.io;
+    const addr: net.IpAddress = try .parse("127.0.0.1", 0);
+    var listener = try addr.listen(io, .{});
+    defer listener.deinit(io);
+    const client = try listener.socket.address.connect(io, .{ .mode = .stream });
+    defer client.close(io);
+    const server = try listener.accept(io);
+    defer server.close(io);
+    // The write fits the socket's buffers, so it goes out whole; the
+    // watchdog's flag is set as if it fired just then.
+    var buf: [16]u8 = undefined;
+    var w: Writer = .init(server, io, &buf, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+    w.timed_out.store(true, .release);
+    const some: [4096]u8 = @splat(0x42);
+    try testing.expectError(error.WriteFailed, w.interface.writeAll(&some));
+    try testing.expectEqual(@as(?anyerror, error.Timeout), w.err);
 }

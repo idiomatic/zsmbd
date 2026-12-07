@@ -13,6 +13,7 @@ const wire = @import("../shared/wire.zig");
 const Buf = wire.Buf;
 const crypto = @import("../shared/crypto.zig");
 const timed = @import("../shared/timed.zig");
+const secret = @import("../shared/secret.zig");
 const TimedReader = timed.Reader;
 const TimedWriter = timed.Writer;
 const ntlm = @import("auth/ntlm.zig");
@@ -188,12 +189,19 @@ pub const Notify = struct {
     volatile_id: u64,
     dir_path: [:0]u8,
     watch_tree: bool,
-    /// Copied from the session so another thread can sign or seal.
+    /// Copied from the session so another thread can sign or seal; so
+    /// the lists that hold notifies wipe what they leave (`secret`), and
+    /// each copy taken out is wiped once sent (`wipe`).
     protection: Protection,
     /// Queued by the frame being answered, whose interim response is not
     /// yet written; a completion meanwhile waits in `done`.
     held: bool = false,
     done: ?u32 = null,
+
+    /// Wipes the key copy.
+    pub fn wipe(n: *Notify) void {
+        std.crypto.secureZero(u8, std.mem.asBytes(&n.protection));
+    }
 };
 
 /// The connection core that `state.zig` and `files.zig` rely on: identity,
@@ -281,7 +289,8 @@ pub const Conn = struct {
         var q = n;
         q.async_id = c.next_async;
         q.held = true;
-        try c.notifies.append(c.gpa, q);
+        defer q.wipe();
+        try secret.append(Notify, c.gpa, &c.notifies, q);
         c.next_async += 1;
         return q.async_id;
     }
@@ -293,7 +302,8 @@ pub const Conn = struct {
         if (c.closed.load(.acquire)) return;
         if (origin == c) return c.finishNotifies(.{ .path = dir_path }, Status.notify_enum_dir);
         var done: std.ArrayList(Notify) = .empty;
-        defer done.deinit(c.gpa);
+        // `post` takes the paths; this frees and wipes the list.
+        defer secret.deinit(Notify, c.gpa, &done);
         c.takeNotifies(.{ .path = dir_path }, Status.notify_enum_dir, &done);
         c.post(done.items);
     }
@@ -305,7 +315,7 @@ pub const Conn = struct {
         const start = blk: {
             c.notify_mutex.lockUncancelable(c.srv.io);
             defer c.notify_mutex.unlock(c.srv.io);
-            c.outbox.appendSlice(c.gpa, done) catch {
+            secret.appendSlice(Notify, c.gpa, &c.outbox, done) catch {
                 for (done) |n| c.gpa.free(n.dir_path);
                 return;
             };
@@ -332,16 +342,19 @@ pub const Conn = struct {
     fn drainOutbox(c: *Conn) void {
         defer c.unref();
         while (true) {
-            const n = blk: {
+            var n = blk: {
                 c.notify_mutex.lockUncancelable(c.srv.io);
                 defer c.notify_mutex.unlock(c.srv.io);
                 if (c.outbox.items.len == 0) {
                     c.posting = false;
                     return;
                 }
-                break :blk c.outbox.orderedRemove(0);
+                break :blk secret.orderedRemove(Notify, &c.outbox, 0);
             };
-            defer c.gpa.free(n.dir_path);
+            defer {
+                c.gpa.free(n.dir_path);
+                n.wipe();
+            }
             c.sendAsync(n) catch {};
         }
     }
@@ -416,9 +429,10 @@ pub const Conn = struct {
                 i += 1;
             } else if (hit) {
                 var x = n.*;
+                defer x.wipe();
                 x.done = status;
-                done.append(c.gpa, x) catch break;
-                _ = c.notifies.swapRemove(i);
+                secret.append(Notify, c.gpa, done, x) catch break;
+                _ = secret.swapRemove(Notify, &c.notifies, i);
             } else i += 1;
         }
     }
@@ -436,11 +450,11 @@ pub const Conn = struct {
                 const n = &c.notifies.items[i];
                 n.held = false;
                 if (n.done != null) {
-                    done.append(c.gpa, n.*) catch {
+                    secret.append(Notify, c.gpa, &done, n.*) catch {
                         i += 1;
                         continue;
                     };
-                    _ = c.notifies.swapRemove(i);
+                    _ = secret.swapRemove(Notify, &c.notifies, i);
                 } else i += 1;
             }
         }
@@ -493,7 +507,7 @@ pub const Conn = struct {
     }
 
     /// The sign-in deadline, while the client is not yet established.
-    fn pendingDeadline(c: *const Conn) ?Io.Clock.Timestamp {
+    pub fn pendingDeadline(c: *const Conn) ?Io.Clock.Timestamp {
         if (c.established.load(.acquire)) return null;
         return c.signin_deadline;
     }
@@ -523,19 +537,31 @@ pub const Conn = struct {
         // A client that won't take the whole frame in time is dropped: its
         // socket is shut down (by the writer's watchdog, for a large one),
         // which ends its own task's read.
-        errdefer c.stream.shutdown(io, .both) catch {};
-        errdefer if (w.err) |e| if (e == error.Timeout) c.srv.log(c.id, .smb, "dropped: a write timed out", .{});
-        try w.interface.writeAll(&frame);
-        if (sealing != null) try w.interface.writeAll(&th);
-        try w.interface.writeAll(body);
-        try w.interface.flush();
+        const head: []const u8 = if (sealing != null) &th else &.{};
+        sendAll(&w.interface, &.{ &frame, head, body }) catch |e| {
+            c.stream.shutdown(io, .both) catch {};
+            // Logged here, with its cause, for replies and notify
+            // completions alike; `serve` doesn't log it again.
+            const cause = w.err orelse e;
+            if (cause == error.Timeout)
+                c.srv.log(c.id, .smb, "dropped: a write timed out", .{})
+            else
+                c.srv.log(c.id, .smb, "dropped while writing: {s}", .{@errorName(cause)});
+            return e;
+        };
         _ = c.srv.stats.bytes_out.fetchAdd(total + 4, .monotonic);
     }
 };
 
+fn sendAll(w: *Io.Writer, parts: []const []const u8) Io.Writer.Error!void {
+    for (parts) |p| try w.writeAll(p);
+    try w.flush();
+}
+
+/// Frees the notifies' paths and the list, wiping their keys.
 fn freeNotifies(gpa: Allocator, list: *std.ArrayList(Notify)) void {
     for (list.items) |n| gpa.free(n.dir_path);
-    list.deinit(gpa);
+    secret.deinit(Notify, gpa, list);
 }
 
 /// Encrypt `msg` into `sealed` (the same length) and fill the transform
@@ -724,6 +750,16 @@ fn mayIdle(c: *Conn) bool {
     return false;
 }
 
+/// Marks the connection established once it may idle; true, having logged
+/// the drop, when it isn't and its sign-in deadline has passed.
+fn signinMissed(c: *Conn) bool {
+    if (!c.established.load(.monotonic) and mayIdle(c)) c.established.store(true, .release);
+    const by = c.pendingDeadline() orelse return false;
+    if (by.compare(.gt, Io.Clock.Timestamp.now(c.srv.io, by.clock))) return false;
+    c.srv.log(c.id, .smb, "dropped: not signed in in time", .{});
+    return true;
+}
+
 /// Run the connection until the client leaves or breaks the protocol, then
 /// release everything it holds, including the caller's reference.
 pub fn serve(c: *Conn) void {
@@ -734,12 +770,8 @@ pub fn serve(c: *Conn) void {
     var out = Buf.init(c.gpa);
     defer out.deinit();
     while (true) {
-        if (!c.established.load(.monotonic) and mayIdle(c)) c.established.store(true, .release);
+        if (signinMissed(c)) return;
         if (c.pendingDeadline()) |by| {
-            if (by.compare(.lte, Io.Clock.Timestamp.now(io, by.clock))) {
-                c.srv.log(c.id, .smb, "dropped: not signed in in time", .{});
-                return;
-            }
             r.timeout = .{ .deadline = by };
         } else r.timeout = if (mayIdle(c)) .none else .{ .duration = c.srv.io_timeout };
         // Idle until the next frame's first byte; from then on, the frame
@@ -761,19 +793,29 @@ pub fn serve(c: *Conn) void {
         };
         defer c.gpa.free(frame);
         _ = c.srv.stats.bytes_in.fetchAdd(frame.len + 4, .monotonic);
-        var reply = handleFrame(c, frame, &out) catch |e| {
-            c.srv.log(c.id, .smb, "dropped: {s}", .{@errorName(e)});
-            return;
-        };
-        defer if (reply.seal) |*s| std.crypto.secureZero(u8, &s.key);
-        if (out.len() > 0) c.writeFrame(out.items(), reply.seal) catch |e| {
-            c.srv.log(c.id, .smb, "dropped while writing: {s}", .{@errorName(e)});
-            return;
-        };
-        c.releaseNotifies();
-        recycle(&out);
-        if (!reply.keep) return;
+        if (!answerFrame(c, frame, &out)) return;
     }
+}
+
+/// Answer one frame and send the answer, leaving `out` ready for the
+/// next; false when the connection ends (its cause logged).
+fn answerFrame(c: *Conn, frame: []const u8, out: *Buf) bool {
+    var reply = handleFrame(c, frame, out) catch |e| {
+        c.srv.log(c.id, .smb, "dropped: {s}", .{@errorName(e)});
+        return false;
+    };
+    defer if (reply.seal) |*s| std.crypto.secureZero(u8, &s.key);
+    // An answer ready only after the deadline (a failed logon's wait ends
+    // there) isn't sent.
+    if (signinMissed(c)) return false;
+    if (out.len() > 0) c.writeFrame(out.items(), reply.seal) catch |e| {
+        // A failed write was logged by `writeFrame`.
+        if (e != error.WriteFailed) c.srv.log(c.id, .smb, "dropped: {s}", .{@errorName(e)});
+        return false;
+    };
+    c.releaseNotifies();
+    recycle(out);
+    return reply.keep;
 }
 
 /// Empty `out` for the next frame, freeing it when it grew past
@@ -892,6 +934,7 @@ fn walkChain(c: *Conn, frame: []const u8, out: *Buf, enc_sid: ?u64) !bool {
         try responseHeader(&one, msg, granted);
         var res = try answer(c, cmd, msg, &chain, &one, out.len());
         defer if (res.signer) |*sg| std.crypto.secureZero(u8, &sg.key);
+        defer if (res.notify) |*n| n.wipe();
         pend(c, &res, &one);
         if (res.status != Status.success and res.status != Status.pending and one.len() == hdr) try files.errorBody(&one);
         wire.put32(one.items(), 8, res.status);
@@ -1070,8 +1113,10 @@ fn handle(c: *Conn, cmd: Command, msg: []const u8, chain: *Chain, out: *Buf) !Re
         if ((s.protect != .none or flagged) and !signatureValid(s, msg)) return .{ .status = Status.access_denied };
         if (s.protect == .seal) return .{ .status = Status.access_denied, .signer = s.signer() };
     }
-    // Taken before the request runs: LOGOFF frees the session.
-    const signer = s.signer();
+    // Taken before the request runs: LOGOFF frees the session. The result
+    // gets a copy, which `walkChain` wipes.
+    var signer = s.signer();
+    defer if (signer) |*sg| std.crypto.secureZero(u8, &sg.key);
     var r = try onSession(c, cmd, msg, related, s, chain, out);
     r.signer = signer;
     return r;
@@ -1815,15 +1860,59 @@ test "one frame's copy requests move at most one request's limit" {
 }
 
 test "a large reply buffer is freed after its frame" {
-    var out = Buf.init(testing.allocator);
+    var t: TestConn = undefined;
+    try t.init();
+    defer t.deinit();
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const addr: Io.net.IpAddress = try .parse("127.0.0.1", 0);
+    var listener = try addr.listen(io, .{});
+    defer listener.deinit(io);
+    const client = try listener.socket.address.connect(io, .{ .mode = .stream });
+    defer client.close(io);
+    t.conn.stream = try listener.accept(io);
+    defer t.conn.stream.close(io);
+    t.conn.credits = .{ .high = Credits.window };
+    // A chain of ECHOs whose answers (72 bytes each, padded) pass
+    // `max_kept_reply`, and then one ECHO.
+    const Chain_ = struct {
+        fn echoes(b: *Buf, first: u64, n: usize) !void {
+            var last: ?usize = null;
+            for (0..n) |i| {
+                try chainAppend(b, &last, .echo, first + i, &.{ 4, 0, 0, 0 });
+                // Unrelated, each on its own.
+                wire.put32(b.items(), last.? + 16, 0);
+            }
+        }
+    };
+    var big: Buf = .init(gpa);
+    defer big.deinit();
+    const n = max_kept_reply / 72 + 16;
+    try Chain_.echoes(&big, 0, n);
+    var small: Buf = .init(gpa);
+    defer small.deinit();
+    try Chain_.echoes(&small, n, 1);
+    // The client takes each answer, so the writes don't wait on it.
+    const Drain = struct {
+        fn run(i: Io, s: Io.net.Stream) void {
+            var b: [64 * 1024]u8 = undefined;
+            var r = s.reader(i, &b);
+            _ = r.interface.discardRemaining() catch {};
+        }
+    };
+    var drain = try io.concurrent(Drain.run, .{ io, client });
+    defer {
+        t.conn.stream.shutdown(io, .both) catch {};
+        drain.await(io);
+    }
+
+    var out = Buf.init(gpa);
     defer out.deinit();
-    try out.zeros(max_kept_reply + 1);
-    recycle(&out);
+    try testing.expect(answerFrame(t.conn, big.items(), &out));
     try testing.expectEqual(@as(usize, 0), out.list.capacity);
-    try out.zeros(4096);
-    recycle(&out);
+    try testing.expect(answerFrame(t.conn, small.items(), &out));
     try testing.expectEqual(@as(usize, 0), out.len());
-    try testing.expect(out.list.capacity >= 4096);
+    try testing.expect(out.list.capacity > 0);
 }
 
 /// An allocator that fails only its `at`th allocation, and never grows in
@@ -2397,10 +2486,38 @@ test "a client taking a frame slowly is dropped at the frame's deadline" {
     _ = reader.await(io);
     try testing.expectError(error.WriteFailed, res);
     try testing.expect(took < 2000);
+    // Logged once, saying why.
+    try testing.expectEqual(@as(usize, 1), t.srv.event_count);
+    try testing.expectEqualStrings("dropped: a write timed out", t.srv.events[0].msgStr());
     // The socket was shut down: what is left to read ends.
     var rb: [64 * 1024]u8 = undefined;
     var r = client.reader(io, &rb);
     _ = try r.interface.discardRemaining();
+}
+
+test "a failed write is logged with its cause" {
+    var t: TestConn = undefined;
+    try t.init();
+    defer t.deinit();
+    const io = testing.io;
+    const addr: Io.net.IpAddress = try .parse("127.0.0.1", 0);
+    var listener = try addr.listen(io, .{});
+    defer listener.deinit(io);
+    const client = try listener.socket.address.connect(io, .{ .mode = .stream });
+    t.conn.stream = try listener.accept(io);
+    defer t.conn.stream.close(io);
+    // The client is gone; writing to it fails (at once, or once the reset
+    // comes back).
+    client.close(io);
+    const msg: [hdr]u8 = @splat(0);
+    for (0..100) |_| {
+        t.conn.writeFrame(&msg, null) catch break;
+        try io.sleep(.fromMilliseconds(5), .awake);
+    } else return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(usize, 1), t.srv.event_count);
+    const logged = t.srv.events[0].msgStr();
+    try testing.expect(std.mem.startsWith(u8, logged, "dropped while writing: "));
+    try testing.expect(std.mem.indexOf(u8, logged, "WriteFailed") == null);
 }
 
 /// `msg` sealed in a transform frame for session `sid`.
@@ -2535,7 +2652,23 @@ test "fuzz: frames, compound chains, and credits" {
     @memcpy(smb1[35..], "\x02SMB 2.???\x00");
     const sealed = try sealFrame(.aes128_gcm, @splat(1), 7, &echo2);
     defer testing.allocator.free(sealed);
-    const seeds = [_][]const u8{ &echo2, &td_logoff, &cancel_msg, &smb1, sealed };
+    // Two copy-chunk IOCTLs, unrelated, so the frame's copy budget
+    // (`copyBytes`) parses both.
+    var copies: Buf = .init(testing.allocator);
+    defer copies.deinit();
+    {
+        var big: Buf = .init(testing.allocator);
+        defer big.deinit();
+        try copyRequest(&big, 16, 1 << 20);
+        var small: Buf = .init(testing.allocator);
+        defer small.deinit();
+        try copyRequest(&small, 2, 4096);
+        var last: ?usize = null;
+        try chainAppend(&copies, &last, .ioctl, 0, big.items());
+        try chainAppend(&copies, &last, .ioctl, 1, small.items());
+        wire.put32(copies.items(), last.? + 16, 0);
+    }
+    const seeds = [_][]const u8{ &echo2, &td_logoff, &cancel_msg, &smb1, sealed, copies.items() };
 
     try @import("../shared/fuzz.zig").run(&t, struct {
         fn one(tc: *TestConn, in: []const u8) !void {

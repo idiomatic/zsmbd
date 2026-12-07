@@ -121,7 +121,9 @@ src/
     timed.zig        socket reader and writer with
                      timeouts; the write watchdog
     accept.zig       accept-loop error handling (console,
-                     control socket)
+                     control socket, SMB)
+    secret.zig       lists of secrets, wiped as they
+                     grow, shrink, and go
     fuzz.zig         fuzz harness (zig build test --fuzz)
     wire_fuzz.zig    wire.zig's fuzz target (libsmbd's
                      test binary only)
@@ -395,7 +397,10 @@ errors with `auth.describe`.
   /64), across all its connections: each waits until 500 ms
   (`Server.logon_delay`) after that host's previous failure is answered
   (`Server.logonWait`), so a host gets about two guesses a second however
-  many connections it opens. Successes never wait. The table holds at most
+  many connections it opens. A wait that would end past the connection's
+  sign-in deadline ends at it instead, and `serve` drops the connection
+  unanswered, so no client stays unsigned-in past 60 s; the dropped guess
+  still took its slot. Successes never wait. The table holds at most
   1,024 hosts; past that, a host's failure waits 500 ms on its own
   connection. The console's 256-bit sign-in token needs no such delay.
 - **Limit:** a host flooding failures delays its own later failures,
@@ -685,11 +690,18 @@ room within the timeout but then sends the rest of a write in one
 blocking `sendmsg` with none, so a peer that stops reading could hold the
 connection, and its write mutex, for good. A single write of over 2 KiB
 (`max_unwatched_write`) starts a short-lived task that shuts the socket
-down at the write's deadline; the write fails with `Timeout`. Smaller
-writes can't block once `poll` reports room (BSD's send low-water mark is
-2,048 bytes; on Linux, inferred). The console (30 s per write) and the
-control socket (2 s) use the same writer. **Limit:** without a task to
-spare, a write goes unwatched.
+down at the write's deadline; the write fails with `Timeout`, also when
+the watchdog fires just as the write completes (the connection is gone
+either way). Smaller writes don't wait on the peer once `poll` reports
+room (BSD's send low-water mark is 2,048 bytes; on Linux, inferred). The
+console (30 s per write) and the control socket (2 s) use the same
+writer. `writeFrame` logs a failed SMB write once, with its cause
+("a write timed out", or the error), for replies and notify completions
+alike. **Limit:** without a task to spare, a write goes unwatched.
+**Limit:** on Linux, while all of TCP is short of memory (`tcp_mem`), a
+write of up to 2 KiB can block in `sendmsg` past its deadline though
+`poll` reported room; a watchdog for every write would cost each small
+reply a task hand-off, and the host is in trouble by then.
 
 **Signing and sealing.**
 - Requests on signing sessions, and requests flagged signed, must carry a
@@ -1405,8 +1417,13 @@ came), so LOGOFF, TREE_DISCONNECT, and teardown look only at their
 connection's rows, and `activity` groups each connection's rows by
 session in one pass; however many rows other connections hold, the lock
 is held for the connection's own. Session rows hold digests, so a row's
-removal and a buffer's growth wipe the memory they leave. `opens` counts handles in the
-node table, and `peer` is the client's address.
+removal and a buffer's growth wipe the memory they leave. `opens` counts
+the connection's handle table, pipes included, and `peer` is the
+client's address. Every string is written as a JSON string: each byte of
+an invalid UTF-8 sequence (a Latin-1 share name, say) becomes U+FFFD, and
+the size bound counts it as three bytes (`activity_json.Text`,
+`textBytes`); event text is already UTF-8, its invalid bytes and control
+characters made `?` when logged (`cleanText`).
 
 **Share changes and connected clients.** Each `Tree` copies the share's
 flags at TREE_CONNECT, so changes reach later connections, while
@@ -1420,7 +1437,11 @@ guests are off. `reconcileUser` drops a user's connections when they lost
 their password or were deleted, or signed in with another password than
 the user has now ("NAME changed password: N connection(s) dropped"): a
 session keeps only an HMAC-SHA-256 of its NT hash under a random
-per-server key (`hashDigest`), wiped when its row goes. `setConfig` uses `staleOnSettings` alike.
+per-server key (`hashDigest`), wiped when its row goes. A change can land
+between a logon's hash lookup and its row: `reconcileUser` counts itself
+(`user_epoch`) before its lookup, and a logon that sees the count change
+looks the hash up again after adding its row, failing (`LOGON_FAILURE`)
+if it differs. `setConfig` uses `staleOnSettings` alike.
 Relaxing changes reach clients when they reconnect. libsmbd's
 `reconcileShare` also takes a kick (`writable` or `guests`) that drops
 connections on the old, stricter rules, for embedders; zsmbd passes
@@ -1664,7 +1685,9 @@ cover and why.
   binary of their own, against an in-memory `TestHost`.
 - **The C test**, [test/c/smoke.c](test/c/smoke.c), linked against
   `libsmbd.a`: a C host, an SMB 3.1.1 NEGOTIATE over TCP and over an
-  adopted socket pair, stats and activity, stop, and a second server after
+  adopted socket pair (each reply read whole, by its NetBIOS length),
+  stats and activity, a tightening `smbd_set_config` logging on the
+  caller's thread (counted atomically), stop, and a second server after
   the shared `Io` was freed.
 - **Fuzzing.** Targets ([src/shared/fuzz.zig](src/shared/fuzz.zig)) cover
   every parser in [SECURITY.md](SECURITY.md). `zig build test` runs each

@@ -141,11 +141,8 @@ pub const AuthResult = struct {
     pub fn mic(r: *const AuthResult, dir: Direction, msg: []const u8) [16]u8 {
         var sk = r.signKey(dir);
         defer std.crypto.secureZero(u8, &sk);
-        var h = HmacMd5.init(&sk);
-        h.update(&.{ 0, 0, 0, 0 });
-        h.update(msg);
         var full: [16]u8 = undefined;
-        h.final(&full);
+        hmacMd5(&full, &sk, &.{ &.{ 0, 0, 0, 0 }, msg });
         var out: [16]u8 = undefined;
         wire.put32(&out, 0, 1);
         @memcpy(out[4..12], full[0..8]);
@@ -161,8 +158,18 @@ pub const AuthResult = struct {
     }
 };
 
+/// HMAC-MD5 of `parts` under `key`, wiping the context, which holds the
+/// key (its outer pad is the key XOR 0x5c).
+fn hmacMd5(out: *[16]u8, key: []const u8, parts: []const []const u8) void {
+    var h = HmacMd5.init(key);
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&h));
+    for (parts) |p| h.update(p);
+    h.final(out);
+}
+
 fn deriveKey(key: *const [16]u8, magic: []const u8) [16]u8 {
     var h = Md5.init(.{});
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&h));
     h.update(key);
     h.update(magic);
     var out: [16]u8 = undefined;
@@ -216,13 +223,7 @@ fn avFlags(pairs: []const u8) u32 {
 fn validMic(s: *const Server, msg: []const u8, key: *const [16]u8) bool {
     if (msg.len < mic_end or s.negotiate_msg.len == 0 or s.challenge_msg.len == 0) return false;
     var want: [16]u8 = undefined;
-    var h = HmacMd5.init(key);
-    h.update(s.negotiate_msg);
-    h.update(s.challenge_msg);
-    h.update(msg[0..mic_off]);
-    h.update(&@as([16]u8, @splat(0)));
-    h.update(msg[mic_end..]);
-    h.final(&want);
+    hmacMd5(&want, key, &.{ s.negotiate_msg, s.challenge_msg, msg[0..mic_off], &@as([16]u8, @splat(0)), msg[mic_end..] });
     return std.crypto.timing_safe.eql([16]u8, want, msg[mic_off..mic_end][0..16].*);
 }
 
@@ -281,21 +282,15 @@ pub fn authenticate(
     for (candidates) |dom| {
         var owf: [16]u8 = undefined;
         defer std.crypto.secureZero(u8, &owf);
-        var h = HmacMd5.init(&nt_hash);
-        h.update(user_up);
-        h.update(dom);
-        h.final(&owf);
+        hmacMd5(&owf, &nt_hash, &.{ user_up, dom });
 
         var calc: [16]u8 = undefined;
-        var h2 = HmacMd5.init(&owf);
-        h2.update(&s.challenge);
-        h2.update(blob);
-        h2.final(&calc);
+        hmacMd5(&calc, &owf, &.{ &s.challenge, blob });
         if (!std.crypto.timing_safe.eql([16]u8, calc, proof.*) or !known) continue;
 
         var base: [16]u8 = undefined;
         defer std.crypto.secureZero(u8, &base);
-        HmacMd5.create(&base, proof, &owf);
+        hmacMd5(&base, &owf, &.{proof});
         // The exported session key is the base key, unless the client
         // exchanged a random one (MS-NLMP 3.2.5.1.2): then it must have
         // sent one, and it is used when signing or sealing was negotiated.

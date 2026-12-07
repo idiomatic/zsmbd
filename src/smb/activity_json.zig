@@ -14,12 +14,67 @@ const Activity = server.Activity;
 pub const session_row_bytes = 128;
 pub const tree_row_bytes = 80;
 
-/// The most bytes `s` takes as a JSON string's contents: `"` and `\`
-/// escaped in two, control characters in six.
+/// The most bytes `s` takes as a JSON string's contents (`Text`): `"` and
+/// `\` escaped in two, control characters in six, and each byte of an
+/// invalid UTF-8 sequence replaced by U+FFFD in three.
 pub fn textBytes(s: []const u8) usize {
     var n: usize = 0;
-    for (s) |b| n += if (b == '"' or b == '\\') 2 else if (b < 0x20 or b == 0x7f) 6 else 1;
+    var i: usize = 0;
+    while (i < s.len) {
+        const len = seqLen(s[i..]) orelse {
+            n += replacement.len;
+            i += 1;
+            continue;
+        };
+        const b = s[i];
+        n += if (b == '"' or b == '\\') 2 else if (b < 0x20 or b == 0x7f) 6 else len;
+        i += len;
+    }
     return n;
+}
+
+/// What stands for each byte of an invalid UTF-8 sequence.
+const replacement = "\u{FFFD}";
+
+/// The length of the valid UTF-8 sequence `s` starts with; null when it
+/// starts with an invalid one (a stray, overlong, surrogate, or cut short).
+fn seqLen(s: []const u8) ?usize {
+    const n = std.unicode.utf8ByteSequenceLength(s[0]) catch return null;
+    if (n > s.len) return null;
+    _ = std.unicode.utf8Decode(s[0..n]) catch return null;
+    return n;
+}
+
+/// Text written as a JSON string whatever its bytes: `std.json` writes
+/// invalid UTF-8 as an array of numbers, which would change the field's
+/// type and size, so each byte of an invalid sequence becomes U+FFFD.
+const Text = struct {
+    s: []const u8,
+
+    pub fn jsonStringify(t: Text, j: *std.json.Stringify) Io.Writer.Error!void {
+        try j.beginWriteRaw();
+        defer j.endWriteRaw();
+        const w = j.writer;
+        try w.writeByte('"');
+        var start: usize = 0;
+        var i: usize = 0;
+        while (i < t.s.len) {
+            if (seqLen(t.s[i..])) |n| {
+                i += n;
+                continue;
+            }
+            try std.json.Stringify.encodeJsonStringChars(t.s[start..i], j.options, w);
+            try w.writeAll(replacement);
+            i += 1;
+            start = i;
+        }
+        try std.json.Stringify.encodeJsonStringChars(t.s[start..], j.options, w);
+        try w.writeByte('"');
+    }
+};
+
+fn text(s: []const u8) Text {
+    return .{ .s = s };
 }
 
 /// Writes `a` as one JSON object: `smb_running`, `server`, `connections`
@@ -32,7 +87,7 @@ pub fn write(a: *const Activity, w: *Io.Writer) Io.Writer.Error!void {
     try j.objectField("smb_running");
     try j.write(true);
     try j.objectField("server");
-    try j.write(.{ .name = a.name, .port = a.port, .start_ms = a.start_ms, .now_ms = a.now_ms });
+    try j.write(.{ .name = text(a.name), .port = a.port, .start_ms = a.start_ms, .now_ms = a.now_ms });
 
     try j.objectField("connections");
     try j.beginArray();
@@ -41,7 +96,7 @@ pub fn write(a: *const Activity, w: *Io.Writer) Io.Writer.Error!void {
         try j.objectField("id");
         try j.write(c.id);
         try j.objectField("peer");
-        try j.write(c.peer);
+        try j.write(text(c.peer));
         try j.objectField("connected_ms");
         try j.write(c.connected_ms);
         try j.objectField("opens");
@@ -53,14 +108,14 @@ pub fn write(a: *const Activity, w: *Io.Writer) Io.Writer.Error!void {
             try j.objectField("id");
             try j.write(s.id);
             try j.objectField("user");
-            try j.write(s.user);
+            try j.write(text(s.user));
             try j.objectField("anonymous");
             try j.write(s.anonymous);
             try j.objectField("since_ms");
             try j.write(s.since_ms);
             try j.objectField("trees");
             try j.beginArray();
-            for (s.trees) |t| try j.write(.{ .id = t.id, .share = t.share, .read_only = t.read_only, .since_ms = t.since_ms });
+            for (s.trees) |t| try j.write(.{ .id = t.id, .share = text(t.share), .read_only = t.read_only, .since_ms = t.since_ms });
             try j.endArray();
             try j.objectField("trees_omitted");
             try j.write(s.trees_omitted);
@@ -77,7 +132,7 @@ pub fn write(a: *const Activity, w: *Io.Writer) Io.Writer.Error!void {
 
     try j.objectField("events");
     try j.beginArray();
-    for (a.events) |*e| try j.write(.{ .time_ms = e.time_ms, .conn_id = e.conn_id, .kind = @tagName(e.kind), .msg = e.msgStr() });
+    for (a.events) |*e| try j.write(.{ .time_ms = e.time_ms, .conn_id = e.conn_id, .kind = @tagName(e.kind), .msg = text(e.msgStr()) });
     try j.endArray();
 
     try j.objectField("stats");
@@ -134,9 +189,41 @@ test "the activity JSON keeps its shape, byte for byte" {
     try testing.expectEqualStrings(golden, aw.written());
 }
 
-test "text sizes count escapes" {
+test "text sizes count escapes and replacements" {
     try testing.expectEqual(@as(usize, 3), textBytes("hal"));
     try testing.expectEqual(@as(usize, 2 + 2 + 6), textBytes("\"\\\x07"));
+    try testing.expectEqual(@as(usize, 3 + 2), textBytes("caf\xc3\xa9"));
+    try testing.expectEqual(@as(usize, 3 + 1 + 3 + 3), textBytes("\xe9t\xed\xa0"));
+}
+
+test "names that aren't UTF-8 are written as strings, within their counted size" {
+    // A share on a Latin-1 path, say, or a C host's name: each byte of an
+    // invalid sequence (stray, cut short, overlong, a surrogate) is U+FFFD.
+    const latin1: [60]u8 = @splat(0xe9);
+    const names = [_][]const u8{ "caf\xe9", &latin1, "\xc3", "\xc0\xaf", "\xed\xa0\x80", "ok\"\xff\\" };
+    for (names) |name| {
+        var trees = [_]Activity.Tree{.{ .id = 3, .share = name, .read_only = true, .since_ms = 11 }};
+        var sessions = [_]Activity.Session{.{ .id = 7, .user = name, .anonymous = false, .since_ms = 10, .trees = &trees, .trees_omitted = 0 }};
+        var conns = [_]Activity.Connection{.{ .id = 1, .peer = name, .connected_ms = 5, .opens = 0, .sessions = &sessions, .sessions_omitted = 0 }};
+        var events = [_]server.Event{event(21, 0, .share, name)};
+        const a: Activity = .{ .arena = .init(testing.allocator), .name = name, .port = 4450, .start_ms = 1000, .now_ms = 2000, .connections = &conns, .truncated = false, .events = &events, .counters = .{} };
+        var aw: Io.Writer.Allocating = .init(testing.allocator);
+        defer aw.deinit();
+        try write(&a, &aw.writer);
+        try testing.expect(std.unicode.utf8ValidateSlice(aw.written()));
+        var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, aw.written(), .{});
+        defer parsed.deinit();
+        const tree = parsed.value.object.get("connections").?.array.items[0].object.get("sessions").?.array.items[0].object.get("trees").?.array.items[0];
+        const share = tree.object.get("share").?;
+        try testing.expect(share == .string);
+        // The string's contents, as written, are no longer than counted.
+        var one: Io.Writer.Allocating = .init(testing.allocator);
+        defer one.deinit();
+        var j: std.json.Stringify = .{ .writer = &one.writer };
+        try j.write(text(name));
+        try testing.expect(one.written().len - 2 <= textBytes(name));
+        try testing.expect(parsed.value.object.get("events").?.array.items[0].object.get("msg").? == .string);
+    }
 }
 
 test "a server's activity writes as it always did" {
@@ -174,6 +261,24 @@ test "a server's activity writes as it always did" {
     defer aw.deinit();
     try write(&a, &aw.writer);
     try testing.expectEqualStrings(golden, aw.written());
+}
+
+test "a connection's opens count its pipes" {
+    var t: @import("conn.zig").TestConn = undefined;
+    try t.init();
+    defer t.deinit();
+    const gpa = testing.allocator;
+    const c = t.conn;
+    try t.srv.conns.append(gpa, c);
+    defer _ = t.srv.conns.pop();
+    // Two opens in the table, as attachPipe leaves an IPC$ open: no node
+    // holds them.
+    try c.opens.map.put(gpa, 1, undefined);
+    try c.opens.map.put(gpa, 2, undefined);
+    defer c.opens.map.clearRetainingCapacity();
+    var a = try t.srv.activity(gpa);
+    defer a.deinit();
+    try testing.expectEqual(@as(u32, 2), a.connections[0].opens);
 }
 
 test "a snapshot survives running out of memory at every allocation" {
