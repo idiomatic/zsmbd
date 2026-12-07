@@ -194,8 +194,9 @@ baseline `x86_64`, are for them.
   root and of the name.
 - **Symlinks** are followed only when their target (libsmbd reads the
   link) stays in the share, a `..` after one of the target's names taken
-  physically, as the kernel does when that name is itself a link; one leaving it is
-  `STATUS_ACCESS_DENIED`, even when the target doesn't exist. Chains end
+  physically, as the kernel does when that name is itself a link; one
+  leaving it is `STATUS_ACCESS_DENIED`, even when the target doesn't
+  exist. Chains end
   at 40 links. Deleting or renaming a symlink acts on the link, not its
   target, as on Windows and in Samba; a replacing rename replaces a link
   at the destination, not its target (even one leading out of the share,
@@ -270,8 +271,8 @@ Linux, while all of TCP is short of memory, a write of up to 2 KiB can
 block past its deadline. Failed logons are answered one per 500 ms per
 host (an IPv4 address or IPv6 /64), across all its connections, for at
 most 1,024 hosts at once, but no later than the sign-in deadline, when
-the client is dropped unanswered; successes never wait. **Limit:** a host flooding failures
-delays its own later ones, a real user's behind the same NAT too.
+the client is dropped unanswered; successes never wait. **Limit:** a
+host flooding failures delays its own later ones, a real user's behind the same NAT too.
 
 Past these limits a request gets `STATUS_INSUFFICIENT_RESOURCES`:
 

@@ -187,8 +187,8 @@ and needs `chmod 555` on the read-only directory for
   [report.zig](report.zig): the output lines.
 * [macos.zig](macos.zig), [windows.zig](windows.zig), and
   [other.zig](other.zig): each OS's own calls (libc on macOS, kernel32
-  on Windows) and its own steps and `client` part; elsewhere (Linux, for `seed`), `copy`
-  uses `std.Io` and `free-space` skips.
+  on Windows) and its own steps and `client` part; elsewhere (Linux, for
+  `seed`), `copy` uses `std.Io` and `free-space` skips.
 
 A step is a function `fn (*Ctx) Error!void` in the table in
 [main.zig](main.zig), working in `c.dir`; `c.fail` and `c.failed` record

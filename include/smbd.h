@@ -110,18 +110,21 @@ typedef struct smbd_host {
     /* Required. For SMB user `user` (case-insensitive), writes
        the NT hash (see smbd_nt_hash) to `hash` and returns 1;
        returns 0 for no such user or no SMB password, negative
-       on failure. */
+       on failure. A name over 256 bytes, or holding a NUL, is
+       no user, without a call. */
     int (*nt_hash)(void *ctx, const char *user,
                    unsigned char hash[16]);
     /* Optional (NULL drops the log). `conn_id` 0 is the
        server; `kind` is "smb", "auth", "tree", "share", or
-       "user"; the strings last only for the call. */
+       "user"; `msg` is cut to 255 bytes; the strings last only
+       for the call. */
     void (*log)(void *ctx, int level, uint64_t conn_id,
                 const char *kind, const char *msg);
 } smbd_host;
 
 typedef struct smbd_config {
-    const char *server_name; /* required; up to 15 characters */
+    /* Required; up to 15 characters; upper-cased. */
+    const char *server_name;
     const char *workgroup;   /* NULL: "WORKGROUP" */
     bool signing_required;
     bool encrypt; /* every session must encrypt */

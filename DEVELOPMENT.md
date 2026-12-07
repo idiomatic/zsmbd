@@ -18,7 +18,7 @@ accepted as a limit (noted where it applies, with why).
 |---|---|---|---|
 | Security review | Untrusted SMB clients (before and after signing in), share confinement and symlink races, authentication and crypto, resource limits, the web console, the control socket, secrets at rest, and the CI and release supply chain | 2026-12-07 | `4ad39a0` |
 | Code review | libsmbd and zsmbd: correctness, clarity, and conformance to [AGENTS.md](AGENTS.md) and the [specifications](docs/specifications/README.md) | 2026-12-07 | `4ad39a0` |
-| Documentation audit | Every document against current behavior and [AGENTS.md](AGENTS.md) | 2026-12-04 | `12a4687` |
+| Documentation audit | Every document against current behavior and [AGENTS.md](AGENTS.md) | 2026-12-07 | `d8b36fb` |
 | Interoperability | Current macOS (`mount_smbfs`) and Windows (mapped drives) clients in VMs, running `zsmbw client` ([test/clients](test/clients/README.md)), and Finder and Explorer by hand, with captures; [test/interop](test/interop/README.md) covers Linux in CI; `zsmbt` under `--profile samba` and `--profile windows` against those servers | 2026-12-07 (macOS 27.2, Windows 11; `zsmbw` only) | `59cdd76` |
 | Performance baseline | Sequential read and write throughput (signed and encrypted), metadata-heavy work (Finder listings, `git status`, `rsync`), server-side copies, and latency by connection count, from Linux and macOS clients; profile the hot paths; record the numbers here | Never | |
 | Crash consistency | Kill `serve` at many points (mid-write, mid-rename, during a store or users-file rewrite, with delete-on-close pending); check the store, the text files, and the shares afterward, and that clients reconnect | Never | |
@@ -38,6 +38,34 @@ open. Each was fixed, or accepted as a `Limit:` in [AGENTS.md](AGENTS.md)
 after a tightening change, walks left under the server lock, Linux
 casefolding directories, hard-linked files under a root `serve`, and
 PowerShell script-block logging of `zsmbw`'s test password).
+
+### Documentation audit findings
+
+From the 2026-12-07 documentation audit of `d8b36fb` (covering
+`12a4687..d8b36fb`); what was plainly wrong is fixed.
+
+* **D1. Long spec bullets** (style): Control socket and Plain-text files
+  run about 1,800 characters each, and CI, Resource limits, Confinement,
+  and Web console 1,300 to 1,500 ([AGENTS.md](AGENTS.md)). Split each
+  into a short section of bullets.
+* **D2. `--user` socket path can be too long on macOS**: the private
+  directory makes the bound path up to 9 bytes longer than the socket's,
+  so a path within the 100-byte limit can pass macOS's 104 and leave
+  `serve` without a socket ([control.zig](src/control/control.zig),
+  `listenOwned`). Fix: bind with a relative path from the private
+  directory, or lower the limit for `--user`.
+* **D3. Share changes match names by ASCII case**: `reconcileShare` and
+  `staleOnShare` ([server.zig](src/smb/server.zig)) compare share names
+  with `eqlIgnoreCase`, while TREE_CONNECT takes the exact spelling, then
+  Unicode folding (AGENTS.md Share names); only embedders listing
+  fold-equal names can tell.
+* **D4. Kick answers 503**: `POST /api/kick` answers 503 when `serve`
+  can't be asked ([web/server.zig](src/web/server.zig)); AGENTS.md's Web
+  console says 502. Pick one.
+* **D5. Changelog before 0.4.0**: Unreleased's Fixed section has lines
+  for bugs in features added since 0.3.0 (zsmbw, `serve --user`'s
+  warning and socket, the package's case-folding table), and a Changed
+  line for the `check` step's help text; fold or drop them at release.
 
 ### Hard-link override
 
@@ -476,7 +504,7 @@ POSIX call of its own, going through about 30 functions in
 [smb/vfs.zig](src/smb/vfs.zig). Three things outside it assume POSIX:
 the node table (`Server.nodes`) keyed by `(st_dev, st_ino)`; host
 paths in nodes, `renameNodes`, and `dirChanged`; and `Host.Share`
-naming a directory resolved with `realpath`.
+naming a directory resolved as realpath(3) would.
 
 Design (names provisional):
 
@@ -507,7 +535,7 @@ pub const Handle = u64; // opaque to the core
   copy through reads and writes, and the status for each missing
   capability; a read-only backend implements only `lookup`, `open`,
   `read`, `stat`, `list`, and `volume`.
-* The POSIX backend takes `realpath`, symlink confinement,
+* The POSIX backend takes the share-root walk, symlink confinement,
   `O_NOFOLLOW`, `statx` and Darwin `statfs`, errno mapping, and the
   residual race ([ARCHITECTURE.md](ARCHITECTURE.md) section 7.7).
 * Change notification uses `(share, relative path)`; a backend may

@@ -11,18 +11,19 @@ sh test/interop/run.sh            # or: ... PATH/TO/zsmbd
 ```
 
 It needs `smbclient`, `cifs-utils`, `rsync`, `git`, `diff`, `flock`,
-`setpriv` (util-linux), `timeout` (coreutils), `curl`, a `nobody` user, and optionally `python3` (the `fcntl` lock test). The server keeps
-its config and users files in a temporary directory.
+`setpriv` (util-linux), `timeout` (coreutils), `curl`, a `nobody` user,
+and optionally `python3` (the `fcntl` lock test). The server keeps its
+config and users files in a temporary directory.
 
 | Group | Client | Covers |
 |---|---|---|
-| signing required | `smbclient`, `curl` | 100 MiB round trip, rename and case-insensitive lookup, 100 small files, Unicode and 200-character names, wrong password, read-only share, guest warning and refusal, 100 parallel sessions, web console sign-in with the token `zsmbd web` printed (and refusal of a wrong one), its session then sent as a bearer token, the console listing `serve`'s shares, an ephemeral share refused a stored share's name |
+| signing required | `smbclient`, `curl` | 100 MiB round trip, rename and case-insensitive lookup, 100 small files, Unicode and 200-character names, wrong password, read-only share, a root `serve` without `--user` warning, guest warning and refusal, 100 parallel sessions, web console sign-in with the token `zsmbd web` printed (and refusal of a wrong one), its session then sent as a bearer token, the console listing `serve`'s shares, an ephemeral share refused a stored share's name |
 | kernel CIFS | `mount -t cifs` | dialect 3.1.1, `cp -a`, `rsync`, `git clone`, `dd`, `truncate`, `touch`, `ls -l`, `df`, directory rename, `rm -rf` of a clone, `flock`, `fcntl` locks |
 | control socket | CLI and web console against the mount | `readonly` denies writes, `readwrite` keeps the old view, a remount picks up the change, the console's activity shows the mount, the console's Read-only drops it, `nopasswd` drops the client |
 | encryption required | `smbclient` | traffic is encrypted, 20 parallel sessions |
 | signing off | `smbclient` | guests read a guest share, are refused elsewhere, and get no warning |
 | stopping | `kill` | each time the server is stopped (3 times), SIGTERM ends `serve` with status 0 and it removes its control socket; then `zsmbd web` exits 0 |
-| `serve --user nobody` | `smbclient`, CLI as `nobody` | a root `serve` without `--user` warns; with it, on port 445, every thread's user and group IDs are `nobody`'s and no capability is left, a client's new file is `nobody`'s, the CLI as `nobody` lists `serve`'s shares through the socket, and SIGTERM ends it with status 0; an unreadable users file exits 1, `--user root` from `nobody` exits 1, and `--user hal:secret` exits 2 |
+| `serve --user nobody` | `smbclient`, CLI as `nobody` | with `--user`, on port 445, every thread's user and group IDs are `nobody`'s and no capability is left, a client's new file is `nobody`'s, the CLI as `nobody` lists `serve`'s shares through the socket, and SIGTERM ends it with status 0; an unreadable users file exits 1, `--user root` from `nobody` exits 1, and `--user hal:secret` exits 2 |
 
 46 tests in all (with the kernel group). Each server start waits for
 `serve`'s own control-socket line in its log, and the console is started

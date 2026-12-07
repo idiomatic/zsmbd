@@ -48,7 +48,9 @@ The specifications that shaped zsmbd, copied here on 2026-10-31 (MS-FSA and the 
 |---|---|---|---|
 | RFC 9110: HTTP Semantics | <https://www.rfc-editor.org/rfc/rfc9110> | [rfc9110.txt](rfc9110.txt) | Methods and status codes ([web/server.zig](../../src/web/server.zig)) |
 | RFC 9112: HTTP/1.1 | <https://www.rfc-editor.org/rfc/rfc9112> | [rfc9112.txt](rfc9112.txt) | Message framing (through `std.http`) |
-| RFC 6265: HTTP State Management (cookies) | <https://www.rfc-editor.org/rfc/rfc6265> | [rfc6265.txt](rfc6265.txt) | Session cookie attributes ([web/server.zig](../../src/web/server.zig)) |
+| RFC 6750: OAuth 2.0 Bearer Token Usage, copied 2026-12-07 | <https://www.rfc-editor.org/rfc/rfc6750> | [rfc6750.txt](rfc6750.txt) | The `Authorization: Bearer` header's syntax, which carries the console's session token ([web/server.zig](../../src/web/server.zig)) |
+| RFC 4291: IP Version 6 Addressing Architecture, copied 2026-12-07 | <https://www.rfc-editor.org/rfc/rfc4291> | [rfc4291.txt](rfc4291.txt) | IPv4-mapped IPv6 addresses, for the loopback `Host` check ([web/server.zig](../../src/web/server.zig)) |
+| Content Security Policy Level 3 (W3C) | <https://www.w3.org/TR/CSP3/> | none (a living draft; link only) | The page's CSP, admitting its script by SHA-256 ([web/server.zig](../../src/web/server.zig)) |
 
 ## Sources and terms
 

@@ -126,6 +126,8 @@ src/
                      grow, shrink, and go
     fold.zig         Unicode simple case folding (SMB
                      names, and share names in the store)
+    trust.zig        whose symlinks a share root or a
+                     store file's path may follow
     CaseFolding.txt  its table's source, embedded
     fuzz.zig         fuzz harness (zig build test --fuzz)
     wire_fuzz.zig    wire.zig's fuzz target (libsmbd's
@@ -170,6 +172,8 @@ test/
   clients/           zsmbw, the macOS and Windows workload
   interop/           Linux clients against a real zsmbd
   layering/          the module-dependency test
+  package/           a host built against the fetched
+                     package, as embedders get it
   torture/           zsmbt, the protocol test client
 docs/
   specifications/    the specifications zsmbd follows
@@ -177,6 +181,7 @@ docs/
 .github/
   workflows/ci.yml   CI and releases
   dist.sh, zig.sh    release archives; a pinned Zig
+  package.sh         builds test/package
 ```
 
 ### Module dependencies
@@ -196,16 +201,21 @@ store ──► shared
 ```
 
 - `shared/` depends on nothing in the project; `store/` only on
-  [shared/fuzz.zig](src/shared/fuzz.zig), for its fuzz targets.
+  [shared/fold.zig](src/shared/fold.zig) (share names),
+  [shared/trust.zig](src/shared/trust.zig) (links on a store file's
+  path), and [shared/fuzz.zig](src/shared/fuzz.zig), for its fuzz targets.
 - `policy/` uses [shared/crypto.zig](src/shared/crypto.zig) for NT hashes
   and checks share paths with its own `open` call; its name, path, and
   comment rules are [store/names.zig](src/store/names.zig)'s, which the
   store also applies to hand edits.
 - `control/` imports `store/` only for the `Share`, `User`, and `Source`
   records of its lists, [store/names.zig](src/store/names.zig)'s
-  control-character check, and [shared/fuzz.zig](src/shared/fuzz.zig); it
-  reaches the SMB
-  side only through its `Hooks` (section 8).
+  control-character check, and
+  [store/textfile.zig](src/store/textfile.zig)'s `File.statOwner` (whose
+  a socket's directories are); from `shared/` it uses
+  [timed.zig](src/shared/timed.zig), [accept.zig](src/shared/accept.zig),
+  and [fuzz.zig](src/shared/fuzz.zig). It reaches the SMB side only
+  through its `Hooks` (section 8).
 - `web/` uses `control/` as the CLI does, and the store directly; it never
   sees the SMB side.
 - `smb/` is libsmbd (root [src/smbd.zig](src/smbd.zig), the `smbd` module
@@ -240,7 +250,9 @@ control socket's `list sources` (section 8): `memory`, `stdin`, or a file
 by its canonical path (its `realpath`, or, while it doesn't exist yet,
 its nearest existing directory's plus the rest as given). Every call holds one `Io.Mutex`, and returned
 strings are copied to caller-owned memory before unlocking.
-Names match case-insensitively (ASCII), as Windows treats them.
+User names match case-insensitively (ASCII), as Windows treats them;
+share names by Unicode simple case folding (`names.sameShare`), as
+TREE_CONNECT matches them (section 5).
 
 ### Users and passwords
 
@@ -388,9 +400,9 @@ errors with `auth.describe`.
   hand edit may hold anything): a bad one is logged and refused, so `serve`
   won't start, and a reload keeps the old settings.
 - **Names** ([store/names.zig](src/store/names.zig), section 4). User
-  names are 1–64 UTF-8 characters without `\ / : @ "` or
+  names are 1–64 bytes of UTF-8 without `\ / : @ "` or
   control characters, not starting with `#` or `;`. Share names are 1–80
-  characters without Windows-illegal characters; `IPC$` and `global` are
+  bytes of UTF-8 without Windows-illegal characters; `IPC$` and `global` are
   reserved. Two share names equal under Unicode simple case folding are
   one name (`names.sameShare`, [fold.zig](src/shared/fold.zig)), as
   TREE_CONNECT matches them: a second is refused, in the config file, by
@@ -936,7 +948,7 @@ to drop (they apply even so) runs out of memory.
 ### 7.5 TREE_CONNECT
 
 The path `\\server\share` is split; the server part isn't checked, and the
-share must be 1 to 80 characters without `\ / : * ? " < > |` or control
+share must be 1 to 80 bytes (UTF-8) without `\ / : * ? " < > |` or control
 characters (else `STATUS_BAD_NETWORK_NAME`). `IPC$` is synthesized
 (`ipcTarget`); other shares are looked up in the host's list
 (`findShare`: the name spelled as the client spelled it, else one equal by
@@ -1289,7 +1301,7 @@ task, and each HTTP connection is a task in an `Io.Group`, running
 the group. The accept loops of the console and the control socket share
 [shared/accept.zig](src/shared/accept.zig): they stop on `Canceled` or
 `SocketNotListening`, wait 100 ms after running out of descriptors or
-memory, and retry anything else.
+memory or finding the network down, and retry anything else.
 
 At most 64 connections are open at once (`max_conns`), and 16 from one
 host (`max_host_conns`: an IPv4 address, IPv4-mapped ones included, or an
@@ -1355,7 +1367,7 @@ hold all 64 connections by reconnecting at least every 30 s.
 |---|---|
 | `POST /api/login`, `POST /api/logout`, `GET /api/me` | Sign in with `{"token"}`, sign out, and check (`{"ok":true}`). |
 | `GET /api/activity` | Live connections, recent events, and counters, from `serve` (below). |
-| `POST /api/kick` | Drop a connection by ID (`{"id"}`): 404 if `serve` has none, 503 if no `serve` answers. |
+| `POST /api/kick` | Drop a connection by ID (`{"id"}`): 404 if `serve` has none, 503 if no `serve` answers or it can't be asked (permission denied on its socket included). |
 | `GET`, `PUT`, `DELETE /api/shares` | List, create or replace, and delete shares. |
 | `GET`, `PUT`, `DELETE /api/users` | List users (`name`, `has_password`, `ephemeral`); create a user if missing and set its SMB password (`password`, hashed on the server) or clear it (`no_password`); delete one; each change answering `{"ok":true,"disconnected":N}`, plus `"warning"` (below). An empty or absent password is left unchanged, setting and clearing at once is refused, and so are unknown fields. |
 | `GET`, `PUT /api/settings` | Read all settings with defaults and help text; update any subset in one rewrite (all or none), answering `{"ok":true,"disconnected":N}`, plus `"warning"` (below). |
@@ -1365,7 +1377,7 @@ validation; 404 for a name not found; 409 for an ephemeral entry, users
 from stdin, or a `serve` reading other files (below); 500 for a store
 error (its message, with file and line, from `Db.problem`) or running out
 of memory; and 502 when `serve` can't be asked or sends an unreadable
-list, its activity included. A catch-all in `handle` answers anything else. The Set SMB password
+list, its activity included (but 503 for a kick, above). A catch-all in `handle` answers anything else. The Set SMB password
 form prefixes errors with "Password not set: ".
 
 ### Reaching `serve`
@@ -1508,9 +1520,10 @@ for what only it knows.
   there), and removes the directory. A chown by path could be sent to
   another file by NAME renaming a hard link over the name. If a step
   fails, `serve` runs without a socket and warns, as for other socket
-  failures. The private directory's path is at most 3 bytes longer than
-  the socket's (`.zXXXX/s` beside a very short name); the 100-byte limit
-  is checked on the socket's. Clients check the server's user first (`control.trusts`),
+  failures. The path bound puts `.zXXXX/s` in place of the socket's
+  name, so it is longer than the socket's for a name under 8 bytes (by
+  up to 9, for a one-byte name with no directory, which gets `./`); the
+  100-byte limit is checked on the socket's. Clients check the server's user first (`control.trusts`),
   which is the user who called `listen` (`SO_PEERCRED`, `getpeereid`):
   every client trusts a socket bound by itself or root, and so a `serve
   --user`'s, which binds as root before it drops; a root client also
@@ -1747,7 +1760,12 @@ cover and why.
   `ditto`, and `cp -c`; `robocopy`); Finder and Explorer are by hand.
 - **CI** ([.github/workflows/ci.yml](.github/workflows/ci.yml)) builds and
   tests on Fedora and Alpine (x86_64 and aarch64) and macOS, and runs
-  `zsmbt` on every job. [.github/zig.sh](.github/zig.sh) downloads Zig
+  `zsmbt` on every job; the macOS job also builds
+  [test/package](test/package/build.zig), a host depending on this
+  checkout as an embedder's `zig fetch` gets it (only
+  [build.zig.zon](build.zig.zon)'s `.paths`, through
+  [.github/package.sh](.github/package.sh)), and runs the type checks for
+  `x86_64-linux-gnu`, `aarch64-linux-gnu`, and `x86_64-macos`. [.github/zig.sh](.github/zig.sh) downloads Zig
   pinned by SHA-256 on every runner, macOS included, comparing the hash
   itself (macOS's `sha256sum -c` passes a malformed line) after checking
   the pin is 64 lowercase hex digits. Every container image, in test,
