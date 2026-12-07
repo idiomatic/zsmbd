@@ -96,6 +96,9 @@ jobs:
       - run: zig build lib
       - run: zig build torture
       - run: zig-out/bin/zsmbt --server zig-out/bin/zsmbd
+      # libsmbd as an embedder's `zig fetch` gets it (build.zig.zon's .paths).
+      - name: Build a host against the fetched package
+        run: sh .github/package.sh
       - name: Linux type checks
         run: |
           zig build check -Dtarget=x86_64-linux-gnu
@@ -225,7 +228,8 @@ jobs:
           fetch-depth: 0
       - name: Check that the tag is on main
         run: |
-          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || { echo "tag $GITHUB_REF_NAME ($GITHUB_SHA) is not on main"; exit 1; }
+          # Named in full: a tag called origin/main would shadow the branch.
+          git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main || { echo "tag $GITHUB_REF_NAME ($GITHUB_SHA) is not on main"; exit 1; }
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: dist-*

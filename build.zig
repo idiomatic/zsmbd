@@ -16,7 +16,6 @@ pub fn build(b: *std.Build) void {
     const options = b.addOptions();
     options.addOption([]const u8, "version", @import("build.zig.zon").version);
     mod.addOptions("build_options", options);
-    addCaseFolding(b, mod);
 
     const exe = b.addExecutable(.{ .name = "zsmbd", .root_module = mod });
     b.installArtifact(exe);
@@ -35,7 +34,6 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
-    addCaseFolding(b, smbd);
 
     // libsmbd for C: `zig build lib` installs lib/libsmbd.a, the shared
     // library, and include/smbd.h.
@@ -47,7 +45,6 @@ pub fn build(b: *std.Build) void {
         .pic = true,
     });
     c_mod.addOptions("build_options", options);
-    addCaseFolding(b, c_mod);
     const lib_static = b.addLibrary(.{ .name = "smbd", .linkage = .static, .root_module = c_mod });
     lib_static.bundle_compiler_rt = true;
     lib_static.installHeader(b.path("include/smbd.h"), "smbd.h");
@@ -151,10 +148,4 @@ fn addZsmbw(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.built
     });
     mod.addOptions("build_options", options);
     return b.addExecutable(.{ .name = "zsmbw", .root_module = mod });
-}
-
-/// Unicode's case folding table, which smb/fold.zig builds its table from
-/// at compile time (`@embedFile("case_folding")`).
-fn addCaseFolding(b: *std.Build, m: *std.Build.Module) void {
-    m.addAnonymousImport("case_folding", .{ .root_source_file = b.path("docs/specifications/CaseFolding.txt") });
 }

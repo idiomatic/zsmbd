@@ -1,9 +1,9 @@
 //! Unicode simple case folding (statuses C and S of CaseFolding.txt,
-//! docs/specifications/CaseFolding.txt), for every case-insensitive name
-//! comparison: lookup fallback, wildcard matching, and renames.
+//! kept beside this file), for every case-insensitive name comparison:
+//! lookup fallback, wildcard matching, and renames.
 //!
-//! The table is built at compile time from the file itself (the build
-//! adds it as the anonymous import `case_folding`), as runs of code points
+//! The table is built at compile time from the file itself (embedded, so
+//! it is part of the package libsmbd's embedders fetch), as runs of code points
 //! that map by one offset, every one or every other code point: about 200
 //! runs for some 1,500 mappings.
 //!
@@ -24,7 +24,7 @@ const Run = struct {
     stride: u2,
 };
 
-const runs: []const Run = build(@embedFile("case_folding"));
+const runs: []const Run = build(@embedFile("CaseFolding.txt"));
 
 /// The CaseFolding.txt mappings of statuses C and S, as runs.
 fn build(comptime text: []const u8) []const Run {
@@ -190,7 +190,7 @@ test "the table covers CaseFolding.txt's C and S lines" {
     @setEvalBranchQuota(10_000_000);
     var mapped = try std.DynamicBitSetUnmanaged.initEmpty(testing.allocator, 0x110000);
     defer mapped.deinit(testing.allocator);
-    var lines = std.mem.splitScalar(u8, @embedFile("case_folding"), '\n');
+    var lines = std.mem.splitScalar(u8, @embedFile("CaseFolding.txt"), '\n');
     var count: usize = 0;
     while (lines.next()) |line| {
         if (line.len == 0 or line[0] == '#') continue;

@@ -35,6 +35,8 @@ the version lives in [build.zig.zon](build.zig.zon), and each release is tagged 
 - `serve --web`, `zsmbd web start` and `web stop`, and the control socket's `web start`, `web stop`, and `msg` replies: run `zsmbd web` instead.
 
 ### Fixed
+- libsmbd builds when fetched as a Zig package: its Unicode case-folding table, which the package left out, now sits beside the code that embeds it (`src/smb/CaseFolding.txt`), and CI builds a host against the fetched package.
+- The release job's check that a tag is on `main` names the branch in full, so a tag can't stand in for it.
 - A local user who could write inside a share could swap a directory for a symlink between zsmbd's check and its use, reaching outside the share when `serve` ran as root; every operation now walks its path one component at a time through descriptors, and the kernel never follows a symlink.
 - A client that sent a frame a few bytes at a time, or stopped reading a large reply, could hold its connection indefinitely; each frame now has a deadline (60 s plus 16 KiB/s), and every write over 2 KiB, console and control-socket replies included, is cut off at its timeout.
 - `zsmbd set` and the console now report the connections a tightened setting dropped (`settings` replied `ok 0`).

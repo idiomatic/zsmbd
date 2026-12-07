@@ -1599,7 +1599,7 @@ cover and why.
   teardown, directories swapped for symlinks, and running out of memory
   at every allocation of each command); path resolution (swaps across
   every operation, in-share links, Unicode case, `EINTR` retries); case
-  folding against [CaseFolding.txt](docs/specifications/CaseFolding.txt);
+  folding against [CaseFolding.txt](src/smb/CaseFolding.txt);
   the request loop (frame limits, compounds, credits, the fail-closed
   signature check, the sign-in deadline, trickling readers and writers
   cut off at the frame's deadline); the handshake
@@ -1667,7 +1667,8 @@ cover and why.
   link the glibc-2.34 archive; `gcc` links it, static and shared). The
   release job checks the tag against [build.zig.zon](build.zig.zon),
   fails unless the tag's commit is on `main` (an ancestor of
-  `origin/main`), attests provenance (`gh attestation verify FILE --repo
+  `refs/remotes/origin/main`, named in full so a tag called `origin/main`
+  can't stand in for it), attests provenance (`gh attestation verify FILE --repo
   idiomatic/zsmbd`), and publishes with `SHA256SUMS` and the version's
   [CHANGELOG.md](CHANGELOG.md) section.
 - **Floors.** glibc builds target 2.34 (RHEL 9, Ubuntu 22.04, Debian 12,

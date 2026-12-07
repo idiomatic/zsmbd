@@ -194,7 +194,7 @@ baseline `x86_64`, are for them.
   canonical path (`/tmp/…` for a share under `/private/tmp` is refused),
   since targets are checked lexically.
 - **Case:** a name not found as given is matched by Unicode simple case
-  folding ([CaseFolding.txt](../../docs/specifications/CaseFolding.txt)),
+  folding ([CaseFolding.txt](CaseFolding.txt)),
   and `?` matches one code point. **Limit:** NTFS upper-cases each UTF-16
   unit instead, so the Kelvin sign and `k`, `ẞ` and `ß`, the Ångström sign
   and `å`, and names beyond the BMP match here but not on Windows.

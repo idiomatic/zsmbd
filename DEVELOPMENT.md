@@ -34,8 +34,8 @@ accepted as a limit (noted where it applies, with why).
 From the 2026-12-07 code review and security audit of `4ad39a0`
 (covering `12a4687..4ad39a0`), in eight parts run one at a time. Each
 finding is marked Reproduced or Read (from code); the earlier findings
-were all fixed or accepted. S1–S4 and C1 are fixed, the High findings
-among them; fix the remaining Medium findings next.
+were all fixed or accepted. S1–S4, S7, C1, C2, and C14 are fixed, the High
+findings among them; fix the remaining Medium findings next.
 
 #### Medium
 
@@ -56,17 +56,6 @@ among them; fix the remaining Medium findings next.
   file another connection holds open without delete sharing. Inside the
   share. Fix: build `Walk.phys` from on-disk names, or match open
   children by device and inode; zsmbt test.
-* **S7. Tag `origin/main` passes the release check** (Reproduced):
-  `merge-base --is-ancestor "$GITHUB_SHA" origin/main`
-  ([ci.yml:228](.github/workflows/ci.yml:228)) resolves
-  `refs/tags/origin/main` first. Fix: `refs/remotes/origin/main`.
-* **C2. Package consumers can't build libsmbd** (Reproduced):
-  [build.zig.zon:71](build.zig.zon:71)'s `.paths` omits
-  [CaseFolding.txt](docs/specifications/CaseFolding.txt), which
-  [build.zig:159](build.zig:159) embeds, so `zig fetch` drops it and
-  `dep.module("smbd")` fails with `FileNotFound`. Fix: list it (or move
-  it under `src/smb/`, which also fixes C14); a CI step that fetches the
-  package as an embedder does.
 
 #### Low
 
@@ -156,9 +145,6 @@ among them; fix the remaining Medium findings next.
 * **C13. zsmbw sends non-ASCII to PowerShell garbled** (Read): stdin is
   read in the console code page
   ([windows.zig:264](test/clients/windows.zig:264)). Fix: Base64 values.
-* **C14. CI skips a `CaseFolding.txt`-only push** (Read):
-  `paths-ignore: docs/**` ([ci.yml:18](.github/workflows/ci.yml:18)),
-  though the file is compiled in.
 * **C15. zsmbw `readonly-attr` leaves a read-only file on failure**
   (Read): the attribute is cleared only on success
   ([windows.zig:129](test/clients/windows.zig:129)). Fix: `defer` it.
