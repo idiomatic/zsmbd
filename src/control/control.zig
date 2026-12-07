@@ -29,6 +29,7 @@ const Io = std.Io;
 const net = Io.net;
 const Allocator = std.mem.Allocator;
 const store = @import("../store/store.zig");
+const textfile = @import("../store/textfile.zig");
 const timed = @import("../shared/timed.zig");
 const accept = @import("../shared/accept.zig");
 const Share = store.Share;
@@ -110,10 +111,13 @@ fn parseListHead(line: []const u8) ?usize {
 /// returns how many connections it dropped.
 pub const Hooks = struct {
     ctx: ?*anyopaque = null,
-    share: *const fn (ctx: ?*anyopaque, name: []const u8) usize,
-    user: *const fn (ctx: ?*anyopaque, name: []const u8) usize,
+    /// Share or user `name` changed in the store; each returns the
+    /// connections it dropped, or fails when the change couldn't be
+    /// applied (`serve` can't read its files, say).
+    share: *const fn (ctx: ?*anyopaque, name: []const u8) anyerror!usize,
+    user: *const fn (ctx: ?*anyopaque, name: []const u8) anyerror!usize,
     /// Reloads the settings.
-    settings: *const fn (ctx: ?*anyopaque) usize,
+    settings: *const fn (ctx: ?*anyopaque) anyerror!usize,
     /// Drops one connection; false if there is none with that ID.
     kick: *const fn (ctx: ?*anyopaque, id: u64) bool,
     /// The users and the shares `serve` sees (freed with `store.freeUsers`
@@ -129,14 +133,25 @@ pub const Hooks = struct {
 /// Room for the longest reply line.
 pub const reply_max = 320;
 
+/// The reply to a change: the connections it dropped, or why it wasn't
+/// applied.
+fn applied(dropped: anyerror!usize) Reply {
+    const n = dropped catch |e| return .{ .err = switch (e) {
+        error.Store, error.HostFailed => "it can't read its files; its log says why",
+        error.OutOfMemory => "out of memory",
+        else => @errorName(e),
+    } };
+    return .{ .ok = n };
+}
+
 /// Runs one request line against the hooks. `lines` replies are allocated
 /// with `gpa`, which the caller frees them with.
 pub fn handle(h: Hooks, gpa: Allocator, line: []const u8) Reply {
     const req = parse(line) orelse return .{ .err = "unknown command" };
     return switch (req) {
-        .share => |name| .{ .ok = h.share(h.ctx, name) },
-        .user => |name| .{ .ok = h.user(h.ctx, name) },
-        .settings => .{ .ok = h.settings(h.ctx) },
+        .share => |name| applied(h.share(h.ctx, name)),
+        .user => |name| applied(h.user(h.ctx, name)),
+        .settings => applied(h.settings(h.ctx)),
         .kick => |id| if (h.kick(h.ctx, id)) .{ .ok = 1 } else .{ .err = "no such connection" },
         .list => |what| .{ .lines = listLines(h, gpa, what) catch |e| return .{ .err = switch (e) {
             error.UnreportablePath => "a store file's path has control characters",
@@ -319,12 +334,16 @@ pub const Listener = struct {
     hooks: Hooks,
     accepting: Io.Future(void) = undefined,
 
-    /// Binds `path` (mode 0600) and serves requests on a thread. A socket
-    /// left by a dead server (one that refuses connections) is replaced;
-    /// one that answers is `error.AddressInUse`; one that can't be tried
-    /// (another user's, say) and any other kind of file are left alone and
-    /// an error.
-    pub fn start(gpa: Allocator, io: Io, path: []const u8, hooks: Hooks) !*Listener {
+    /// Who a socket made by root goes to: `serve --user NAME`'s NAME,
+    /// whose CLI and console then reach it.
+    pub const Owner = struct { uid: std.posix.uid_t, gid: std.posix.gid_t };
+
+    /// Binds `path` (mode 0600, given to `owner` if set) and serves
+    /// requests on a thread. A socket left by a dead server (one that
+    /// refuses connections) is replaced; one that answers is
+    /// `error.AddressInUse`; one that can't be tried (another user's, say)
+    /// and any other kind of file are left alone and an error.
+    pub fn start(gpa: Allocator, io: Io, path: []const u8, hooks: Hooks, owner: ?Owner) !*Listener {
         const ua = try net.UnixAddress.init(path);
         const z = try gpa.dupeSentinel(u8, path, 0);
         errdefer gpa.free(z);
@@ -343,9 +362,11 @@ pub const Listener = struct {
         // The socket file is created with the umask's permissions. The umask
         // is the process's, so this runs at `serve`'s start, before the SMB
         // server can create files that would get it too.
-        const old = std.c.umask(0o177);
-        defer _ = std.c.umask(old);
-        var server = try ua.listen(io, .{});
+        var server = if (owner) |o| try listenOwned(gpa, io, z, o) else listen: {
+            const old = std.c.umask(0o177);
+            defer _ = std.c.umask(old);
+            break :listen try ua.listen(io, .{});
+        };
         errdefer server.deinit(io);
         const l = try gpa.create(Listener);
         errdefer gpa.destroy(l);
@@ -364,6 +385,55 @@ pub const Listener = struct {
         l.gpa.destroy(l);
     }
 };
+
+/// `listen` on `path` for a socket given to `o`, made by root in a
+/// directory `o` may write: bound in a directory of root's own beside it
+/// (mode 0700, which `o` can't enter), given to `o` there through that
+/// directory's descriptor, then renamed into place. A chown by path could
+/// be sent to another file by `o` renaming a hard link over the name.
+fn listenOwned(gpa: Allocator, io: Io, path: [:0]const u8, o: Listener.Owner) !net.Server {
+    const dir_path = std.fs.path.dirname(path) orelse ".";
+    const dir_z = try gpa.dupeSentinel(u8, dir_path, 0);
+    defer gpa.free(dir_z);
+    const base = try gpa.dupeSentinel(u8, std.fs.path.basename(path), 0);
+    defer gpa.free(base);
+    const dfd = std.c.open(dir_z, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true });
+    if (dfd < 0) return error.SocketDirectory;
+    defer _ = std.c.close(dfd);
+    // A name nobody else is using; short, as a socket's path is.
+    var name_buf: [8]u8 = undefined;
+    var tmp: [:0]const u8 = undefined;
+    var tries: usize = 0;
+    while (true) : (tries += 1) {
+        var r: [2]u8 = undefined;
+        io.random(&r);
+        tmp = std.fmt.bufPrintSentinel(&name_buf, ".z{x:0>4}", .{std.mem.readInt(u16, &r, .little)}, 0) catch unreachable;
+        if (std.c.mkdirat(dfd, tmp, 0o700) == 0) break;
+        if (std.c.errno(@as(c_int, -1)) != .EXIST or tries == 32) return error.SocketDirectory;
+    }
+    defer _ = std.c.unlinkat(dfd, tmp, std.c.AT.REMOVEDIR);
+    const tfd = std.c.openat(dfd, tmp, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true });
+    if (tfd < 0) return error.SocketDirectory;
+    defer _ = std.c.close(tfd);
+    // Still the directory just made, not one `o` swapped in.
+    const st = textfile.File.statOwner(tfd, ".") catch return error.SocketDirectory;
+    if (st.uid != std.c.geteuid() or st.mode & 0o077 != 0) return error.SocketDirectory;
+    const full = try std.fmt.allocPrint(gpa, "{s}/{s}/s", .{ dir_path, tmp });
+    defer gpa.free(full);
+    const ua = try net.UnixAddress.init(full);
+    var server = server: {
+        const old = std.c.umask(0o177);
+        defer _ = std.c.umask(old);
+        break :server try ua.listen(io, .{});
+    };
+    errdefer server.deinit(io);
+    errdefer _ = std.c.unlinkat(tfd, "s", 0);
+    // Through the descriptor: had `o` swapped the directory before the
+    // bind, the socket isn't in this one, and this fails.
+    if (std.c.fchownat(tfd, "s", o.uid, o.gid, std.c.AT.SYMLINK_NOFOLLOW) != 0) return error.SocketOwner;
+    if (std.c.renameat(tfd, "s", dfd, base) != 0) return error.SocketDirectory;
+    return server;
+}
 
 fn acceptLoop(l: *Listener) void {
     while (true) {
@@ -726,6 +796,8 @@ const Count = struct {
     last_len: usize = 0,
     /// Its activity is 16 MiB, past any socket buffer.
     big_activity: bool = false,
+    /// Its store can't be read, so user changes aren't applied.
+    store_fails: bool = false,
 
     fn from(ctx: ?*anyopaque) *Count {
         return @ptrCast(@alignCast(ctx.?));
@@ -734,19 +806,20 @@ const Count = struct {
         c.last_len = @min(name.len, c.last.len);
         @memcpy(c.last[0..c.last_len], name[0..c.last_len]);
     }
-    fn share(ctx: ?*anyopaque, name: []const u8) usize {
+    fn share(ctx: ?*anyopaque, name: []const u8) anyerror!usize {
         const c = from(ctx);
         c.shares += 1;
         c.note(name);
         return 2;
     }
-    fn user(ctx: ?*anyopaque, name: []const u8) usize {
+    fn user(ctx: ?*anyopaque, name: []const u8) anyerror!usize {
         const c = from(ctx);
         c.users += 1;
         c.note(name);
+        if (c.store_fails) return error.Store;
         return 1;
     }
-    fn settings(ctx: ?*anyopaque) usize {
+    fn settings(ctx: ?*anyopaque) anyerror!usize {
         from(ctx).reloads += 1;
         return 3;
     }
@@ -844,7 +917,7 @@ test "a socket's place: its owner, and each directory up to the root" {
     var dirs: [max_depth]Owned = undefined;
     try testing.expect(placeOf(testing.io, path, &dirs) == null); // no socket yet
     var c: Count = .{};
-    const l = try Listener.start(testing.allocator, testing.io, path, c.hooks());
+    const l = try Listener.start(testing.allocator, testing.io, path, c.hooks(), null);
     defer l.stop();
     const p = placeOf(testing.io, path, &dirs).?;
     try testing.expectEqual(@as(u32, std.c.geteuid()), p.socket.uid);
@@ -890,7 +963,7 @@ test "a client reaches a listening server; stale sockets are replaced" {
     try testing.expect((try notify(testing.io, path, "settings", &nb)) == .no_server);
 
     var c: Count = .{};
-    const l = try Listener.start(testing.allocator, testing.io, path, c.hooks());
+    const l = try Listener.start(testing.allocator, testing.io, path, c.hooks(), null);
     defer l.stop();
     const st = try tmp.dir.statFile(testing.io, "c.sock", .{});
     try testing.expectEqual(@as(std.posix.mode_t, 0o600), st.permissions.toMode() & 0o777);
@@ -925,7 +998,50 @@ test "a client reaches a listening server; stale sockets are replaced" {
     try testing.expectEqualStrings("the running serve took its users from stdin (--users -), not /home/hal/users, so this change wouldn't reach it; use the --users file it was given, or stop it first", elsewhereMessage(&mb, .users, theirs, .{ .file = "/home/hal/users" }));
 
     // A second server on a live socket refuses to start.
-    try testing.expectError(error.AddressInUse, Listener.start(testing.allocator, testing.io, path, c.hooks()));
+    try testing.expectError(error.AddressInUse, Listener.start(testing.allocator, testing.io, path, c.hooks(), null));
+}
+
+test "a socket made for another user is theirs, made where they can't redirect it" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try tmpSocket(&tmp, &pbuf);
+    // The private directory's name is longer than most sockets'.
+    if (path.len + 8 > max_path) return error.SkipZigTest;
+    // As root, nobody's; otherwise the only owner a chown can give.
+    const root = std.c.geteuid() == 0;
+    const owner: Listener.Owner = if (root) .{ .uid = 65534, .gid = 65534 } else .{ .uid = std.c.geteuid(), .gid = std.c.getegid() };
+    var c: Count = .{};
+    const l = try Listener.start(testing.allocator, testing.io, path, c.hooks(), owner);
+    defer l.stop();
+    var zbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const st = try textfile.File.statOwner(std.c.AT.FDCWD, try std.fmt.bufPrintSentinel(&zbuf, "{s}", .{path}, 0));
+    try testing.expectEqual(owner.uid, st.uid);
+    try testing.expectEqual(owner.gid, st.gid);
+    try testing.expectEqual(@as(std.posix.mode_t, 0o600), st.mode);
+    // Served at its name, and nothing left beside it.
+    var nb: [reply_max]u8 = undefined;
+    try testing.expectEqual(@as(usize, 3), (try notify(testing.io, path, "settings", &nb)).done);
+    var listed = try tmp.dir.openDir(testing.io, ".", .{ .iterate = true });
+    defer listed.close(testing.io);
+    var it = listed.iterate();
+    var n: usize = 0;
+    while (try it.next(testing.io)) |_| n += 1;
+    try testing.expectEqual(@as(usize, 1), n);
+}
+
+test "a change serve can't apply is reported, not counted as applied" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try tmpSocket(&tmp, &pbuf);
+    if (path.len > max_path) return error.SkipZigTest;
+    var c: Count = .{ .store_fails = true };
+    const l = try Listener.start(testing.allocator, testing.io, path, c.hooks(), null);
+    defer l.stop();
+    var nb: [reply_max]u8 = undefined;
+    const r = try notify(testing.io, path, "user hal", &nb);
+    try testing.expectEqualStrings("it can't read its files; its log says why", r.refused);
 }
 
 test "a silent client times out, and the server goes on serving" {
@@ -935,7 +1051,7 @@ test "a silent client times out, and the server goes on serving" {
     const path = try tmpSocket(&tmp, &pbuf);
     if (path.len > max_path) return error.SkipZigTest;
     var c: Count = .{};
-    const l = try Listener.start(testing.allocator, testing.io, path, c.hooks());
+    const l = try Listener.start(testing.allocator, testing.io, path, c.hooks(), null);
     defer l.stop();
 
     // Connects, sends nothing, and waits for the server to give up.
@@ -959,7 +1075,7 @@ test "a client that stops reading a long reply is cut off at the timeout" {
     const path = try tmpSocket(&tmp, &pbuf);
     if (path.len > max_path) return error.SkipZigTest;
     var c: Count = .{ .big_activity = true };
-    const l = try Listener.start(testing.allocator, testing.io, path, c.hooks());
+    const l = try Listener.start(testing.allocator, testing.io, path, c.hooks(), null);
     defer l.stop();
 
     // Asks for the activity, and never reads it.
@@ -1053,7 +1169,7 @@ test "a socket that can't be tried is left alone" {
     zbuf[path.len] = 0;
     try testing.expectEqual(@as(c_int, 0), std.c.chmod(zbuf[0..path.len :0], 0));
     var c: Count = .{};
-    if (Listener.start(testing.allocator, testing.io, path, c.hooks())) |l| {
+    if (Listener.start(testing.allocator, testing.io, path, c.hooks(), null)) |l| {
         l.stop();
         return error.TestUnexpectedResult;
     } else |e| try testing.expectEqual(error.AccessDenied, e);
@@ -1124,7 +1240,7 @@ test "a regular file is never replaced" {
     const path = try tmpSocket(&tmp, &pbuf);
     if (path.len > max_path) return error.SkipZigTest;
     var c: Count = .{};
-    try testing.expectError(error.NotASocket, Listener.start(testing.allocator, testing.io, path, c.hooks()));
+    try testing.expectError(error.NotASocket, Listener.start(testing.allocator, testing.io, path, c.hooks(), null));
     const kept = try tmp.dir.readFileAlloc(testing.io, "c.sock", testing.allocator, .limited(64));
     defer testing.allocator.free(kept);
     try testing.expectEqualStrings("precious", kept);

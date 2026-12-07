@@ -395,7 +395,7 @@ fn tell(c: *Cli, verb: []const u8, name: []const u8) void {
         // `settings` has no name: the subject is the verb.
         .done => |n| if (n > 0) std.debug.print("zsmbd: {s}: {d} connection{s} dropped; each reconnects under the new rules\n", .{ if (name.len == 0) verb else name, n, if (n == 1) "" else "s" }),
         .no_server => {},
-        .refused => |why| std.debug.print("zsmbd: warning: a running server refused to be told: {s}\n", .{why}),
+        .refused => |why| std.debug.print("zsmbd: warning: the change is saved, but the running server didn't apply it: {s}\n", .{why}),
         .denied => std.debug.print("zsmbd: warning: a running server was not told (permission denied on {s}); the change reaches clients on their next connection\n", .{path}),
         .failed => |why| std.debug.print("zsmbd: warning: a running server was not told: {s}\n", .{why}),
     }
@@ -602,10 +602,10 @@ test "a change a running serve wouldn't read is refused; one it reads goes throu
     // A stand-in serve reading users from `Serve.users`.
     const Serve = struct {
         var from: db_mod.Source = .stdin;
-        fn n(_: ?*anyopaque, _: []const u8) usize {
+        fn n(_: ?*anyopaque, _: []const u8) anyerror!usize {
             return 0;
         }
-        fn settings(_: ?*anyopaque) usize {
+        fn settings(_: ?*anyopaque) anyerror!usize {
             return 0;
         }
         fn kick(_: ?*anyopaque, _: u64) bool {
@@ -625,7 +625,7 @@ test "a change a running serve wouldn't read is refused; one it reads goes throu
             return if (from == .file) .{ .file = try g.dupe(u8, from.file) } else from;
         }
     };
-    const l = try control.Listener.start(gpa, io, sock, .{ .share = Serve.n, .user = Serve.n, .settings = Serve.settings, .kick = Serve.kick, .users = Serve.listUsers, .shares = Serve.listShares, .activity = Serve.activity, .source = Serve.source });
+    const l = try control.Listener.start(gpa, io, sock, .{ .share = Serve.n, .user = Serve.n, .settings = Serve.settings, .kick = Serve.kick, .users = Serve.listUsers, .shares = Serve.listShares, .activity = Serve.activity, .source = Serve.source }, null);
     defer l.stop();
 
     var buf: [256]u8 = undefined;

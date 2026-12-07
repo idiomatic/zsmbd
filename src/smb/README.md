@@ -34,9 +34,16 @@ tasks and must be thread-safe:
 
 Errors are `smbd.Error`: `OutOfMemory`, or `HostFailed`, which fails the
 request, not the server. Share and user names match case-insensitively.
-A share's `path` must be an absolute directory; libsmbd resolves it with
-`realpath` on every TREE_CONNECT, so changes reach the next connection
-unannounced.
+A share's `path` must be an absolute directory; libsmbd resolves it on
+every TREE_CONNECT, so changes reach the next connection unannounced. It
+resolves as realpath(3) does, but walks from `/` a component at a time
+and follows a symlink (at most 40) only in a directory that root or the
+process's effective user owns and no group or others can write
+([shared/trust.zig](../shared/trust.zig)); through any other link the
+share is unavailable (`STATUS_BAD_NETWORK_NAME`, and a `.tree` log
+line), so a local user who can write beside a share's root can't swap
+it for a link elsewhere. Give the real path where a link would be
+refused.
 
 ```zig
 var srv: smbd.Server = try .init(gpa, io, host, .{

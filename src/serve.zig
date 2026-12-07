@@ -65,12 +65,11 @@ pub fn run(c: *Cli) !void {
 
     var control_socket: ?*control.Listener = null;
     if (c.control) |path| {
-        if (control.Listener.start(c.gpa, c.io, path, sv.hooks())) |l| {
+        // Made as root, then given to NAME, whose CLI and console use it.
+        const owner: ?control.Listener.Owner = if (drop_to) |a| .{ .uid = a.uid, .gid = a.gid } else null;
+        if (control.Listener.start(c.gpa, c.io, path, sv.hooks(), owner)) |l| {
             control_socket = l;
             std.log.info("zsmbd: control socket {s}", .{path});
-            // Made as root, beside the files (in a directory NAME may not
-            // write), then given to NAME, whose CLI and console use it.
-            if (drop_to) |a| giveSocket(path, a);
         } else |e| std.log.warn("no control socket at {s}: {s}; CLI changes reach clients on their next connection", .{ path, @errorName(e) });
     }
     defer if (control_socket) |l| l.stop();
@@ -125,15 +124,6 @@ fn dropTarget(name: []const u8, buf: []u8) !?runas.Account {
         .drop => a,
         .stay => null,
     };
-}
-
-/// Hands the control socket (mode 0600) to `a`, so that `a`'s CLI and
-/// console can connect.
-fn giveSocket(path: []const u8, a: runas.Account) void {
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
-    const z = std.fmt.bufPrintSentinel(&buf, "{s}", .{path}, 0) catch return;
-    const rc = std.c.fchownat(std.c.AT.FDCWD, z, a.uid, a.gid, std.c.AT.SYMLINK_NOFOLLOW);
-    if (rc != 0) std.log.warn("control socket {s} not given to {s}: {s}; its CLI and console can't reach serve", .{ path, a.name, @tagName(std.posix.errno(rc)) });
 }
 
 /// Becomes `a`, or exits 1: serve never handles a request as root after
@@ -286,34 +276,34 @@ const Serving = struct {
 
     /// Share `name` changed in the store: warn, and drop the clients it
     /// shuts out.
-    fn share(ctx: ?*anyopaque, name: []const u8) usize {
+    fn share(ctx: ?*anyopaque, name: []const u8) anyerror!usize {
         const s = from(ctx);
         s.warnGuestShare(name);
         return s.srv.reconcileShare(name, .none) catch |e| {
             std.log.warn("share {s} changed, but its clients weren't checked: {s}", .{ name, @errorName(e) });
-            return 0;
+            return e;
         };
     }
 
-    fn user(ctx: ?*anyopaque, name: []const u8) usize {
+    fn user(ctx: ?*anyopaque, name: []const u8) anyerror!usize {
         return from(ctx).srv.reconcileUser(name) catch |e| {
             std.log.warn("user {s} changed, but their clients weren't checked: {s}", .{ name, @errorName(e) });
-            return 0;
+            return e;
         };
     }
 
     /// Re-reads the settings, and drops the clients a tightened one shuts
     /// out; a bad value keeps the old ones.
-    fn settings(ctx: ?*anyopaque) usize {
+    fn settings(ctx: ?*anyopaque) anyerror!usize {
         const s = from(ctx);
         const new = auth.serverSettings(s.c.gpa, s.c.db) catch |e| {
             std.log.warn("settings not reloaded: {s}", .{@errorName(e)});
-            return 0;
+            return e;
         };
         defer new.free(s.c.gpa);
         const dropped = s.srv.setConfig(smbConfig(new)) catch |e| {
             std.log.warn("settings not reloaded, or their clients not checked: {s}", .{@errorName(e)});
-            return 0;
+            return e;
         };
         s.warnGuestShares();
         return dropped;

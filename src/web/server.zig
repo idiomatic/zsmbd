@@ -1157,15 +1157,15 @@ const TestConsole = struct {
         fn from(ctx: ?*anyopaque) *Serve {
             return @ptrCast(@alignCast(ctx.?));
         }
-        fn share(_: ?*anyopaque, _: []const u8) usize {
+        fn share(_: ?*anyopaque, _: []const u8) anyerror!usize {
             return 0;
         }
-        fn user(ctx: ?*anyopaque, _: []const u8) usize {
+        fn user(ctx: ?*anyopaque, _: []const u8) anyerror!usize {
             _ = from(ctx).user_calls.fetchAdd(1, .acq_rel);
             return 1;
         }
         /// A settings reload drops two connections.
-        fn settings(_: ?*anyopaque) usize {
+        fn settings(_: ?*anyopaque) anyerror!usize {
             return 2;
         }
         fn kick(_: ?*anyopaque, _: u64) bool {
@@ -1218,7 +1218,7 @@ const TestConsole = struct {
         const sock = try std.fmt.bufPrint(&t.sock_buf, "{s}/c.sock", .{dir});
         if (sock.len > control.max_path) return error.SkipZigTest;
         t.serve = .{ .db = &t.db };
-        t.listener = try control.Listener.start(gpa, io, sock, t.serve.hooks());
+        t.listener = try control.Listener.start(gpa, io, sock, t.serve.hooks(), null);
         errdefer t.listener.stop();
         t.admin = .{ .gpa = gpa, .io = io, .db = &t.db, .control = sock };
         errdefer t.admin.deinit();

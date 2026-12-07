@@ -247,7 +247,7 @@ fn statOpen(srv: *Server, gpa: Allocator, o: *Open) !vfs.Info {
     return vfs.statPath(p);
 }
 
-const pipe_info: vfs.Info = .{ .dev = 0, .ino = 0, .kind = .file, .mode = 0o600, .nlink = 1, .size = 0, .alloc = 0, .atime = 0, .mtime = 0, .ctime = 0, .btime = 0 };
+const pipe_info: vfs.Info = .{ .dev = 0, .ino = 0, .kind = .file, .mode = 0o600, .uid = 0, .nlink = 1, .size = 0, .alloc = 0, .atime = 0, .mtime = 0, .ctime = 0, .btime = 0 };
 
 fn infoOf(ctx: *Ctx, o: *Open) !vfs.Info {
     if (o.kind == .pipe) return pipe_info;

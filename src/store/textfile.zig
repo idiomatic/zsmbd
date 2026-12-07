@@ -5,8 +5,12 @@
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
+const trust = @import("../shared/trust.zig");
 
 pub const max_file = 16 * 1024 * 1024;
+
+/// Symbolic links a write follows at most, as Linux's MAXSYMLINKS.
+const max_links = 40;
 
 /// `Canceled` passes through, so a stopping task isn't held up as if a
 /// file had failed.
@@ -153,55 +157,172 @@ pub const File = struct {
 
     /// Replaces the file with `data`, atomically. A symbolic link is
     /// followed, so the file it names is replaced and the link stays (one
-    /// to a missing file is refused). An existing file keeps its owner
-    /// (when running as root, the only user who can give a file to
-    /// another) and its mode, within `mode.max`.
+    /// to a missing file is refused), but only one root or this process's
+    /// user put there (shared/trust.zig): the path is walked from `/` a
+    /// component at a time, and a link in a directory another user can
+    /// write is refused, so that user can't swap one in to have root
+    /// write elsewhere. An existing file keeps its mode, within
+    /// `mode.max`. Run as root (the only user who can give a file to
+    /// another), an existing file keeps its owner; but in a directory
+    /// another user owns or can write, where that user could have swapped
+    /// in any file, the file goes to the directory's owner, new or not,
+    /// and no group or others may write it: so the store directory of
+    /// `serve --user NAME` keeps files NAME can read.
     pub fn write(f: *File, data: []const u8, mode: Mode) Error!void {
         // On failure, the next lookup rereads the file.
         f.stamp = .{};
-        const dir = try f.madeDir();
-        var real_buf: [std.fs.max_path_bytes]u8 = undefined;
-        // Where the data goes: the file, or the one its link names.
-        var target_dir = dir;
-        var target: []const u8 = f.name;
-        var link_dir: ?Io.Dir = null;
-        defer if (link_dir) |d| d.close(f.io);
-        if (dir.realPathFile(f.io, f.name, &real_buf)) |n| {
-            const real = real_buf[0..n];
-            target = std.fs.path.basename(real);
-            const parent = std.fs.path.dirname(real) orelse "/";
-            link_dir = Io.Dir.openDirAbsolute(f.io, parent, .{}) catch |e| return f.ioFail(e, "cannot open", parent);
-            target_dir = link_dir.?;
-        } else |e| switch (e) {
-            error.FileNotFound => {
-                // Missing, or a link to something missing, which a
-                // replacement would quietly turn into a file.
-                if (dir.statFile(f.io, f.name, .{ .follow_symlinks = false })) |st| {
-                    if (st.kind == .sym_link) return fail(f.report, "cannot write {s}: it is a symbolic link to a missing file", .{f.path});
-                } else |_| {}
-            },
-            else => return f.ioFail(e, "cannot resolve", f.path),
-        }
-        const old = try ownerAndMode(f, target_dir, target);
-        const new_mode = if (old) |o| o.mode & mode.max else mode.create;
-        var af = target_dir.createFileAtomic(f.io, target, .{ .replace = true, .permissions = .fromMode(new_mode) }) catch |e|
+        _ = try f.madeDir();
+        var name_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const t = try f.target(&name_buf);
+        defer t.dir.close(f.io);
+        const euid = std.c.geteuid();
+        const own_dir = trust.linksTrusted(t.dir_owner.uid, t.dir_owner.mode, euid);
+        const old = try ownerAndMode(f, t.dir, t.name);
+        var new_mode = if (old) |o| o.mode & mode.max else mode.create;
+        if (!own_dir) new_mode &= ~@as(std.posix.mode_t, 0o022);
+        const owner: ?Owned = if (euid != 0) null else if (!own_dir) t.dir_owner else old;
+        var af = t.dir.createFileAtomic(f.io, t.name, .{ .replace = true, .permissions = .fromMode(new_mode) }) catch |e|
             return f.ioFail(e, "cannot write", f.path);
         defer af.deinit(f.io);
         // Exactly, whatever the umask.
         af.file.setPermissions(f.io, .fromMode(new_mode)) catch |e| return f.ioFail(e, "cannot set the mode of", f.path);
-        if (old) |o| if (std.c.geteuid() == 0) {
-            af.file.setOwner(f.io, o.uid, o.gid) catch |e| return f.ioFail(e, "cannot keep the owner of", f.path);
-        };
+        if (owner) |o| {
+            af.file.setOwner(f.io, o.uid, o.gid) catch |e| return f.ioFail(e, "cannot set the owner of", f.path);
+        }
         af.file.writeStreamingAll(f.io, data) catch |e| return f.ioFail(e, "cannot write", f.path);
         af.file.sync(f.io) catch |e| if (e == error.Canceled) return error.Canceled;
         af.replace(f.io) catch |e| return f.ioFail(e, "cannot replace", f.path);
         f.stamp = try f.current();
     }
 
-    const Owned = struct { uid: std.posix.uid_t, gid: std.posix.gid_t, mode: std.posix.mode_t };
+    /// Where a write goes: the directory to replace a name in, and the
+    /// name, with the directory's owner and mode.
+    const Target = struct { dir: Io.Dir, name: []const u8, dir_owner: Owned };
 
-    /// The owner and permission bits of `name` in `dir`; null if it doesn't
-    /// exist. From the OS directly, because `Io`'s stat has no owner.
+    /// The file `write` replaces: `path` (from the current directory, if
+    /// relative) walked from `/` a component at a time, never through a
+    /// symbolic link by the kernel, as realpath(3) resolves it, but
+    /// following a link only where root or this process's user put it.
+    /// The name is kept in `buf`.
+    fn target(f: *File, buf: *[std.fs.max_path_bytes]u8) Error!Target {
+        const io = f.io;
+        const self = std.c.geteuid();
+        var phys: std.ArrayList(u8) = .empty;
+        defer phys.deinit(f.gpa);
+        if (std.fs.path.isAbsolute(f.path)) {
+            try phys.append(f.gpa, '/');
+        } else {
+            var cwd: [std.fs.max_path_bytes]u8 = undefined;
+            const r = std.c.getcwd(&cwd, cwd.len) orelse return fail(f.report, "cannot resolve {s}: no current directory", .{f.path});
+            try phys.appendSlice(f.gpa, std.mem.sliceTo(r, 0));
+        }
+        var todo = try f.gpa.dupe(u8, f.path);
+        defer f.gpa.free(todo);
+        var pos: usize = 0;
+        var dir = try f.openPhysical(phys.items);
+        errdefer dir.close(io);
+        var links: usize = 0;
+        var via_link = false;
+        while (true) {
+            const left = todo[pos..];
+            const cut = std.mem.indexOfScalar(u8, left, '/');
+            const comp = if (cut) |k| left[0..k] else left;
+            const rest_at = if (cut) |k| pos + k + 1 else todo.len;
+            const last = std.mem.trim(u8, todo[rest_at..], "/").len == 0;
+            pos = rest_at;
+            if (comp.len == 0 or std.mem.eql(u8, comp, ".")) {
+                if (last) return fail(f.report, "cannot write {s}: expected a file name", .{f.path});
+                continue;
+            }
+            if (std.mem.eql(u8, comp, "..")) {
+                if (last) return fail(f.report, "cannot write {s}: expected a file name", .{f.path});
+                // `phys` is physical, so its parent is lexical.
+                const slash = std.mem.lastIndexOfScalar(u8, phys.items, '/').?;
+                phys.shrinkRetainingCapacity(@max(slash, 1));
+                const up = try f.openPhysical(phys.items);
+                dir.close(io);
+                dir = up;
+                continue;
+            }
+            const st = dir.statFile(io, comp, .{ .follow_symlinks = false }) catch |e| switch (e) {
+                error.FileNotFound => {
+                    // A new file, unless a link led here: replacing a
+                    // link to nothing would quietly make it a file.
+                    if (!last) return fail(f.report, "cannot write {s}: {s}/{s} doesn't exist", .{ f.path, phys.items, comp });
+                    if (via_link) return fail(f.report, "cannot write {s}: it is a symbolic link to a missing file", .{f.path});
+                    return f.found(dir, comp, buf);
+                },
+                else => return f.ioFail(e, "cannot resolve", f.path),
+            };
+            switch (st.kind) {
+                .sym_link => {
+                    const d = try f.dirOwner(dir);
+                    if (!trust.linksTrusted(d.uid, d.mode, self))
+                        return fail(f.report, "cannot write {s}: it goes through a symbolic link in {s}, which another user can write", .{ f.path, phys.items });
+                    links += 1;
+                    if (links > max_links) return fail(f.report, "cannot write {s}: too many symbolic links", .{f.path});
+                    var t: [std.fs.max_path_bytes]u8 = undefined;
+                    const n = dir.readLink(io, comp, &t) catch |e| return f.ioFail(e, "cannot resolve", f.path);
+                    if (n == 0) return fail(f.report, "cannot write {s}: it is a symbolic link to a missing file", .{f.path});
+                    if (last) via_link = true;
+                    // The target, then what was left after the link.
+                    const next = try std.fmt.allocPrint(f.gpa, "{s}/{s}", .{ t[0..n], todo[rest_at..] });
+                    f.gpa.free(todo);
+                    todo = next;
+                    pos = 0;
+                    if (t[0] == '/') {
+                        phys.clearRetainingCapacity();
+                        try phys.append(f.gpa, '/');
+                        const top = try f.openPhysical("/");
+                        dir.close(io);
+                        dir = top;
+                    }
+                },
+                .directory => {
+                    if (last) return fail(f.report, "cannot write {s}: it is a directory", .{f.path});
+                    const next = dir.openDir(io, comp, .{ .follow_symlinks = false }) catch |e| return f.ioFail(e, "cannot open", f.path);
+                    dir.close(io);
+                    dir = next;
+                    if (phys.items.len > 1) try phys.append(f.gpa, '/');
+                    try phys.appendSlice(f.gpa, comp);
+                },
+                else => {
+                    if (!last) return fail(f.report, "cannot write {s}: {s}/{s} isn't a directory", .{ f.path, phys.items, comp });
+                    return f.found(dir, comp, buf);
+                },
+            }
+        }
+    }
+
+    /// `target`'s result: `name` in `dir`, copied to `buf`.
+    fn found(f: *File, dir: Io.Dir, name: []const u8, buf: *[std.fs.max_path_bytes]u8) Error!Target {
+        @memcpy(buf[0..name.len], name);
+        return .{ .dir = dir, .name = buf[0..name.len], .dir_owner = try f.dirOwner(dir) };
+    }
+
+    /// Absolute physical path `p`, opened a component at a time from `/`,
+    /// following no symbolic link.
+    fn openPhysical(f: *File, p: []const u8) Error!Io.Dir {
+        var dir = Io.Dir.openDirAbsolute(f.io, "/", .{}) catch |e| return f.ioFail(e, "cannot open", "/");
+        errdefer dir.close(f.io);
+        var it = std.mem.tokenizeScalar(u8, p, '/');
+        while (it.next()) |comp| {
+            const next = dir.openDir(f.io, comp, .{ .follow_symlinks = false }) catch |e| return f.ioFail(e, "cannot open", p);
+            dir.close(f.io);
+            dir = next;
+        }
+        return dir;
+    }
+
+    fn dirOwner(f: *File, dir: Io.Dir) Error!Owned {
+        return statOwner(dir.handle, ".") catch fail(f.report, "cannot stat the directory of {s}", .{f.path});
+    }
+
+    pub const Owned = struct { uid: std.posix.uid_t, gid: std.posix.gid_t, mode: std.posix.mode_t };
+
+    /// The owner and permission bits of `name` in `dir` (a symbolic link
+    /// itself, not followed); null if it doesn't exist. From the OS
+    /// directly, because `Io`'s stat has no owner.
     fn ownerAndMode(f: *File, dir: Io.Dir, name: []const u8) Error!?Owned {
         var z: [std.fs.max_path_bytes:0]u8 = undefined;
         if (name.len >= z.len) return fail(f.report, "cannot stat {s}: name too long", .{f.path});
@@ -214,19 +335,19 @@ pub const File = struct {
     }
 
     /// statx(2) on Linux, where Zig's libc bindings have no `fstatat`;
-    /// fstatat(2) elsewhere.
-    fn statOwner(dir: std.posix.fd_t, name: [*:0]const u8) error{ FileNotFound, StatFailed }!Owned {
+    /// fstatat(2) elsewhere; a final symbolic link isn't followed.
+    pub fn statOwner(dir: std.posix.fd_t, name: [*:0]const u8) error{ FileNotFound, StatFailed }!Owned {
         if (@import("builtin").os.tag == .linux) {
             const linux = std.os.linux;
             var st: linux.Statx = undefined;
-            return switch (linux.errno(linux.statx(dir, name, 0, .{ .UID = true, .GID = true, .MODE = true }, &st))) {
+            return switch (linux.errno(linux.statx(dir, name, linux.AT.SYMLINK_NOFOLLOW, .{ .UID = true, .GID = true, .MODE = true }, &st))) {
                 .SUCCESS => .{ .uid = st.uid, .gid = st.gid, .mode = st.mode & 0o7777 },
                 .NOENT => error.FileNotFound,
                 else => error.StatFailed,
             };
         }
         var st: std.c.Stat = undefined;
-        if (std.c.fstatat(dir, name, &st, 0) == 0) return .{ .uid = st.uid, .gid = st.gid, .mode = @intCast(st.mode & 0o7777) };
+        if (std.c.fstatat(dir, name, &st, std.c.AT.SYMLINK_NOFOLLOW) == 0) return .{ .uid = st.uid, .gid = st.gid, .mode = @intCast(st.mode & 0o7777) };
         return if (std.c.errno(-1) == .NOENT) error.FileNotFound else error.StatFailed;
     }
 
@@ -349,6 +470,92 @@ test "a rewrite through a symbolic link replaces the file it names, and the link
     try testing.expectError(error.Store, g.write("x\n", .{ .create = 0o600, .max = 0o600 }));
     const kept = try tmp.dir.statFile(testing.io, "etc/dangling", .{ .follow_symlinks = false });
     try testing.expectEqual(Io.File.Kind.sym_link, kept.kind);
+}
+
+test "a rewrite follows no symbolic link another user could have put there" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const saved = testing.log_level;
+    testing.log_level = .err;
+    defer testing.log_level = saved;
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    // Whatever the umask.
+    try tmp.dir.setPermissions(testing.io, .fromMode(0o755));
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "victim", .data = "keep\n" });
+    // A store directory others can write (as NAME's is to root): a link
+    // swapped in for the file is refused, and what it names is kept.
+    try tmp.dir.createDir(testing.io, "open", .default_dir);
+    try tmp.dir.setFilePermissions(testing.io, "open", .fromMode(0o777), .{});
+    try tmp.dir.symLink(testing.io, "../victim", "open/users", .{});
+    var f = try File.open(testing.allocator, testing.io, try tmpPath(&tmp, &buf, "open/users"), null);
+    defer f.close();
+    try testing.expectError(error.Store, f.write("x\n", .{ .create = 0o600, .max = 0o600 }));
+    // So is one on the way to it.
+    try tmp.dir.createDir(testing.io, "real", .default_dir);
+    try tmp.dir.symLink(testing.io, "../real", "open/dir", .{ .is_directory = true });
+    var g = try File.open(testing.allocator, testing.io, try tmpPath(&tmp, &buf, "open/dir/users"), null);
+    defer g.close();
+    try testing.expectError(error.Store, g.write("x\n", .{ .create = 0o600, .max = 0o600 }));
+    const kept = try readBack(&tmp, "victim");
+    defer testing.allocator.free(kept);
+    try testing.expectEqualStrings("keep\n", kept);
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(testing.io, "real/users", .{}));
+    // A file there is written, and no group or others may write it.
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "open/c", .data = "a\n" });
+    try tmp.dir.setFilePermissions(testing.io, "open/c", .fromMode(0o666), .{});
+    var h = try File.open(testing.allocator, testing.io, try tmpPath(&tmp, &buf, "open/c"), null);
+    defer h.close();
+    try h.write("b\n", .{ .create = 0o644, .max = 0o777 });
+    try testing.expectEqual(@as(std.posix.mode_t, 0o644), try modeOf(&tmp, "open/c"));
+    // `..` after a link leaves where the link leads, as the kernel does.
+    try tmp.dir.createDirPath(testing.io, "a/b");
+    try tmp.dir.symLink(testing.io, "a/b", "ab", .{ .is_directory = true });
+    var k = try File.open(testing.allocator, testing.io, try tmpPath(&tmp, &buf, "ab/../c"), null);
+    defer k.close();
+    try k.write("c\n", .{ .create = 0o644, .max = 0o777 });
+    const c = try readBack(&tmp, "a/c");
+    defer testing.allocator.free(c);
+    try testing.expectEqualStrings("c\n", c);
+}
+
+test "as root, a file in a directory another user owns goes to that user" {
+    if (std.c.geteuid() != 0) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    try tmp.dir.setPermissions(testing.io, .fromMode(0o755));
+    const nobody = 65534;
+    // NAME's store directory, as `serve --user NAME` needs it.
+    try tmp.dir.createDir(testing.io, "name", .default_dir);
+    var nd = try tmp.dir.openDir(testing.io, "name", .{});
+    try nd.setOwner(testing.io, nobody, nobody);
+    try nd.setPermissions(testing.io, .fromMode(0o700));
+    nd.close(testing.io);
+    // A new file, and one root owns (as NAME could swap in).
+    var f = try File.open(testing.allocator, testing.io, try tmpPath(&tmp, &buf, "name/users"), null);
+    defer f.close();
+    try f.write("hal:\n", .{ .create = 0o600, .max = 0o600 });
+    var o = try File.statOwner(tmp.dir.handle, "name/users");
+    try testing.expectEqual(@as(std.posix.uid_t, nobody), o.uid);
+    try testing.expectEqual(@as(std.posix.gid_t, nobody), o.gid);
+    try testing.expectEqual(@as(std.posix.mode_t, 0o600), o.mode);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "name/c", .data = "a\n" });
+    var g = try File.open(testing.allocator, testing.io, try tmpPath(&tmp, &buf, "name/c"), null);
+    defer g.close();
+    try g.write("b\n", .{ .create = 0o644, .max = 0o777 });
+    o = try File.statOwner(tmp.dir.handle, "name/c");
+    try testing.expectEqual(@as(std.posix.uid_t, nobody), o.uid);
+    // In root's own directory, a file keeps whatever owner it has.
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "kept", .data = "a\n" });
+    var kf = try tmp.dir.openFile(testing.io, "kept", .{});
+    try kf.setOwner(testing.io, nobody, nobody);
+    kf.close(testing.io);
+    var h = try File.open(testing.allocator, testing.io, try tmpPath(&tmp, &buf, "kept"), null);
+    defer h.close();
+    try h.write("b\n", .{ .create = 0o600, .max = 0o600 });
+    o = try File.statOwner(tmp.dir.handle, "kept");
+    try testing.expectEqual(@as(std.posix.uid_t, nobody), o.uid);
+    try testing.expectEqual(@as(std.posix.gid_t, nobody), o.gid);
 }
 
 test "reading a file in a missing directory creates nothing; writing creates it" {

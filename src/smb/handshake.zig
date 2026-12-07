@@ -457,11 +457,16 @@ fn shareTarget(c: *Conn, s: *const Session, name: []const u8) !union(enum) { ok:
         if (vfs.eqlFold(sh.name, name)) break sh;
     } else return .{ .refused = Status.bad_network_name };
     if (s.anonymous and !sh.guest_ok) return .{ .refused = Status.access_denied };
-    const path = try gpa.dupeSentinel(u8, sh.path, 0);
-    defer gpa.free(path);
-    const root = vfs.realpath(gpa, path) catch |e| {
-        c.srv.log(c.id, .tree, "share {s}: path {s} unavailable: {s}", .{ sh.name, sh.path, @errorName(e) });
-        return .{ .refused = Status.bad_network_name };
+    const root = vfs.shareRoot(gpa, sh.path) catch |e| switch (e) {
+        error.OutOfMemory => return e,
+        error.UntrustedLink => {
+            c.srv.log(c.id, .tree, "share {s}: path {s} unavailable: it goes through a symbolic link in a directory another user can write", .{ sh.name, sh.path });
+            return .{ .refused = Status.bad_network_name };
+        },
+        else => {
+            c.srv.log(c.id, .tree, "share {s}: path {s} unavailable: {s}", .{ sh.name, sh.path, @errorName(e) });
+            return .{ .refused = Status.bad_network_name };
+        },
     };
     const dev = dirDevice(root) orelse {
         gpa.free(root);
@@ -989,7 +994,7 @@ test "SESSION_SETUP: NTLMv2 through SPNEGO, keys, MICs, and the signed response"
     try testing.expectEqualSlices(u8, &crypto.kdf(&key, "SMBS2CCipherKey\x00", &preauth), &s.enc_key);
     // The activity row keeps the digest of the hash it signed in with, so a
     // password change can find it.
-    const row = t.srv.watch.items[0].row.session;
+    const row = t.srv.watch.values()[0].items[0].row.session;
     try testing.expectEqualSlices(u8, &t.srv.hashDigest(&t.host.users.items[0].nt), &row.digest);
 
     // A signed TREE_CONNECT on the new session succeeds; reauthentication
@@ -1393,7 +1398,7 @@ test "a session is refused if encryption became required since its logon began" 
     t.srv.cfg.encrypt = true;
     try testing.expectError(error.EncryptionRequired, t.srv.admitSession(t.conn.id, 7, "hal", @splat(0), false));
     try t.srv.admitSession(t.conn.id, 8, "hal", @splat(0), true);
-    try testing.expectEqual(@as(usize, 1), t.srv.watch.items.len);
+    try testing.expectEqual(@as(usize, 1), t.srv.watchRows());
 }
 
 test "fuzz: NEGOTIATE, SESSION_SETUP, and TREE_CONNECT" {

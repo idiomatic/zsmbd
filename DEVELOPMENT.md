@@ -34,49 +34,11 @@ accepted as a limit (noted where it applies, with why).
 From the 2026-12-07 code review and security audit of `4ad39a0`
 (covering `12a4687..4ad39a0`), in eight parts run one at a time. Each
 finding is marked Reproduced or Read (from code); the earlier findings
-were all fixed or accepted. Fix in this order: High, then Medium.
-
-#### High
-
-* **S1. Share root re-resolved at connect** (Reproduced, macOS):
-  `shareTarget` runs `realpath` on the configured path at every
-  TREE_CONNECT ([handshake.zig:462](src/smb/handshake.zig:462)), so
-  anyone who can write the directory holding a share's root (a nested
-  share, a share in a home directory) can swap the root for a symlink to
-  `/`, and the next connection serves it with the server's privileges.
-  Fix: canonicalize once when the share is added or loaded, and reach it
-  at TREE_CONNECT without following symlinks (or refuse when its
-  realpath changed); test a swapped root.
-* **S2. Root's store edits follow a swapped symlink** (Reproduced,
-  Alpine): an edit reads the file by name, then `File.write` resolves the
-  name again and replaces whatever it names now
-  ([textfile.zig:169](src/store/textfile.zig:169)), as root. With the
-  README's `--user` layout, NAME owns the store's directory and got
-  `/root/.bashrc` rewritten with a command on the 13th `zsmbd set`.
-  Fix: as root, act with the directory owner's file system identity
-  (`setfsuid`, or `seteuid` around the edit), or refuse links unless the
-  chain is root's and unwritable by others; pin the read file's device
-  and inode; test a swap between read and write.
-* **S3. Activity rows: quadratic teardown under the server lock**
-  (Reproduced in-process): every anonymous session and IPC$ tree adds a
-  row to one server-wide list (16,448 per connection), and `dropWatch`
-  removes them one `orderedRemove` at a time under `srv.lock`
-  ([server.zig:745](src/smb/server.zig:745)); 1.05 M rows made one
-  teardown hold the lock 33 s, freezing every client, and the sign-in
-  deadline tears down an attacker's connections one after another.
-  `activity` rescans the list per connection and session. Fix: keep rows
-  per connection (O(k) teardown), group `activity` in one pass, and cap
-  IPC$ trees per anonymous session; test the cost.
+were all fixed or accepted. S1–S4 and C1 are fixed, the High findings
+among them; fix the remaining Medium findings next.
 
 #### Medium
 
-* **S4. Socket chown by path** (Reproduced, Alpine): `serve --user`
-  chowns the control socket by name after binding it
-  ([serve.zig:132](src/serve.zig:132)); NAME can rename a hard link to a
-  root file over it and get that file (without
-  `fs.protected_hardlinks`; macOS untested). Fix: bind as NAME when NAME
-  can write the directory; chown only in a directory NAME can't write;
-  check `S_ISSOCK` after.
 * **S5. Hard links bring outside files in** (Read; link creation
   reproduced on macOS and Linux with `protected_hardlinks=0`): a
   local user's hard link is an ordinary in-share name; under a root
@@ -98,13 +60,6 @@ were all fixed or accepted. Fix in this order: High, then Medium.
   `merge-base --is-ancestor "$GITHUB_SHA" origin/main`
   ([ci.yml:228](.github/workflows/ci.yml:228)) resolves
   `refs/tags/origin/main` first. Fix: `refs/remotes/origin/main`.
-* **C1. Root creates a users file NAME can't read** (Reproduced,
-  Alpine): with `serve --user NAME` running and no users file, root's
-  first `user add` creates it `root:root 0600`
-  ([textfile.zig:186](src/store/textfile.zig:186)); every sign-in then
-  fails while the CLI exits 0 and `serve` replies `ok 0` (the README's
-  own setup). Fix: a file root creates gets its directory's owner, and
-  control hooks report store failures as `err`; interop test.
 * **C2. Package consumers can't build libsmbd** (Reproduced):
   [build.zig.zon:71](build.zig.zon:71)'s `.paths` omits
   [CaseFolding.txt](docs/specifications/CaseFolding.txt), which
@@ -215,6 +170,11 @@ were all fixed or accepted. Fix in this order: High, then Medium.
 * **C18. zsmbw ends with a trace when a tool can't start** (Read):
   `try` on `rsync`, `robocopy`, and others
   ([macos.zig:271](test/clients/macos.zig:271)); no FAIL line or summary.
+* **C19. The console doesn't show a change `serve` didn't apply**
+  (Read): the control socket now answers `err` when `serve` can't apply
+  a change, and the CLI warns, but the console only logs it
+  ([web/server.zig:461](src/web/server.zig:461)) and answers OK. Fix:
+  return the reason with the response and show it on the page.
 
 #### Clarity, Info, and Tests
 
@@ -237,8 +197,8 @@ were all fixed or accepted. Fix in this order: High, then Medium.
   write completes drops silently ([timed.zig:97](src/shared/timed.zig:97));
   zsmbw prints `EENOTSUP` ([macos.zig:48](test/clients/macos.zig:48))
   and small wording slips.
-* **Secrets, defense in depth:** the users-file rewrite buffer, activity
-  rows, `Server.init`'s stack frame, and zsmbw's password strings leave
+* **Secrets, defense in depth:** the users-file rewrite buffer,
+  `Server.init`'s stack frame, and zsmbw's password strings leave
   unwiped copies on growth; PowerShell script-block logging would record
   zsmbw's test password.
 * **Release:** provenance is attested before the version and CHANGELOG
@@ -252,7 +212,7 @@ were all fixed or accepted. Fix in this order: High, then Medium.
   passes without `serve` recycling; the C smoke test's counters aren't
   atomic and it reads 74 bytes, not the frame (its old `logged > 0`
   race is gone at HEAD: 1,100 native and 200 Rosetta-for-Linux runs
-  passed); nothing tests a root rewrite keeping another owner; Windows
+  passed); Windows
   `checkConnections` accepts one share's row; `as_user_ids` doesn't
   assert `CapPrm`.
 

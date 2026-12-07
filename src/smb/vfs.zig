@@ -18,6 +18,7 @@ const c = std.c;
 const Allocator = std.mem.Allocator;
 const proto = @import("proto.zig");
 const fold = @import("fold.zig");
+const trust = @import("../shared/trust.zig");
 const Status = proto.Status;
 
 const is_linux = builtin.os.tag == .linux;
@@ -119,6 +120,8 @@ pub const Info = struct {
     ino: u64,
     kind: Kind,
     mode: u32,
+    /// The owner's user ID.
+    uid: u32,
     nlink: u32,
     size: u64,
     alloc: u64,
@@ -182,6 +185,7 @@ fn fromStat(st: *const c.Stat) Info {
         .ino = @intCast(st.ino),
         .kind = kindOf(mode),
         .mode = mode,
+        .uid = @intCast(st.uid),
         .nlink = @intCast(st.nlink),
         .size = @intCast(@max(st.size, 0)),
         .alloc = @as(u64, @intCast(@max(st.blocks, 0))) * 512,
@@ -200,6 +204,7 @@ fn fromStatx(st: *const std.os.linux.Statx) Info {
         .ino = st.ino,
         .kind = kindOf(mode),
         .mode = mode,
+        .uid = st.uid,
         .nlink = st.nlink,
         .size = st.size,
         .alloc = st.blocks * 512,
@@ -482,12 +487,88 @@ pub fn setTimesPath(path: [:0]const u8, atime_nt: ?u64, mtime_nt: ?u64) Error!vo
     try call(c.utimensat, .{ e.dir, e.name, &t, @as(u32, c.AT.SYMLINK_NOFOLLOW) });
 }
 
-/// realpath(3) into an allocated string: for a share's configured path,
-/// which the administrator may give through symlinks; never a client's.
-pub fn realpath(gpa: Allocator, path: [:0]const u8) Error![:0]u8 {
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
-    const r = c.realpath(path.ptr, &buf) orelse return mapErrno(c.errno(@as(c_int, -1)));
-    return try gpa.dupeSentinel(u8, std.mem.sliceTo(r, 0), 0);
+pub const RootError = Error || error{
+    /// The path goes through a symlink another user could have put there.
+    UntrustedLink,
+};
+
+/// The physical path of a share's configured directory `path` (relative
+/// to the current directory, or absolute), resolved as realpath(3) does,
+/// but walked a component at a time from `/`, following a symlink only
+/// where root or the server's own user put it (shared/trust.zig): one in
+/// a directory another user can write is UntrustedLink, so a user who
+/// can write beside a share's root can't swap the root for a link to
+/// anywhere else. Never a client's path.
+pub fn shareRoot(gpa: Allocator, path: []const u8) RootError![:0]u8 {
+    if (path.len == 0) return error.NotFound;
+    const self: u32 = @intCast(c.geteuid());
+    var phys: std.ArrayList(u8) = .empty;
+    defer phys.deinit(gpa);
+    if (path[0] == '/') {
+        try phys.append(gpa, '/');
+    } else {
+        var cwd: [std.fs.max_path_bytes]u8 = undefined;
+        const r = c.getcwd(&cwd, cwd.len) orelse return error.Io;
+        try phys.appendSlice(gpa, std.mem.sliceTo(r, 0));
+    }
+    var todo = try gpa.dupe(u8, path);
+    defer gpa.free(todo);
+    var pos: usize = 0;
+    var dir = try openStrict(phys.items);
+    defer closeFd(dir);
+    var links: usize = 0;
+    var buf: [max_name + 1]u8 = undefined;
+    while (pos < todo.len) {
+        const left = todo[pos..];
+        const cut = std.mem.indexOfScalar(u8, left, '/');
+        const comp = if (cut) |k| left[0..k] else left;
+        const rest_at = if (cut) |k| pos + k + 1 else todo.len;
+        pos = rest_at;
+        if (comp.len == 0 or std.mem.eql(u8, comp, ".")) continue;
+        if (std.mem.eql(u8, comp, "..")) {
+            // `phys` is physical, so its parent is lexical.
+            const slash = std.mem.lastIndexOfScalar(u8, phys.items, '/').?;
+            phys.shrinkRetainingCapacity(@max(slash, 1));
+            const up = try openStrict(phys.items);
+            closeFd(dir);
+            dir = up;
+            continue;
+        }
+        const name = try nameZ(&buf, comp);
+        const i = try lstatAt(dir, name);
+        switch (i.kind) {
+            .dir => {
+                const next = try step(dir, name);
+                closeFd(dir);
+                dir = next;
+                if (phys.items.len > 1) try phys.append(gpa, '/');
+                try phys.appendSlice(gpa, comp);
+            },
+            .symlink => {
+                const d = try statFd(dir);
+                if (!trust.linksTrusted(d.uid, d.mode, self)) return error.UntrustedLink;
+                links += 1;
+                if (links > max_links) return error.AccessDenied;
+                var target: [std.fs.max_path_bytes]u8 = undefined;
+                const n: usize = @intCast(try sys(c.readlinkat, .{ dir, name, &target, target.len }));
+                if (n == 0 or n == target.len) return error.NotFound;
+                // The target, then what was left after the link.
+                const next = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ target[0..n], todo[rest_at..] });
+                gpa.free(todo);
+                todo = next;
+                pos = 0;
+                if (target[0] == '/') {
+                    phys.clearRetainingCapacity();
+                    try phys.append(gpa, '/');
+                    const top = try openStrict("/");
+                    closeFd(dir);
+                    dir = top;
+                }
+            },
+            .file, .other => return error.NotDir,
+        }
+    }
+    return gpa.dupeSentinel(u8, phys.items, 0);
 }
 
 // ---------------------------------------------------------------- directory listing
@@ -1499,6 +1580,53 @@ test "an entry resolved, then swapped, is reached through the descriptor resolve
     try std.testing.expectError(error.AccessDenied, openAt(r.dir, r.name, .read));
     try std.testing.expectError(error.Exists, createAt(r.dir, r.name, .read_write));
     try e.expectOutsideUntouched();
+}
+
+test "a share's root follows only symlinks root or the server put there" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var e: Escape = undefined;
+    try e.init();
+    defer e.deinit();
+    const dir = e.tmp.dir;
+    try dir.createDir(io, "share/d", .default_dir);
+    // Whatever the umask (002 makes it group-writable).
+    try chmodPath(e.base, 0o755);
+    // In a directory only this process's user can write: followed, and
+    // resolved physically (`..` after a link leaves its target).
+    try dir.symLink(io, "share/d", "mine", .{ .is_directory = true });
+    for ([_][]const u8{ "mine", "mine/", "./mine/../d", "share/./d/" }) |rel| {
+        const r = try shareRoot(gpa, try e.tmpPath(rel));
+        defer gpa.free(r);
+        const want = try gpa.dupe(u8, try e.tmpPath("share/d"));
+        defer gpa.free(want);
+        try std.testing.expectEqualStrings(want, r);
+    }
+    {
+        const r = try shareRoot(gpa, try e.tmpPath("mine/.."));
+        defer gpa.free(r);
+        try std.testing.expectEqualStrings(e.root, r);
+    }
+    // Swapped in where another user could write (a nested share's
+    // parent, mode 0777 here): refused, wherever it leads.
+    try dir.createDir(io, "open", .default_dir);
+    try chmodPath(try e.tmpPath("open"), 0o777);
+    try dir.symLink(io, e.out, "open/pub", .{ .is_directory = true });
+    try std.testing.expectError(error.UntrustedLink, shareRoot(gpa, try e.tmpPath("open/pub")));
+    try std.testing.expectError(error.UntrustedLink, shareRoot(gpa, try e.tmpPath("mine/../../open/pub/d")));
+    // A real directory there is still a share root.
+    try dir.createDir(io, "open/real", .default_dir);
+    {
+        const r = try shareRoot(gpa, try e.tmpPath("open/real"));
+        defer gpa.free(r);
+        try std.testing.expectEqualStrings(try e.tmpPath("open/real"), r);
+    }
+    // Not a directory, missing, or a loop.
+    try std.testing.expectError(error.NotDir, shareRoot(gpa, try e.tmpPath("out/f")));
+    try std.testing.expectError(error.NotFound, shareRoot(gpa, try e.tmpPath("nope")));
+    try dir.symLink(io, "loop", "loop", .{});
+    try std.testing.expectError(error.AccessDenied, shareRoot(gpa, try e.tmpPath("loop")));
+    try std.testing.expectError(error.NotFound, shareRoot(gpa, ""));
 }
 
 test "resolve follows symlinks that stay in the share, and only those" {

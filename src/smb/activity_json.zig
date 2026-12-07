@@ -160,7 +160,7 @@ test "a server's activity writes as it always did" {
     t.srv.watchTree(c.id, 7, 3, "data", "/srv/data", true);
     t.srv.watchTree(c.id, 7, 4, "pub", "/srv/pub", false);
     try t.srv.admitSession(c.id, 8, "", @splat(0), false);
-    for (t.srv.watch.items, 0..) |*w, i| w.since_ms = @intCast(10 + i);
+    for (t.srv.watch.getPtr(c.id).?.items, 0..) |*w, i| w.since_ms = @intCast(10 + i);
     t.srv.log(c.id, .auth, "hal logged on from {s}", .{"HAL9000\x01"});
     t.srv.log(0, .share, "caf\xc3\xa9", .{});
     t.srv.events[0].time_ms = 20;

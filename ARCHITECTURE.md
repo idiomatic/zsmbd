@@ -60,8 +60,8 @@ else `OPEN_MAX`, 10,240, which may lower a soft limit above it), since
 libsmbd's open limits follow the soft limit (section 7.6); it warns only if
 that fails. It binds the SMB port, failing if it can't (with a hint by
 error: `cli.listenHint`), and starts the control socket. With `--user
-NAME` ([runas.zig](src/runas.zig)), a root `serve` then gives the socket
-to NAME, becomes NAME through libc (`initgroups`, `setgid`, `setuid`,
+NAME` ([runas.zig](src/runas.zig)), a root `serve` makes the socket
+NAME's as it starts it (section 8's Control socket), then becomes NAME through libc (`initgroups`, `setgid`, `setuid`,
 which apply to every thread), verifies the change (real and effective
 IDs are NAME's, and `setuid(0)` fails), and checks that NAME can read
 each store file (else exit 1, naming it); a root `serve` without
@@ -311,13 +311,31 @@ rereads a changed file (settings follow section 2's reload rule). Writes go
 to a temporary file renamed over the old one
 ([textfile.zig](src/store/textfile.zig)):
 
-- A symlink is followed: the file it names is replaced and the link
-  stays; a link to a missing file is refused.
-- An existing file keeps its owner (when running as root, the only user
-  who can give a file away) and its mode, less any bit outside a maximum:
-  0600 for the users file (a hand-loosened mode is brought back, a tighter
-  one kept), none for the config file.
+- The path (from the current directory, if relative) is walked from `/`
+  a component at a time (`File.target`), opening directories without
+  following links, with `..` physical as in realpath(3). A symlink, on
+  the way or the file itself, is followed (the file it names is replaced
+  and the link stays) only where `trust.linksTrusted`
+  ([shared/trust.zig](src/shared/trust.zig)) allows: the directory
+  holding it belongs to root or the writer's effective user, and no group
+  or others can write it. A link anywhere else is refused ("cannot write
+  PATH: it goes through a symbolic link in DIR, which another user can
+  write"), so a user who can write the store's directory (NAME's, under
+  `serve --user NAME`) can't swap in a link and have root write
+  elsewhere; so is a link to a missing file, and a 41st link.
+- An existing file keeps its mode, less any bit outside a maximum: 0600
+  for the users file (a hand-loosened mode is brought back, a tighter one
+  kept), none for the config file. In a directory whose links aren't
+  trusted (neither root nor the writer owns it, or a group or others can
+  write it), group and others' write bits are cleared too.
 - A new file gets 0600 (users) or 0644 (config) exactly.
+- Owner, when running as root (the only user who can give a file away):
+  in a directory root owns that no group or others can write, an existing
+  file keeps its owner and group, and a new one is root's; in any other
+  directory the file, new or rewritten, gets the directory's owner and
+  group, since that owner could have swapped in any file there. So
+  root's CLI and console leave `serve --user NAME`'s files NAME's, and
+  readable by it. Other writers change no owner. Reads are unchanged.
 - Text-file I/O passes `error.Canceled` through, so a stopping task isn't
   held up as if a file had failed.
 
@@ -888,10 +906,22 @@ share must be 1 to 80 characters without `\ / : * ? " < > |` or control
 characters (else `STATUS_BAD_NETWORK_NAME`). `IPC$` is synthesized
 (`ipcTarget`); other shares are looked up in the host's list,
 by Unicode simple case folding, at each connect, so edits reach new connections without
-a restart (`shareTarget`). The share's path is resolved with `realpath` and
-must be a directory (else `STATUS_BAD_NETWORK_NAME`, logged), so a renamed
-or removed directory fails cleanly instead of serving the wrong place; that
-canonical root is what later path checks compare against. An anonymous
+a restart (`shareTarget`). The share's path is resolved by
+`vfs.shareRoot` and must be a directory (else `STATUS_BAD_NETWORK_NAME`,
+logged), so a renamed or removed directory fails cleanly instead of
+serving the wrong place; that canonical root is what later path checks
+compare against. `shareRoot` resolves as realpath(3) does, physically
+(`..` after a link leaves the link's target), but walks from `/` one
+component at a time and follows a symlink (at most 40) only where
+`trust.linksTrusted` ([shared/trust.zig](src/shared/trust.zig)) allows,
+with the server's effective user as its own: the directory holding the
+link belongs to root or that user, and no group or others can write it.
+Otherwise the share is unavailable, logged as "share NAME: path P
+unavailable: it goes through a symbolic link in a directory another user
+can write", since a user who can write beside a share's root (a nested
+share's parent, a home directory) could otherwise swap the root for a
+link to anywhere, which the next connection would serve with the
+server's privileges. An anonymous
 session reaches `IPC$`, and other shares only when `guest_ok` and neither
 its NEGOTIATE's rule nor the live setting requires signing (else
 `STATUS_ACCESS_DENIED`). A session holds at most 256
@@ -1076,7 +1106,8 @@ kernel never walks a path of more than one component and a local user who
 swaps a directory for a symlink can't send an operation outside the
 share. The same portable walk runs on Linux and macOS:
 
-- The root, an absolute canonical path, is opened by walking it from `/`
+- The root, an absolute canonical path (from `shareRoot`, section 7.5,
+  which followed only trusted links to reach it), is opened by walking it from `/`
   with nothing followed (`openStrict`). Each directory is opened only to
   walk through it, `openat(O_NOFOLLOW | O_DIRECTORY)` with `O_PATH` on
   Linux and `O_SEARCH` (`O_EXEC`) on macOS, which need only search
@@ -1338,7 +1369,13 @@ connections". A connection's
 sessions and trees belong to its own task, so the view reads the
 `Server.watch` rows, kept under the server lock: added in
 [handshake.zig](src/smb/handshake.zig) (logon, TREE_CONNECT) and removed
-by LOGOFF, TREE_DISCONNECT, and `removeConn`. `opens` counts handles in the
+by LOGOFF, TREE_DISCONNECT, and `removeConn`. The rows are kept per
+connection (a map from connection ID to its rows, in the order they
+came), so LOGOFF, TREE_DISCONNECT, and teardown look only at their
+connection's rows, and `activity` groups each connection's rows by
+session in one pass; however many rows other connections hold, the lock
+is held for the connection's own. Session rows hold digests, so a row's
+removal and a buffer's growth wipe the memory they leave. `opens` counts handles in the
 node table, and `peer` is the client's address.
 
 **Share changes and connected clients.** Each `Tree` copies the share's
@@ -1377,8 +1414,19 @@ for what only it knows.
   warn, and the CLI is silent.
 - **Who.** `serve` binds with umask 0177 and accepts only the same user or
   root, checked on every connection (`SO_PEERCRED` on Linux, `getpeereid`
-  elsewhere); a `serve --user NAME` binds as root and then chowns the
-  socket to NAME. Clients check the server's user first (`control.trusts`):
+  elsewhere). A `serve --user NAME` binds as root, in a directory NAME
+  may write, so it never changes an owner by path there
+  (`listenOwned`): it makes a private directory beside the socket
+  (`.zXXXX`, 4 random hex digits, mode 0700, checked after opening to be
+  root's with no group or other bits), binds `.zXXXX/s` in it, gives that
+  to NAME through the directory's descriptor (`fchownat`, not following
+  links), renames it to the socket's name (replacing whatever NAME put
+  there), and removes the directory. A chown by path could be sent to
+  another file by NAME renaming a hard link over the name. If a step
+  fails, `serve` runs without a socket and warns, as for other socket
+  failures. The private directory's path is at most 3 bytes longer than
+  the socket's (`.zXXXX/s` beside a very short name); the 100-byte limit
+  is checked on the socket's. Clients check the server's user first (`control.trusts`):
   every client trusts a `serve` running as itself or root, and a root
   client also one running as the socket file's owner, when the file is a
   socket and its directory and every one above it belong to root or that
@@ -1408,7 +1456,13 @@ for what only it knows.
   list sources   -> list 2, then config and users
   ```
 
-  `N` after `ok` counts connections dropped. A request names only what
+  `N` after `ok` counts connections dropped. A change `serve` couldn't
+  apply (its hooks fail: it can't read its files, the settings don't
+  parse, or memory ran out) is `err`, not `ok 0` (`control.applied`):
+  `err it can't read its files; its log says why`, `err out of memory`,
+  or the error's name. The CLI then warns "the change is saved, but the
+  running server didn't apply it: TEXT" (still exit 0: the file was
+  written), and the console logs "serve refused …". A request names only what
   changed, so it can make the server do no more than re-check. The hooks
   return `serve`'s `User` and `Share` records, serialized only on the
   socket as the lines `user list` and `share list` print

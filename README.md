@@ -29,7 +29,8 @@ tool, and four settings, all with working defaults.
 - Shares confined to their directory: `..` is rejected, and symlinks are
   followed only inside the share, and one swapped in on the host is
   refused, not followed; deleting or renaming one acts on the link, not
-  its target, as on Windows and in Samba.
+  its target, as on Windows and in Samba. A share's own path follows a
+  symlink only where root or the server's user put it.
 - State in two plain-text files you can edit, diff, and keep in version
   control, or in memory for a single run.
 - Admin web console and JSON API on localhost, signed in to with a link.
@@ -265,14 +266,18 @@ Limit: the console edits only its files, so it can't manage a part that
 A root `serve` without `--user` handles SMB requests, and users' file
 access, as root, and warns at start. Started as root, `serve --user NAME`
 raises its descriptor limit, binds the SMB port, makes the control socket
-and gives it to NAME, then takes NAME's groups, group, and user (checking
+and gives it to NAME (in a private directory of root's beside it, then
+moved into place, so NAME can't redirect the change of owner to another
+file), then takes NAME's groups, group, and user (checking
 that root can't be regained) before it handles any request, logging
 `zsmbd: running as NAME (user ID U, group ID G)`. Files clients create
 are NAME's.
 
-NAME must be able to read the `--config` and `--users` files: keep the
-users file owned by NAME, mode 0600 (`chown NAME users`; root's CLI keeps
-the owner and mode when it rewrites the file). Otherwise `serve` exits 1
+NAME must be able to read the `--config` and `--users` files: keep them
+in a directory NAME owns, as below. Root's CLI and console then give
+each file they create or rewrite there to NAME (the directory's owner),
+mode 0600 for the users file, and follow no symlink NAME could have put
+there (see [Storage](#storage)). Otherwise `serve` exits 1
 naming the file. NAME is a user name, not a number; an unknown user, or
 `--user` from anyone but root naming another user, exits 1, and naming
 yourself does nothing. `--user LOGIN:PASSWORD` (0.3's SMB login) exits 2:
@@ -352,7 +357,15 @@ connection), and `list users`, `list shares`, `list activity` (one line
 of JSON), and `list sources` (where `serve` keeps its settings and shares,
 and its users: a file's absolute path, `memory`, or `stdin`). It replies
 `ok N` (N connections dropped), `err TEXT`, or `list N` and then N lines;
-each read and write gives up after 2 s at both ends. `user list` and
+each read and write gives up after 2 s at both ends. A change `serve`
+couldn't apply (it can't read its files, say) gets `err`, and the CLI
+warns, still exiting 0 since the file was written; the console logs it:
+
+```
+zsmbd: warning: the change is saved, but
+the running server didn't apply it: it can't
+read its files; its log says why
+``` `user list` and
 `share list` use it, and the
 [web console](#web-console) uses all of it. With no server running, the
 CLI says nothing about it.
@@ -380,10 +393,16 @@ defaults.
 
 Every command takes the same flags. A file's directory is created only by
 its first write, so commands that only read create nothing. A rewrite
-keeps a symlink (the file it names is replaced; a link to a missing file
-is refused), the owner (when run as root), and the mode, but no looser
-than 0600 for the users file; new files get 0600 (users) or 0644
-(config). Hand edits apply without a restart
+keeps a symlink (the file it names is replaced), but only one in a
+directory root or the writer owns and no group or others can write; a
+link elsewhere, or to a missing file, is refused ("it goes through a
+symbolic link in DIR, which another user can write"). It keeps the mode,
+but no looser than 0600 for the users file, and in any other directory
+(one whose links it wouldn't follow), never writable by group or others; new files
+get 0600 (users) or 0644 (config). Run as root, a rewrite keeps the
+owner in root's own directory, and in a directory another user owns or
+can write, gives the file, new or rewritten, to the directory's owner
+and group. Hand edits apply without a restart
 (settings excepted) and are checked by the rules the CLI applies (names,
 absolute share paths, no control characters); a file that breaks one is
 reported as `FILE:LINE: rule`, and changes are refused until it's fixed.

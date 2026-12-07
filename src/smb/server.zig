@@ -174,6 +174,14 @@ const Watch = struct {
         conn: u64,
         session: struct { conn: u64, session: u64 },
         tree: struct { conn: u64, session: u64, tree: u32 },
+
+        fn connId(scope: Scope) u64 {
+            return switch (scope) {
+                .conn => |c| c,
+                .session => |s| s.conn,
+                .tree => |t| t.conn,
+            };
+        }
     };
 
     fn in(w: *const Watch, scope: Scope) bool {
@@ -198,6 +206,33 @@ const Watch = struct {
                 gpa.free(t.path);
             },
         }
+    }
+
+    /// One connection's rows. Session rows hold digests, so no buffer is
+    /// given back unwiped: growth (`append`) and removal (`Server.dropWatch`)
+    /// wipe what they leave.
+    const Rows = std.ArrayList(Watch);
+
+    /// Appends `w` to `rows`, moving them to a larger buffer, and wiping
+    /// the old one, when full.
+    fn append(rows: *Rows, gpa: Allocator, w: Watch) Allocator.Error!void {
+        if (rows.items.len == rows.capacity) {
+            const bigger = try gpa.alloc(Watch, @max(8, rows.capacity * 2));
+            @memcpy(bigger[0..rows.items.len], rows.items);
+            const old = rows.allocatedSlice();
+            std.crypto.secureZero(u8, std.mem.sliceAsBytes(old));
+            gpa.free(old);
+            rows.items = bigger[0..rows.items.len];
+            rows.capacity = bigger.len;
+        }
+        rows.appendAssumeCapacity(w);
+    }
+
+    /// Frees and wipes every row of `rows`, and its buffer.
+    fn freeRows(rows: *Rows, gpa: Allocator) void {
+        for (rows.items) |w| w.free(gpa);
+        std.crypto.secureZero(u8, std.mem.sliceAsBytes(rows.allocatedSlice()));
+        rows.deinit(gpa);
     }
 };
 
@@ -372,7 +407,13 @@ pub const Server = struct {
     events: [512]Event = undefined,
     event_head: usize = 0,
     event_count: usize = 0,
-    watch: std.ArrayList(Watch) = .empty,
+    /// The activity view's rows by connection ID, each connection's in the
+    /// order they came, so dropping or listing a connection's rows costs
+    /// only its own, however many other connections hold (`Watch.Rows`).
+    watch: std.AutoArrayHashMapUnmanaged(u64, Watch.Rows) = .empty,
+    /// Rows the activity view's upkeep has looked at, counted in tests
+    /// only, so they can check its cost.
+    watch_visits: usize = 0,
 
     stats: Stats = .{},
     next_id: std.atomic.Value(u64) = .init(1),
@@ -400,8 +441,7 @@ pub const Server = struct {
         srv.cfg.free(srv.gpa);
         srv.conns.deinit(srv.gpa);
         srv.nodes.deinit(srv.gpa);
-        for (srv.watch.items) |w| w.free(srv.gpa);
-        std.crypto.secureZero(u8, std.mem.sliceAsBytes(srv.watch.items));
+        for (srv.watch.values()) |*rows| Watch.freeRows(rows, srv.gpa);
         srv.watch.deinit(srv.gpa);
         srv.logon_slots.deinit(srv.gpa);
         std.crypto.secureZero(u8, &srv.digest_key);
@@ -521,8 +561,11 @@ pub const Server = struct {
         if (signing) for (srv.conns.items) |c| {
             if (c.signing_optional) try ids.append(gpa, c.id);
         };
-        if (encryption) for (srv.watch.items) |w| {
-            if (w.row == .session and std.mem.indexOfScalar(u64, ids.items, w.conn_id) == null) try ids.append(gpa, w.conn_id);
+        if (encryption) for (srv.watch.keys(), srv.watch.values()) |id, rows| {
+            for (rows.items) |w| if (w.row == .session) {
+                if (std.mem.indexOfScalar(u64, ids.items, id) == null) try ids.append(gpa, id);
+                break;
+            };
         };
         return ids.toOwnedSlice(gpa);
     }
@@ -549,7 +592,7 @@ pub const Server = struct {
         srv.lock();
         defer srv.unlock();
         if (srv.cfg.encrypt and !sealed) return error.EncryptionRequired;
-        try srv.watch.append(srv.gpa, w);
+        try srv.addRow(w);
     }
 
     /// Copy of the current configuration; caller frees with Config.free.
@@ -738,21 +781,60 @@ pub const Server = struct {
         const w: Watch = .{ .conn_id = conn_id, .session_id = session_id, .since_ms = srv.nowMs(), .row = row };
         srv.lock();
         defer srv.unlock();
-        srv.watch.append(srv.gpa, w) catch w.free(srv.gpa);
+        srv.addRow(w) catch w.free(srv.gpa);
     }
 
+    /// Adds `w` to its connection's rows; on failure the caller still owns
+    /// its strings. Caller holds the lock.
+    fn addRow(srv: *Server, w: Watch) Allocator.Error!void {
+        const gop = try srv.watch.getOrPut(srv.gpa, w.conn_id);
+        if (!gop.found_existing) gop.value_ptr.* = .empty;
+        Watch.append(gop.value_ptr, srv.gpa, w) catch |e| {
+            if (gop.value_ptr.items.len == 0) srv.dropRows(w.conn_id);
+            return e;
+        };
+    }
+
+    /// Frees and forgets connection `conn_id`'s rows. Caller holds the lock.
+    fn dropRows(srv: *Server, conn_id: u64) void {
+        var kv = srv.watch.fetchSwapRemove(conn_id) orelse return;
+        srv.visit(kv.value.items.len);
+        Watch.freeRows(&kv.value, srv.gpa);
+    }
+
+    /// Rows held, of every connection; for tests.
+    pub fn watchRows(srv: *Server) usize {
+        var n: usize = 0;
+        for (srv.watch.values()) |rows| n += rows.items.len;
+        return n;
+    }
+
+    /// Counts `n` rows looked at, in tests (`watch_visits`).
+    fn visit(srv: *Server, n: usize) void {
+        if (@import("builtin").is_test) srv.watch_visits += n;
+    }
+
+    /// Removes the rows in `scope`, looking only at its connection's.
     /// Caller holds the lock.
     fn dropWatch(srv: *Server, scope: Watch.Scope) void {
-        var i: usize = 0;
-        while (i < srv.watch.items.len) {
-            const w = srv.watch.items[i];
+        const conn_id = scope.connId();
+        if (scope == .conn) return srv.dropRows(conn_id);
+        const rows = srv.watch.getPtr(conn_id) orelse return;
+        // Keep the rows outside `scope` in order, in one pass.
+        var kept: usize = 0;
+        for (rows.items) |w| {
+            srv.visit(1);
             if (w.in(scope)) {
                 w.free(srv.gpa);
-                _ = srv.watch.orderedRemove(i);
-                // The slot the rows moved out of keeps no digest.
-                std.crypto.secureZero(u8, std.mem.asBytes(&srv.watch.items.ptr[srv.watch.items.len]));
-            } else i += 1;
+            } else {
+                rows.items[kept] = w;
+                kept += 1;
+            }
         }
+        // The slots the rows moved out of keep no digest.
+        std.crypto.secureZero(u8, std.mem.sliceAsBytes(rows.items[kept..]));
+        rows.items.len = kept;
+        if (kept == 0) srv.dropRows(conn_id);
     }
 
     /// Bytes of session and tree rows `activity` keeps at most, as
@@ -778,22 +860,47 @@ pub const Server = struct {
             gop.value_ptr.* = if (gop.found_existing) gop.value_ptr.* + 1 else 1;
         };
 
+        // Each connection's rows grouped by session, in one pass over them:
+        // `groups` holds a session row's index and its trees' (scratch,
+        // reused per connection).
+        var scratch: std.heap.ArenaAllocator = .init(gpa);
+        defer scratch.deinit();
+        const Group = struct { row: usize, trees: std.ArrayList(usize) };
+
         var room: usize = max_activity_rows;
         var truncated = false;
         const conns = try a.alloc(Activity.Connection, srv.conns.items.len);
         for (srv.conns.items, conns) |c, *out| {
+            _ = scratch.reset(.retain_capacity);
+            const sa = scratch.allocator();
+            const rows: []const Watch = if (srv.watch.get(c.id)) |r| r.items else &.{};
+            var groups: std.ArrayList(Group) = .empty;
+            var group_of: std.AutoHashMapUnmanaged(u64, usize) = .empty;
+            for (rows, 0..) |r, i| if (r.row == .session) {
+                srv.visit(1);
+                const gop = try group_of.getOrPut(sa, r.session_id);
+                if (gop.found_existing) continue;
+                gop.value_ptr.* = groups.items.len;
+                try groups.append(sa, .{ .row = i, .trees = .empty });
+            };
+            for (rows, 0..) |r, i| if (r.row == .tree) {
+                srv.visit(1);
+                const k = group_of.get(r.session_id) orelse continue;
+                try groups.items[k].trees.append(sa, i);
+            };
+
             var sessions: std.ArrayList(Activity.Session) = .empty;
             var sessions_omitted: u32 = 0;
-            for (srv.watch.items) |s| {
-                if (s.conn_id != c.id or s.row != .session) continue;
+            for (groups.items) |g| {
+                const s = rows[g.row];
                 if (!takeRoom(&room, activity_json.session_row_bytes + activity_json.textBytes(s.row.session.user))) {
                     sessions_omitted += 1;
                     continue;
                 }
                 var trees: std.ArrayList(Activity.Tree) = .empty;
                 var trees_omitted: u32 = 0;
-                for (srv.watch.items) |r| {
-                    if (r.conn_id != c.id or r.session_id != s.session_id or r.row != .tree) continue;
+                for (g.trees.items) |i| {
+                    const r = rows[i];
                     const t = r.row.tree;
                     if (!takeRoom(&room, activity_json.tree_row_bytes + activity_json.textBytes(t.share))) {
                         trees_omitted += 1;
@@ -875,31 +982,36 @@ pub const Server = struct {
         defer srv.unlock();
         var ids: std.ArrayList(u64) = .empty;
         errdefer ids.deinit(gpa);
-        for (srv.watch.items) |w| {
-            if (w.row != .tree) continue;
-            const t = w.row.tree;
-            if (!std.ascii.eqlIgnoreCase(t.share, share)) continue;
-            const stale = if (cur) |c|
-                (!t.read_only and c.read_only) or !std.mem.eql(u8, t.path, c.path) or
-                    (!c.guest_ok and srv.sessionIsAnonymous(w.conn_id, w.session_id)) or
-                    (relax == .writable and t.read_only and !c.read_only)
-            else
-                true;
-            if (stale and std.mem.indexOfScalar(u64, ids.items, w.conn_id) == null) try ids.append(gpa, w.conn_id);
+        // A connection's anonymous sessions, gathered once per connection.
+        var anonymous: std.ArrayList(u64) = .empty;
+        defer anonymous.deinit(gpa);
+        for (srv.watch.keys(), srv.watch.values()) |id, rows| {
+            anonymous.clearRetainingCapacity();
+            for (rows.items) |s| if (s.anonymous()) try anonymous.append(gpa, s.session_id);
+            for (rows.items) |w| {
+                if (w.row != .tree) continue;
+                const t = w.row.tree;
+                if (!std.ascii.eqlIgnoreCase(t.share, share)) continue;
+                const stale = if (cur) |c|
+                    (!t.read_only and c.read_only) or !std.mem.eql(u8, t.path, c.path) or
+                        (!c.guest_ok and std.mem.indexOfScalar(u64, anonymous.items, w.session_id) != null) or
+                        (relax == .writable and t.read_only and !c.read_only)
+                else
+                    true;
+                if (stale) {
+                    try ids.append(gpa, id);
+                    break;
+                }
+            }
         }
         // A refused anonymous session has no tree, so it is found by name.
-        if (relax == .guests) if (cur) |c| if (c.guest_ok) for (srv.watch.items) |s| {
-            if (s.anonymous() and std.mem.indexOfScalar(u64, ids.items, s.conn_id) == null) try ids.append(gpa, s.conn_id);
+        if (relax == .guests) if (cur) |c| if (c.guest_ok) for (srv.watch.keys(), srv.watch.values()) |id, rows| {
+            for (rows.items) |s| if (s.anonymous()) {
+                if (std.mem.indexOfScalar(u64, ids.items, id) == null) try ids.append(gpa, id);
+                break;
+            };
         };
         return ids.toOwnedSlice(gpa);
-    }
-
-    /// Caller holds the lock.
-    fn sessionIsAnonymous(srv: *Server, conn_id: u64, session_id: u64) bool {
-        for (srv.watch.items) |s| {
-            if (s.row == .session and s.conn_id == conn_id and s.session_id == session_id) return s.anonymous();
-        }
-        return false;
     }
 
     /// Call after the host changed (or deleted) share `name`: drops the
@@ -929,11 +1041,12 @@ pub const Server = struct {
         defer srv.unlock();
         var ids: std.ArrayList(u64) = .empty;
         errdefer ids.deinit(gpa);
-        for (srv.watch.items) |w| {
+        for (srv.watch.keys(), srv.watch.values()) |id, rows| for (rows.items) |w| {
             if (w.row != .session or w.anonymous() or !std.ascii.eqlIgnoreCase(w.row.session.user, name)) continue;
             if (digest) |d| if (std.crypto.timing_safe.eql([32]u8, d, w.row.session.digest)) continue;
-            if (std.mem.indexOfScalar(u64, ids.items, w.conn_id) == null) try ids.append(gpa, w.conn_id);
-        }
+            try ids.append(gpa, id);
+            break;
+        };
         return ids.toOwnedSlice(gpa);
     }
 
@@ -1191,9 +1304,9 @@ test "the activity view lists connections, sessions, trees, and events" {
     // Trees, sessions, and finally the connection drop their rows.
     t.srv.unwatchTree(c.id, 7, 3);
     t.srv.unwatchSession(c.id, 8);
-    try testing.expectEqual(@as(usize, 1), t.srv.watch.items.len);
+    try testing.expectEqual(@as(usize, 1), t.srv.watchRows());
     t.srv.removeConn(c);
-    try testing.expectEqual(@as(usize, 0), t.srv.watch.items.len);
+    try testing.expectEqual(@as(usize, 0), t.srv.watchRows());
     try testing.expectEqualStrings("hal", sessions[0].user);
     try testing.expectEqualStrings("data", tree.share);
 }
@@ -1359,6 +1472,41 @@ test "a host's failed logons are answered one per delay" {
     try testing.expectEqual(ms(500), srv.logonWait(art, later));
     try testing.expectEqual(@as(usize, 1), srv.logon_slots.items.len);
     try testing.expectEqual(ms(500), srv.logonWait(null, later));
+}
+
+test "a connection's rows cost only the connection, however many others have" {
+    var t: conn_mod.TestConn = undefined;
+    try t.init();
+    defer t.deinit();
+    const srv = &t.srv;
+    const c = t.conn;
+    try srv.conns.append(testing.allocator, c);
+    // 200 connections (the test connection, 1, among them), each with 2
+    // sessions of 20 trees: 8,400 rows, 42 a connection.
+    for (1..201) |conn| for (1..3) |s| {
+        try srv.admitSession(conn, s, "", @splat(0), false);
+        for (1..21) |tree| srv.watchTree(conn, s, @intCast(tree), "IPC$", "", false);
+    };
+    const own = 42;
+    // The activity view looks at each row once, or so.
+    srv.watch_visits = 0;
+    var a = try srv.activity(testing.allocator);
+    defer a.deinit();
+    try testing.expectEqual(@as(usize, 2), a.connections[0].sessions.len);
+    try testing.expectEqual(@as(usize, 20), a.connections[0].sessions[1].trees.len);
+    try testing.expect(srv.watch_visits <= 2 * own);
+    // Dropping a tree, a session, and a connection looks at its rows only.
+    srv.watch_visits = 0;
+    srv.unwatchTree(100, 1, 5);
+    srv.unwatchSession(100, 2);
+    srv.lock();
+    srv.dropWatch(.{ .conn = 100 });
+    srv.unlock();
+    try testing.expect(srv.watch_visits <= 3 * own);
+    srv.watch_visits = 0;
+    srv.removeConn(c);
+    try testing.expect(srv.watch_visits <= own);
+    try testing.expectEqual(@as(usize, 198 * own), srv.watchRows());
 }
 
 test "the activity view stays bounded however many trees clients open" {
