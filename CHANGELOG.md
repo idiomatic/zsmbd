@@ -35,6 +35,7 @@ the version lives in [build.zig.zon](build.zig.zon), and each release is tagged 
 - `serve --web`, `zsmbd web start` and `web stop`, and the control socket's `web start`, `web stop`, and `msg` replies: run `zsmbd web` instead.
 
 ### Fixed
+- On macOS, a file named in another Unicode normalization (or case) is tracked under its one stored name, so renaming a directory through one spelling sees opens made through another, and a pending delete removes only the file it was asked for.
 - Run as root, the server refuses to open a file with more than one hard link, which a local user could have linked into a share from elsewhere on its volume; `serve --user` serves such files.
 - libsmbd builds when fetched as a Zig package: its Unicode case-folding table, which the package left out, now sits beside the code that embeds it (`src/smb/CaseFolding.txt`), and CI builds a host against the fetched package.
 - The release job's check that a tag is on `main` names the branch in full, so a tag can't stand in for it.

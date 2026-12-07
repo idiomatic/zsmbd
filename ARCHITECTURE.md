@@ -1121,6 +1121,16 @@ share. The same portable walk runs on Linux and macOS:
   case (`fpathconf`'s `_PC_CASE_SENSITIVE`, `vfs.foldsCase`), the miss
   covered every spelling and the directory isn't listed; Linux casefold
   directories are still listed.
+- On macOS, each component found is renamed, in the path being built, to
+  the name stored on disk (`storedName`: `getattrlistat` with
+  `ATTR_CMN_NAME`), since APFS and HFS+ find a name in either Unicode
+  normalization and, by default, any case: a file reached by any spelling
+  then has one host path, and checks comparing paths (an open beneath a
+  directory being renamed, a pending delete's name, `Moves`) see every
+  open of it. One more system call per component; `shareRoot` does the
+  same. **Limit:** a Linux casefolding directory (`chattr +F`) finds
+  another case without saying how the name is stored, so the client's
+  spelling stays there.
 - A symbolic link is read by zsmbd (`readlinkat`), its target worked out
   lexically against the link's physical directory (`linkTarget`), and
   followed only if that stays under the share root, by walking again

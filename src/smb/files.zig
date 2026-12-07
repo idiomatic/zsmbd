@@ -2560,6 +2560,29 @@ test "on a case-insensitive file system, a rename moves every spelling's handles
     try testing.expect(!f.exists("BAR"));
 }
 
+test "a name's other Unicode spelling reaches the same opens, pending deletes included" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const io = testing.io;
+    const nfc = "caf\u{e9}";
+    const nfd = "cafe\u{301}";
+    try f.tmp.dir.createDir(io, nfc, .default_dir);
+    try f.tmp.dir.writeFile(io, .{ .sub_path = nfc ++ "/f", .data = "original" });
+    // Only a volume that finds either spelling (macOS) has the problem.
+    const child = try f.create(nfd ++ "\\f", Access.read_data | Access.delete, share_all, Disposition.open, CreateOptions.delete_on_close);
+    if (child.status == Status.object_path_not_found) return error.SkipZigTest;
+    try testing.expectEqual(Status.success, child.status);
+    // The directory, named the other way, still has an open beneath it.
+    const dir = try f.create(nfc, Access.delete | Access.read_attributes, share_all, Disposition.open, 0);
+    try testing.expectEqual(Status.success, dir.status);
+    try testing.expectEqual(Status.access_denied, try f.rename(dir.fid, "moved", false));
+    try testing.expectEqual(Status.success, try f.close(dir.fid));
+    // The pending delete removes the file it was asked for.
+    try testing.expectEqual(Status.success, try f.close(child.fid));
+    try testing.expect(!f.exists(nfc ++ "/f"));
+}
+
 test "run as root, a file with another hard link is refused before anything acts on it" {
     var f: Fixture = undefined;
     try f.init();

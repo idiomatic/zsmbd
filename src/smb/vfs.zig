@@ -27,6 +27,7 @@ const is_darwin = builtin.os.tag.isDarwin();
 extern "c" fn close(fd: c_int) c_int;
 extern "c" fn fsync(fd: c_int) c_int;
 extern "c" fn fpathconf(fd: c_int, name: c_int) c_long;
+extern "c" fn getattrlistat(fd: c_int, path: [*:0]const u8, attrs: *const AttrList, buf: *anyopaque, size: usize, options: c_ulong) c_int;
 extern "c" fn renameatx_np(fromfd: c_int, from: [*:0]const u8, tofd: c_int, to: [*:0]const u8, flags: c_uint) c_int;
 
 pub const Fd = c_int;
@@ -534,15 +535,16 @@ pub fn shareRoot(gpa: Allocator, path: []const u8) RootError![:0]u8 {
             dir = up;
             continue;
         }
-        const name = try nameZ(&buf, comp);
+        var name = try nameZ(&buf, comp);
         const i = try lstatAt(dir, name);
+        name = storedName(dir, name, &buf);
         switch (i.kind) {
             .dir => {
                 const next = try step(dir, name);
                 closeFd(dir);
                 dir = next;
                 if (phys.items.len > 1) try phys.append(gpa, '/');
-                try phys.appendSlice(gpa, comp);
+                try phys.appendSlice(gpa, name);
             },
             .symlink => {
                 const d = try statFd(dir);
@@ -848,6 +850,45 @@ fn findCaseless(gpa: Allocator, dirfd: Fd, name: []const u8) Error!?[]u8 {
     return null;
 }
 
+/// getattrlist(2)'s request: which attributes, by group.
+const AttrList = extern struct {
+    bitmapcount: u16 = 5,
+    reserved: u16 = 0,
+    commonattr: u32 = 0,
+    volattr: u32 = 0,
+    dirattr: u32 = 0,
+    fileattr: u32 = 0,
+    forkattr: u32 = 0,
+};
+
+/// The name existing entry `name` in `dirfd` has on disk, in `buf` (which
+/// `name` may point into). macOS volumes find a name in either Unicode
+/// normalization (APFS, HFS+), and by default in any case, so a host path
+/// built from clients' spellings could name one file many ways, which
+/// checks comparing paths (an open beneath a directory being renamed, a
+/// pending delete's name) would miss; built from the names stored, each
+/// file has one. Elsewhere, or when the volume can't say, `name`.
+fn storedName(dirfd: Fd, name: [:0]const u8, buf: *[max_name + 1]u8) [:0]const u8 {
+    if (!is_darwin) return name;
+    const ATTR_CMN_NAME = 0x1;
+    const FSOPT_NOFOLLOW = 0x1;
+    // A length, an attrreference_t (offset from itself, and the length
+    // with its NUL), then the name.
+    var out: [12 + max_name + 1]u8 align(4) = undefined;
+    const req: AttrList = .{ .commonattr = ATTR_CMN_NAME };
+    _ = sys(getattrlistat, .{ dirfd, name.ptr, &req, &out, out.len, FSOPT_NOFOLLOW }) catch return name;
+    const off = std.mem.readInt(i32, out[4..8], .little);
+    const len = std.mem.readInt(u32, out[8..12], .little);
+    if (off < 0 or len < 1 or len - 1 > max_name) return name;
+    const start = 4 + @as(usize, @intCast(off));
+    if (start + len > out.len) return name;
+    const stored = out[start..][0 .. len - 1];
+    if (stored.len == 0 or std.mem.indexOfAny(u8, stored, "/\x00") != null) return name;
+    @memcpy(buf[0..stored.len], stored);
+    buf[stored.len] = 0;
+    return buf[0..stored.len :0];
+}
+
 /// Whether the volume holding `dirfd` is known to match names regardless
 /// of case, so a lookup that missed missed every spelling (its folding,
 /// with Unicode normalization, is wider than `eqlFold`'s). Only macOS
@@ -997,6 +1038,7 @@ const Walk = struct {
                 error.NotDir => return w.missing(),
                 else => |x| return x,
             };
+            if (info != null) name = storedName(w.dir, name, &buf);
             if (info == null) if (try findCaseless(w.gpa, w.dir, comp)) |real| {
                 defer w.gpa.free(real);
                 name = try nameZ(&buf, real);
@@ -1367,6 +1409,38 @@ test "a name in another case, Unicode too, resolves to the file" {
     const r = try resolve(gpa, root, "\u{e9}T\u{e9}.TXT");
     defer r.deinit(gpa);
     try std.testing.expect(r.info != null);
+}
+
+test "a path is built from the names on disk, however a client spells them" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const nfc = "caf\u{e9}";
+    const nfd = "cafe\u{301}";
+    try tmp.dir.createDir(io, nfc, .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = nfc ++ "/F.txt", .data = "hal" });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(io, &buf)];
+    // Wherever the volume finds the other spelling (macOS), the path is
+    // the stored one's; elsewhere it isn't found by it at all.
+    const r = resolve(gpa, root, nfd ++ "/F.txt") catch |e| switch (e) {
+        error.PathNotFound => return error.SkipZigTest,
+        else => return e,
+    };
+    defer r.deinit(gpa);
+    try std.testing.expect(std.mem.endsWith(u8, r.path, "/" ++ nfc ++ "/F.txt"));
+    try std.testing.expectEqualStrings("F.txt", r.name);
+    // And as a share's root.
+    var rbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const sr = try shareRoot(gpa, try std.fmt.bufPrint(&rbuf, "{s}/{s}", .{ root, nfd }));
+    defer gpa.free(sr);
+    try std.testing.expect(std.mem.endsWith(u8, sr, "/" ++ nfc));
+    // In another case, where the volume ignores case (macOS by default).
+    if (resolve(gpa, root, nfc ++ "/f.TXT")) |other| {
+        defer other.deinit(gpa);
+        try std.testing.expectEqualStrings("F.txt", other.name);
+    } else |_| {}
 }
 
 test "sys retries a call a signal interrupted" {

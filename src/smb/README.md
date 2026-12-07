@@ -198,6 +198,10 @@ baseline `x86_64`, are for them.
 - **Limit:** an absolute link target must spell the share root as its
   canonical path (`/tmp/…` for a share under `/private/tmp` is refused),
   since targets are checked lexically.
+- **One path per file on macOS:** host paths are built from the names
+  stored on disk, since macOS volumes find a name in either Unicode
+  normalization (and, by default, any case), so every spelling of a name
+  reaches the same opens and locks.
 - **Case:** a name not found as given is matched by Unicode simple case
   folding ([CaseFolding.txt](CaseFolding.txt)),
   and `?` matches one code point. **Limit:** NTFS upper-cases each UTF-16

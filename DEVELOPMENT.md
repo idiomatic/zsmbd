@@ -34,19 +34,8 @@ accepted as a limit (noted where it applies, with why).
 From the 2026-12-07 code review and security audit of `4ad39a0`
 (covering `12a4687..4ad39a0`), in eight parts run one at a time. Each
 finding is marked Reproduced or Read (from code); the earlier findings
-were all fixed or accepted. S1–S5, S7, C1, C2, and C14 are fixed, the High
-findings among them; S6 is the last Medium finding.
-
-#### Medium
-
-* **S6. NFC and NFD spellings defeat path checks on APFS**
-  (Reproduced): host paths keep the client's spelling, and
-  `underFold`/`eqlFold` ([vfs.zig:790](src/smb/vfs.zig:790)) compare
-  case only, so a directory with open children can be renamed through
-  the other spelling, and a later delete-on-close removes a different
-  file another connection holds open without delete sharing. Inside the
-  share. Fix: build `Walk.phys` from on-disk names, or match open
-  children by device and inode; zsmbt test.
+were all fixed or accepted. S1–S7, C1, C2, and C14 are fixed: every High and Medium
+finding.
 
 #### Low
 
@@ -155,8 +144,7 @@ findings among them; S6 is the last Medium finding.
 
 #### Clarity, Info, and Tests
 
-* **Spec and docs:** on case-insensitive macOS volumes the volume's own
-  matching applies, not simple folding (AGENTS.md Confinement); a
+* **Spec and docs:** a
   `--user` socket reports uid 0, so root trusts it as root, not by the
   directory chain ([control.zig:447](src/control/control.zig:447);
   README, SECURITY.md row 13); [smbd.h](include/smbd.h) doesn't say
