@@ -535,8 +535,10 @@ pub const RootError = Error || error{
 /// where root or the server's own user put it (shared/trust.zig): one in
 /// a directory another user can write is UntrustedLink, so a user who
 /// can write beside a share's root can't swap the root for a link to
-/// anywhere else. Never a client's path.
-pub fn shareRoot(gpa: Allocator, path: []const u8) RootError![:0]u8 {
+/// anywhere else. So is one at or beneath any of `shares` (other shares'
+/// physical roots), where those shares' clients can move a link even into
+/// a directory root owns. Never a client's path.
+pub fn shareRoot(gpa: Allocator, path: []const u8, shares: []const []const u8) RootError![:0]u8 {
     if (path.len == 0) return error.NotFound;
     const self: u32 = @intCast(c.geteuid());
     var phys: std.ArrayList(u8) = .empty;
@@ -585,6 +587,8 @@ pub fn shareRoot(gpa: Allocator, path: []const u8) RootError![:0]u8 {
             .symlink => {
                 const d = try statFd(dir);
                 if (!trust.linksTrusted(d.uid, d.mode, self)) return error.UntrustedLink;
+                // A share's clients can move a link there.
+                for (shares) |other| if (underRoot(other, phys.items)) return error.UntrustedLink;
                 links += 1;
                 if (links > max_links) return error.AccessDenied;
                 var target: [std.fs.max_path_bytes]u8 = undefined;
@@ -1527,7 +1531,7 @@ test "a path is built from the names on disk, however a client spells them" {
     try std.testing.expectEqualStrings("F.txt", r.name);
     // And as a share's root.
     var rbuf: [std.fs.max_path_bytes]u8 = undefined;
-    const sr = try shareRoot(gpa, try std.fmt.bufPrint(&rbuf, "{s}/{s}", .{ root, nfd }));
+    const sr = try shareRoot(gpa, try std.fmt.bufPrint(&rbuf, "{s}/{s}", .{ root, nfd }), &.{});
     defer gpa.free(sr);
     try std.testing.expect(std.mem.endsWith(u8, sr, "/" ++ nfc));
     // In another case, where the volume ignores case (macOS by default).
@@ -1794,14 +1798,14 @@ test "a share's root follows only symlinks root or the server put there" {
     // resolved physically (`..` after a link leaves its target).
     try dir.symLink(io, "share/d", "mine", .{ .is_directory = true });
     for ([_][]const u8{ "mine", "mine/", "./mine/../d", "share/./d/" }) |rel| {
-        const r = try shareRoot(gpa, try e.tmpPath(rel));
+        const r = try shareRoot(gpa, try e.tmpPath(rel), &.{});
         defer gpa.free(r);
         const want = try gpa.dupe(u8, try e.tmpPath("share/d"));
         defer gpa.free(want);
         try std.testing.expectEqualStrings(want, r);
     }
     {
-        const r = try shareRoot(gpa, try e.tmpPath("mine/.."));
+        const r = try shareRoot(gpa, try e.tmpPath("mine/.."), &.{});
         defer gpa.free(r);
         try std.testing.expectEqualStrings(e.root, r);
     }
@@ -1810,21 +1814,21 @@ test "a share's root follows only symlinks root or the server put there" {
     try dir.createDir(io, "open", .default_dir);
     try chmodPath(try e.tmpPath("open"), 0o777);
     try dir.symLink(io, e.out, "open/pub", .{ .is_directory = true });
-    try std.testing.expectError(error.UntrustedLink, shareRoot(gpa, try e.tmpPath("open/pub")));
-    try std.testing.expectError(error.UntrustedLink, shareRoot(gpa, try e.tmpPath("mine/../../open/pub/d")));
+    try std.testing.expectError(error.UntrustedLink, shareRoot(gpa, try e.tmpPath("open/pub"), &.{}));
+    try std.testing.expectError(error.UntrustedLink, shareRoot(gpa, try e.tmpPath("mine/../../open/pub/d"), &.{}));
     // A real directory there is still a share root.
     try dir.createDir(io, "open/real", .default_dir);
     {
-        const r = try shareRoot(gpa, try e.tmpPath("open/real"));
+        const r = try shareRoot(gpa, try e.tmpPath("open/real"), &.{});
         defer gpa.free(r);
         try std.testing.expectEqualStrings(try e.tmpPath("open/real"), r);
     }
     // Not a directory, missing, or a loop.
-    try std.testing.expectError(error.NotDir, shareRoot(gpa, try e.tmpPath("out/f")));
-    try std.testing.expectError(error.NotFound, shareRoot(gpa, try e.tmpPath("nope")));
+    try std.testing.expectError(error.NotDir, shareRoot(gpa, try e.tmpPath("out/f"), &.{}));
+    try std.testing.expectError(error.NotFound, shareRoot(gpa, try e.tmpPath("nope"), &.{}));
     try dir.symLink(io, "loop", "loop", .{});
-    try std.testing.expectError(error.AccessDenied, shareRoot(gpa, try e.tmpPath("loop")));
-    try std.testing.expectError(error.NotFound, shareRoot(gpa, ""));
+    try std.testing.expectError(error.AccessDenied, shareRoot(gpa, try e.tmpPath("loop"), &.{}));
+    try std.testing.expectError(error.NotFound, shareRoot(gpa, "", &.{}));
 }
 
 test "a target's .. after a symlinked name is taken physically, as the kernel does" {

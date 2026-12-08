@@ -495,10 +495,31 @@ fn shareTarget(c: *Conn, s: *const Session, name: []const u8) !union(enum) { ok:
     defer host_mod.freeShares(gpa, shares);
     const sh = host_mod.findShare(shares, name) orelse return .{ .refused = Status.bad_network_name };
     if (s.anonymous and !sh.guest_ok) return .{ .refused = Status.access_denied };
-    const root = vfs.shareRoot(gpa, sh.path) catch |e| switch (e) {
+    // The other shares' roots, where a client may have moved a link.
+    var others: std.ArrayList([:0]u8) = .empty;
+    defer {
+        for (others.items) |o| gpa.free(o);
+        others.deinit(gpa);
+    }
+    for (shares) |o| {
+        if (std.mem.eql(u8, o.name, sh.name)) continue;
+        const r = vfs.shareRoot(gpa, o.path, &.{}) catch |e| switch (e) {
+            error.OutOfMemory => return e,
+            // One unavailable holds nothing a client could have moved.
+            else => continue,
+        };
+        others.append(gpa, r) catch |e| {
+            gpa.free(r);
+            return e;
+        };
+    }
+    const zones = try gpa.alloc([]const u8, others.items.len);
+    defer gpa.free(zones);
+    for (others.items, zones) |o, *z| z.* = o;
+    const root = vfs.shareRoot(gpa, sh.path, zones) catch |e| switch (e) {
         error.OutOfMemory => return e,
         error.UntrustedLink => {
-            c.srv.log(c.id, .tree, "share {s}: path {s} unavailable: it goes through a symbolic link in a directory another user can write", .{ sh.name, sh.path });
+            c.srv.log(c.id, .tree, "share {s}: path {s} unavailable: it goes through a symbolic link that another user, or another share's client, could have put there", .{ sh.name, sh.path });
             return .{ .refused = Status.bad_network_name };
         },
         else => {
@@ -1233,6 +1254,45 @@ test "SESSION_SETUP: failures, anonymous logons, and policy" {
     _ = try run(&t, early, &out);
     id += 1;
     try testing.expectEqual(Status.logon_failure, conn_mod.statusAt(&out, 0));
+}
+
+test "a nested share's root follows no link inside another share" {
+    const gpa = testing.allocator;
+    var t: TestConn = undefined;
+    try t.init();
+    defer t.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.setPermissions(testing.io, .fromMode(0o755));
+    try tmp.dir.createDirPath(testing.io, "data/real");
+    try tmp.dir.createDir(testing.io, "out", .default_dir);
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(testing.io, &buf)];
+    var pb: [3][std.fs.max_path_bytes]u8 = undefined;
+    const data = try std.fmt.bufPrint(&pb[0], "{s}/data", .{dir});
+    const nested = try std.fmt.bufPrint(&pb[1], "{s}/data/pub", .{dir});
+    const real = try std.fmt.bufPrint(&pb[2], "{s}/data/real", .{dir});
+    try t.host.putShare(.{ .name = "data", .path = data });
+    try t.host.putShare(.{ .name = "pub", .path = nested });
+    try t.host.putShare(.{ .name = "real", .path = real });
+    _ = try t.addSession();
+    t.conn.credits.high = 64;
+    var out = Buf.init(gpa);
+    defer out.deinit();
+    // A link a client of `data` could have moved there, though this
+    // process (the server's user) owns the directory: refused.
+    try tmp.dir.symLink(testing.io, "../out", "data/pub", .{ .is_directory = true });
+    const req = try treeRequest(gpa, 0, "\\\\hal9000\\pub");
+    defer gpa.free(req);
+    _ = try run(&t, req, &out);
+    try testing.expectEqual(Status.bad_network_name, conn_mod.statusAt(&out, 0));
+    // A nested share reached without a link, and the outer one, are fine.
+    for ([_][]const u8{ "\\\\hal9000\\real", "\\\\hal9000\\data" }, 1..) |path, id| {
+        const ok = try treeRequest(gpa, id, path);
+        defer gpa.free(ok);
+        _ = try run(&t, ok, &out);
+        try testing.expectEqual(Status.success, conn_mod.statusAt(&out, 0));
+    }
 }
 
 test "TREE_CONNECT: shares, IPC$, read-only, and anonymous sessions" {

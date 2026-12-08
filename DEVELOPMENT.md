@@ -36,52 +36,7 @@ From the 2026-12-08 code review and security audit of `831ddef`
 earlier rounds' findings were all fixed or accepted. Each is marked
 Reproduced or Read (from code).
 
-#### High
-
-* **R1. A nested share's root reached through an in-share link**
-  (Reproduced, macOS and Linux as root): a signed-in user of an outer
-  share can move a relative symlink that stays in the outer share onto a
-  nested share's path; the share-root rule trusts it, as the directory
-  holding it belongs to the server's user or root
-  ([vfs.zig:587](src/smb/vfs.zig:587)), and the nested share then serves
-  where it points (a root `serve`'s `/etc/shadow`). Fix: a share root's
-  path follows no link inside another share's root (or none a client
-  could have made: refuse links in any directory reachable through a
-  share), and test a nested share.
-
-#### Medium
-
-* **R2. `serve --user` still refuses hard-linked files** (Reproduced,
-  Linux): `refuse_linked` is set from `geteuid()` at `Server.init`
-  ([server.zig:473](src/smb/server.zig:473)), while `serve` is still
-  root ([serve.zig:53](src/serve.zig:53)), so the documented way to serve
-  them doesn't work. Fix: decide after the drop (at `start`), or let the
-  host say.
-* **R3. A rename's destination walked before the lock can be stale**
-  (Reproduced with a test hook): another connection renaming the
-  destination's folder between the walk and the lock leaves the file in
-  the moved folder and its handle on the old path; a later
-  delete-on-close then deleted an unrelated file
-  ([files.zig:1843](src/smb/files.zig:1843)). Fix: a rename generation
-  checked under the lock (walk again, or refuse, if it moved).
-* **R4. The activity view reads a freed open table** (Reproduced as a
-  state; the window read): counting a connection's opens reads its
-  table after the connection may have freed it, and a release build
-  panics, taking the server down
-  ([server.zig:1038](src/smb/server.zig:1038),
-  [conn.zig:289](src/smb/conn.zig:289)); needs an activity poll (the
-  console, or an embedder) during a connection's teardown. Fix: count
-  opens under the lock that guards the table's lifetime, or keep a count
-  in the connection's registry entry.
-* **R5. Store reads follow any symlink** (Reproduced, Alpine): root's CLI
-  and console read the users and config files through any link, and
-  nothing ties the file read to the file written
-  ([textfile.zig:145](src/store/textfile.zig:145)), so `serve --user`'s
-  account can have parseable lines of a root-only file (another
-  instance's NT hashes) written into a file it owns, or hang root's CLI
-  with a FIFO. Fix: read through the same trusted walk as writes,
-  non-blocking and regular files only, and check the file written is
-  the one read (device and inode).
+R1 to R5 (the High and Medium findings) are fixed.
 
 #### Low
 

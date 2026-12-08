@@ -328,7 +328,16 @@ Examples: [examples/zsmbd.conf](examples/zsmbd.conf) and
 [examples/users](examples/users).
 
 Every lookup checks its file's inode, size, and modification time and
-rereads a changed file (settings follow section 2's reload rule). Writes go
+rereads a changed file (settings follow section 2's reload rule). A
+reread (`File.changed`) finds the file by the same walk as a write, below,
+opens it `O_NOFOLLOW | O_NONBLOCK` and takes only a regular file (a FIFO
+can't hang the CLI), and in a directory whose links aren't trusted
+refuses one with another hard link, which that directory's owner could
+have made to a file only root may read. Its stamp (inode, size, and
+modification time, from the descriptor read) is what a write checks: a
+file replaced or changed since the read is not overwritten ("changed while
+being edited; try again"), so an edit's lines, read from one file, never
+land in another. Writes go
 to a temporary file renamed over the old one
 ([textfile.zig](src/store/textfile.zig)):
 
@@ -976,10 +985,12 @@ compare against. `shareRoot` resolves as realpath(3) does, physically
 component at a time and follows a symlink (at most 40) only where
 `trust.linksTrusted` ([shared/trust.zig](src/shared/trust.zig)) allows,
 with the server's effective user as its own: the directory holding the
-link belongs to root or that user, and no group or others can write it.
-Otherwise the share is unavailable, logged as "share NAME: path P
-unavailable: it goes through a symbolic link in a directory another user
-can write", since a user who can write beside a share's root (a nested
+link belongs to root or that user, and no group or others can write it;
+and the directory isn't at or beneath another share's root (resolved
+first, the same way), where that share's clients could have moved a link
+into a directory the server's user owns. Otherwise the share is unavailable, logged as "share NAME: path P
+unavailable: it goes through a symbolic link that another user, or
+another share's client, could have put there", since a user who can write beside a share's root (a nested
 share's parent, a home directory) could otherwise swap the root for a
 link to anywhere, which the next connection would serve with the
 server's privileges. An anonymous
@@ -1127,7 +1138,11 @@ Commands:
   target opened since is covered), and a directory with anything open, or
   pending delete, beneath it in any spelling. Both names are walked to
   before the lock (`entryOf`), which covers only the checks and the
-  `renameat` through those descriptors. A target that is the same file
+  `renameat` through those descriptors. `Server.renames`, read before the
+  walks and bumped by every rename under the lock, tells a rename that
+  another came between (perhaps moving a directory it walked through), and
+  it walks again (at most 8 times, then `STATUS_ACCESS_DENIED`), so a file
+  never lands in a moved directory while its handles name the old one. A target that is the same file
   is a case-only rename only when the names fold equal; another name of it
   (a hard link, or a symlink to it) is `STATUS_OBJECT_NAME_COLLISION`, or
   `STATUS_ACCESS_DENIED` with replace-if-exists. A case-only rename goes
@@ -1283,7 +1298,8 @@ and a local user can make one to any file on the share's volume (macOS
 asks no permission on the file; Linux does only with
 `fs.protected_hardlinks`), so a server running as root, which may read and
 write anything, refuses to open a file with more than one link
-(`Server.refuse_linked`, set from `geteuid()` at `init`):
+(`Server.refusesLinked`: `geteuid()` at each open, unless a test sets
+`refuse_linked`, so `serve --user`, root at `init`, serves them):
 `attachFile` checks the `fstat` of the descriptor it opened, before a
 truncation or anything else acts on it, and answers
 `STATUS_ACCESS_DENIED`; directories can't be hard-linked and are exempt.
@@ -1854,7 +1870,7 @@ libsmbd, are in [DEVELOPMENT.md](DEVELOPMENT.md).
 | Unit tests | 289 at `59cdd76`, passing on macOS (one, root's only, skipped): zsmbd's 104, libsmbd's 166, `zsmbt`'s 6, `zsmbw`'s 11, and the layering test's 2, plus the C test. On Linux (Alpine, aarch64, musl), as root and as a non-root user, all pass (those for the other user, or for a macOS volume, skipped). Every parser fuzzed. |
 | C interface | [smoke.c](test/c/smoke.c) passes against the static library, and once by hand against the shared one; the header compiles as C99 and C++17. Not checked: x86_64 builds (standard and `-compat`) on a Mac, where the smoke test fails under Rosetta; they need real x86_64 (CI). |
 | `zsmbt` | 169 tests, passing on macOS, Fedora, and Alpine (aarch64). |
-| Linux interop | [run.sh](test/interop/run.sh): 46 tests, passing on Fedora (aarch64, locally, with hardware-AES build flags) and in CI on Fedora and Alpine; a Debug build without hardware AES, under heavy host load, times out on big transfers. |
+| Linux interop | [run.sh](test/interop/run.sh): 47 tests, passing on Fedora (aarch64, locally, with hardware-AES build flags) and in CI on Fedora and Alpine; a Debug build without hardware AES, under heavy host load, times out on big transfers. |
 | macOS | `zsmbw client` in a macOS 27.2 VM: 36 passed, signed and then encrypted, last at `59cdd76` (the server on macOS, APFS). By hand, port 4450, signing required, last at `67e0070`: `mount_smbfs` and Finder (file operations, `rsync -a`, `ditto`, `cp -c`, exclusive `flock`, delete while open, tags in `._` files, Finder duplicate, rename, and delete, large views and copies, a 0.1 s unmount) with no server errors. `chmod` sends nothing without Unix extensions, so the read-only attribute is Windows's to test. macOS 15: keys and signatures checked from a capture. |
 | Windows 11 | `zsmbw client` in a Windows 11 VM (arm64): 35 passed, signed and then encrypted, last at `59cdd76`. By hand, build 26300 (arm64) in a VM, port 4450, signing, then encryption; last at `67e0070`, signing and then encryption: PowerShell file operations, server-side copy, robocopy, the read-only attribute (overwrite and delete refused), sharing violations, byte-range lock conflicts, delete while open, named streams refused, and Explorer (listing, Properties, new folder, rename, delete, and CHANGE_NOTIFY from another session) under the stricter access checks, and a password change dropping the mapped drive's session, with no server errors. Not yet tried: guests, port 445, and Office-style locking. |
 | Embedders | zsmbd, and Humboldt in its file system VMs. |

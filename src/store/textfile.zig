@@ -138,24 +138,78 @@ pub const File = struct {
         return .{ .inode = @intCast(st.inode), .size = st.size, .mtime = st.mtime.nanoseconds, .exists = true };
     }
 
-    /// The file's new contents when it changed since the last look, else null.
+    /// The file's new contents when it changed since the last look, else
+    /// null. Read as `write` finds it (`target`), so never through a link
+    /// another user could have put there; only a regular file, opened
+    /// without waiting (a FIFO would hang); and in a directory another
+    /// user owns or can write, not one with another hard link, which that
+    /// user could have made to a file only root may read.
     pub fn changed(f: *File) Error!?[]u8 {
         const s = try f.current();
         if (std.meta.eql(s, f.stamp)) return null;
-        const text = if (!s.exists) try f.gpa.alloc(u8, 0) else f.dir.?.readFileAlloc(f.io, f.name, f.gpa, .limited(max_file)) catch |e| switch (e) {
-            error.FileNotFound => try f.gpa.alloc(u8, 0),
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return f.ioFail(e, "cannot read", f.path),
+        if (!s.exists) {
+            f.stamp = s;
+            return try f.gpa.alloc(u8, 0);
+        }
+        var name_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const t = try f.target("cannot read", &name_buf);
+        defer t.dir.close(f.io);
+        const file = try f.openRegular(t.dir, t.name) orelse {
+            f.stamp = .{};
+            return try f.gpa.alloc(u8, 0);
         };
-        f.stamp = s;
+        defer file.close(f.io);
+        const st = file.stat(f.io) catch |e| return f.ioFail(e, "cannot stat", f.path);
+        if (st.kind != .file) return fail(f.report, "cannot read {s}: it isn't a regular file", .{f.path});
+        if (st.nlink > 1 and !trust.linksTrusted(t.dir_owner.uid, t.dir_owner.mode, std.c.geteuid()))
+            return fail(f.report, "cannot read {s}: it has another hard link, and another user can write its directory", .{f.path});
+        var rbuf: [4096]u8 = undefined;
+        var r = file.reader(f.io, &rbuf);
+        const text = r.interface.allocRemaining(f.gpa, .limited(max_file)) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.StreamTooLong => return fail(f.report, "cannot read {s}: it is over {d} bytes", .{ f.path, max_file }),
+            error.ReadFailed => return f.ioFail(r.err orelse error.ReadFailed, "cannot read", f.path),
+        };
+        // The file read, which a write must still find there.
+        f.stamp = .{ .inode = @intCast(st.inode), .size = st.size, .mtime = st.mtime.nanoseconds, .exists = true };
         return text;
+    }
+
+    /// `name` in `dir` opened for reading, never through a symbolic link,
+    /// without waiting for a FIFO's writer or taking a terminal; null if
+    /// it is gone. Not through `Io`, which can't open without waiting.
+    fn openRegular(f: *File, dir: Io.Dir, name: []const u8) Error!?Io.File {
+        var z: [std.fs.max_path_bytes:0]u8 = undefined;
+        if (name.len >= z.len) return fail(f.report, "cannot read {s}: name too long", .{f.path});
+        @memcpy(z[0..name.len], name);
+        z[name.len] = 0;
+        const fd = while (true) {
+            const r = std.c.openat(dir.handle, &z, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true, .NOCTTY = true }, @as(std.c.mode_t, 0));
+            if (r >= 0) break r;
+            switch (std.c.errno(r)) {
+                .INTR => continue,
+                .NOENT => return null,
+                .LOOP => return fail(f.report, "cannot read {s}: it changed to a symbolic link while being read", .{f.path}),
+                else => |e| return fail(f.report, "cannot read {s}: {s}", .{ f.path, @tagName(e) }),
+            }
+        };
+        const file: Io.File = .{ .handle = fd, .flags = .{ .nonblocking = false } };
+        // Blocking again for the read, which `Io` expects.
+        const fl = std.c.fcntl(fd, std.c.F.GETFL);
+        const nonblock: c_int = @bitCast(@as(u32, @bitCast(std.c.O{ .NONBLOCK = true })));
+        if (fl < 0 or std.c.fcntl(fd, std.c.F.SETFL, fl & ~nonblock) < 0) {
+            file.close(f.io);
+            return fail(f.report, "cannot read {s}: it can't be read", .{f.path});
+        }
+        return file;
     }
 
     pub fn writable(f: *File) Error!void {
         if (f.broken) return fail(f.report, "{s}; fix it before making changes", .{f.parse_error.text()});
     }
 
-    /// Replaces the file with `data`, atomically. A symbolic link is
+    /// Replaces the file with `data`, atomically, if it is still the file
+    /// `changed` last read (or still missing). A symbolic link is
     /// followed, so the file it names is replaced and the link stays (one
     /// to a missing file is refused), but only one root or this process's
     /// user put there (shared/trust.zig): the path is walked from `/` a
@@ -169,12 +223,24 @@ pub const File = struct {
     /// and no group or others may write it: so the store directory of
     /// `serve --user NAME` keeps files NAME can read.
     pub fn write(f: *File, data: []const u8, mode: Mode) Error!void {
+        const read = f.stamp;
         // On failure, the next lookup rereads the file.
         f.stamp = .{};
         _ = try f.madeDir();
         var name_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const t = try f.target(&name_buf);
+        const t = try f.target("cannot write", &name_buf);
         defer t.dir.close(f.io);
+        // The change was made to what was read: replacing anything else
+        // would put its lines (as root, perhaps another file's) here.
+        const now: Stamp = if (t.dir.statFile(f.io, t.name, .{ .follow_symlinks = false })) |st|
+            .{ .inode = @intCast(st.inode), .size = st.size, .mtime = st.mtime.nanoseconds, .exists = true }
+        else |e| switch (e) {
+            error.FileNotFound => .{},
+            else => return f.ioFail(e, "cannot stat", f.path),
+        };
+        // Its inode, size, and modification time, as inodes are reused.
+        if (!std.meta.eql(now, read))
+            return fail(f.report, "cannot write {s}: it changed while being edited; try again", .{f.path});
         const euid = std.c.geteuid();
         const own_dir = trust.linksTrusted(t.dir_owner.uid, t.dir_owner.mode, euid);
         const old = try ownerAndMode(f, t.dir, t.name);
@@ -218,12 +284,12 @@ pub const File = struct {
     /// name, with the directory's owner and mode.
     const Target = struct { dir: Io.Dir, name: []const u8, dir_owner: Owned };
 
-    /// The file `write` replaces: `path` (from the current directory, if
+    /// The file `write` replaces, and `changed` reads: `path` (from the current directory, if
     /// relative) walked from `/` a component at a time, never through a
     /// symbolic link by the kernel, as realpath(3) resolves it, but
     /// following a link only where root or this process's user put it.
     /// The name is kept in `buf`.
-    fn target(f: *File, buf: *[std.fs.max_path_bytes]u8) Error!Target {
+    fn target(f: *File, comptime verb: []const u8, buf: *[std.fs.max_path_bytes]u8) Error!Target {
         const io = f.io;
         const self = std.c.geteuid();
         var phys: std.ArrayList(u8) = .empty;
@@ -250,11 +316,11 @@ pub const File = struct {
             const last = std.mem.trim(u8, todo[rest_at..], "/").len == 0;
             pos = rest_at;
             if (comp.len == 0 or std.mem.eql(u8, comp, ".")) {
-                if (last) return fail(f.report, "cannot write {s}: expected a file name", .{f.path});
+                if (last) return fail(f.report, verb ++ " {s}: expected a file name", .{f.path});
                 continue;
             }
             if (std.mem.eql(u8, comp, "..")) {
-                if (last) return fail(f.report, "cannot write {s}: expected a file name", .{f.path});
+                if (last) return fail(f.report, verb ++ " {s}: expected a file name", .{f.path});
                 // `phys` is physical, so its parent is lexical.
                 const slash = std.mem.lastIndexOfScalar(u8, phys.items, '/').?;
                 phys.shrinkRetainingCapacity(@max(slash, 1));
@@ -267,8 +333,8 @@ pub const File = struct {
                 error.FileNotFound => {
                     // A new file, unless a link led here: replacing a
                     // link to nothing would quietly make it a file.
-                    if (!last) return fail(f.report, "cannot write {s}: {s}/{s} doesn't exist", .{ f.path, phys.items, comp });
-                    if (via_link) return fail(f.report, "cannot write {s}: it is a symbolic link to a missing file", .{f.path});
+                    if (!last) return fail(f.report, verb ++ " {s}: {s}/{s} doesn't exist", .{ f.path, phys.items, comp });
+                    if (via_link) return fail(f.report, verb ++ " {s}: it is a symbolic link to a missing file", .{f.path});
                     return f.found(dir, comp, buf);
                 },
                 else => return f.ioFail(e, "cannot resolve", f.path),
@@ -277,12 +343,12 @@ pub const File = struct {
                 .sym_link => {
                     const d = try f.dirOwner(dir);
                     if (!trust.linksTrusted(d.uid, d.mode, self))
-                        return fail(f.report, "cannot write {s}: it goes through a symbolic link in {s}, which another user can write", .{ f.path, phys.items });
+                        return fail(f.report, verb ++ " {s}: it goes through a symbolic link in {s}, which another user can write", .{ f.path, phys.items });
                     links += 1;
-                    if (links > max_links) return fail(f.report, "cannot write {s}: too many symbolic links", .{f.path});
+                    if (links > max_links) return fail(f.report, verb ++ " {s}: too many symbolic links", .{f.path});
                     var t: [std.fs.max_path_bytes]u8 = undefined;
                     const n = dir.readLink(io, comp, &t) catch |e| return f.ioFail(e, "cannot resolve", f.path);
-                    if (n == 0) return fail(f.report, "cannot write {s}: it is a symbolic link to a missing file", .{f.path});
+                    if (n == 0) return fail(f.report, verb ++ " {s}: it is a symbolic link to a missing file", .{f.path});
                     if (last) via_link = true;
                     // The target, then what was left after the link.
                     const next = try std.fmt.allocPrint(f.gpa, "{s}/{s}", .{ t[0..n], todo[rest_at..] });
@@ -298,7 +364,7 @@ pub const File = struct {
                     }
                 },
                 .directory => {
-                    if (last) return fail(f.report, "cannot write {s}: it is a directory", .{f.path});
+                    if (last) return fail(f.report, verb ++ " {s}: it is a directory", .{f.path});
                     const next = dir.openDir(io, comp, .{ .follow_symlinks = false }) catch |e| return f.ioFail(e, "cannot open", f.path);
                     dir.close(io);
                     dir = next;
@@ -306,7 +372,7 @@ pub const File = struct {
                     try phys.appendSlice(f.gpa, comp);
                 },
                 else => {
-                    if (!last) return fail(f.report, "cannot write {s}: {s}/{s} isn't a directory", .{ f.path, phys.items, comp });
+                    if (!last) return fail(f.report, verb ++ " {s}: {s}/{s} isn't a directory", .{ f.path, phys.items, comp });
                     return f.found(dir, comp, buf);
                 },
             }
@@ -429,6 +495,12 @@ pub fn readBack(tmp: *testing.TmpDir, name: []const u8) ![]u8 {
     return tmp.dir.readFileAlloc(testing.io, name, testing.allocator, .limited(max_file));
 }
 
+/// Read `f` as a change does before writing it.
+fn readFirst(f: *File) !void {
+    const text = try f.changed() orelse return;
+    testing.allocator.free(text);
+}
+
 fn modeOf(tmp: *testing.TmpDir, name: []const u8) !std.posix.mode_t {
     const st = try tmp.dir.statFile(testing.io, name, .{ .follow_symlinks = false });
     return st.permissions.toMode() & 0o7777;
@@ -472,6 +544,7 @@ test "a rewrite through a symbolic link replaces the file it names, and the link
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     var f = try File.open(testing.allocator, testing.io, try tmpPath(&tmp, &buf, "etc/users"), null);
     defer f.close();
+    try readFirst(&f);
     try f.write("new\n", .{ .create = 0o600, .max = 0o600 });
     const st = try tmp.dir.statFile(testing.io, "etc/users", .{ .follow_symlinks = false });
     try testing.expectEqual(Io.File.Kind.sym_link, st.kind);
@@ -489,6 +562,54 @@ test "a rewrite through a symbolic link replaces the file it names, and the link
     try testing.expectError(error.Store, g.write("x\n", .{ .create = 0o600, .max = 0o600 }));
     const kept = try tmp.dir.statFile(testing.io, "etc/dangling", .{ .follow_symlinks = false });
     try testing.expectEqual(Io.File.Kind.sym_link, kept.kind);
+}
+
+test "a read takes only the file a write would replace, and a write only the file read" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const saved = testing.log_level;
+    testing.log_level = .err;
+    defer testing.log_level = saved;
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    try tmp.dir.setPermissions(testing.io, .fromMode(0o755));
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "secret", .data = "hal:0123\n" });
+    // A store directory others can write (as NAME's is to root).
+    try tmp.dir.createDir(testing.io, "open", .default_dir);
+    try tmp.dir.setFilePermissions(testing.io, "open", .fromMode(0o777), .{});
+    // A link there to another file isn't read...
+    try tmp.dir.symLink(testing.io, "../secret", "open/link", .{});
+    var f = try File.open(testing.allocator, testing.io, try tmpPath(&tmp, &buf, "open/link"), null);
+    defer f.close();
+    try testing.expectError(error.Store, f.changed());
+    // ...nor a hard link to one...
+    try tmp.dir.hardLink("secret", tmp.dir, "open/hard", testing.io, .{});
+    var g = try File.open(testing.allocator, testing.io, try tmpPath(&tmp, &buf, "open/hard"), null);
+    defer g.close();
+    try testing.expectError(error.Store, g.changed());
+    // ...nor a FIFO, which would wait for a writer.
+    const posix = struct {
+        extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+    };
+    var fbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const fifo = try std.fmt.bufPrintSentinel(&fbuf, "{s}", .{try tmpPath(&tmp, &buf, "open/fifo")}, 0);
+    try testing.expectEqual(@as(c_int, 0), posix.mkfifo(fifo, 0o600));
+    var h = try File.open(testing.allocator, testing.io, try tmpPath(&tmp, &buf, "open/fifo"), null);
+    defer h.close();
+    try testing.expectError(error.Store, h.changed());
+    // A file swapped in after the read isn't replaced by its edit.
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "open/users", .data = "a\n" });
+    var k = try File.open(testing.allocator, testing.io, try tmpPath(&tmp, &buf, "open/users"), null);
+    defer k.close();
+    try readFirst(&k);
+    try tmp.dir.rename("open/users", tmp.dir, "open/old", testing.io);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "open/users", .data = "b\n" });
+    try testing.expectError(error.Store, k.write("c\n", .{ .create = 0o600, .max = 0o600 }));
+    const kept = try readBack(&tmp, "open/users");
+    defer testing.allocator.free(kept);
+    try testing.expectEqualStrings("b\n", kept);
+    // Read again, it is written.
+    try readFirst(&k);
+    try k.write("c\n", .{ .create = 0o600, .max = 0o600 });
 }
 
 test "a rewrite follows no symbolic link another user could have put there" {
@@ -524,6 +645,7 @@ test "a rewrite follows no symbolic link another user could have put there" {
     try tmp.dir.setFilePermissions(testing.io, "open/c", .fromMode(0o666), .{});
     var h = try File.open(testing.allocator, testing.io, try tmpPath(&tmp, &buf, "open/c"), null);
     defer h.close();
+    try readFirst(&h);
     try h.write("b\n", .{ .create = 0o644, .max = 0o777 });
     try testing.expectEqual(@as(std.posix.mode_t, 0o644), try modeOf(&tmp, "open/c"));
     // `..` after a link leaves where the link leads, as the kernel does.
@@ -561,6 +683,7 @@ test "as root, a file in a directory another user owns goes to that user" {
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "name/c", .data = "a\n" });
     var g = try File.open(testing.allocator, testing.io, try tmpPath(&tmp, &buf, "name/c"), null);
     defer g.close();
+    try readFirst(&g);
     try g.write("b\n", .{ .create = 0o644, .max = 0o777 });
     o = try File.statOwner(tmp.dir.handle, "name/c");
     try testing.expectEqual(@as(std.posix.uid_t, nobody), o.uid);
@@ -571,6 +694,7 @@ test "as root, a file in a directory another user owns goes to that user" {
     kf.close(testing.io);
     var h = try File.open(testing.allocator, testing.io, try tmpPath(&tmp, &buf, "kept"), null);
     defer h.close();
+    try readFirst(&h);
     try h.write("b\n", .{ .create = 0o600, .max = 0o600 });
     o = try File.statOwner(tmp.dir.handle, "kept");
     try testing.expectEqual(@as(std.posix.uid_t, nobody), o.uid);

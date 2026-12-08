@@ -468,6 +468,18 @@ as_user_owns_new_files() {
         [ "$(stat -c %u:%g "$U/data/new.txt")" = "$(id -u "$AS"):$(id -g "$AS")" ]
 }
 
+# As $AS, a file with another hard link is served: only a root serve,
+# which could reach any file a local user links in, refuses one.
+as_user_serves_hard_links() {
+    printf 'linked\n' >"$U/data/linked.txt"
+    ln -f "$U/data/linked.txt" "$U/data/linked2.txt"
+    chown "$AS" "$U/data/linked.txt"
+    cd "$W/local" || return 1
+    rm -f got.txt
+    smbclient //127.0.0.1/data -p 445 -U "hal%$PW" -m SMB3_11 -c "get linked2.txt got.txt" &&
+        grep -q linked got.txt
+}
+
 as_user_cli_reaches_socket() {
     ls -ln "$U/zsmbd.conf.sock"
     out=$(as_user "$BIN" --config "$U/zsmbd.conf" --users "$U/users" share list 2>&1)
@@ -625,6 +637,7 @@ t as-user-unreadable-users-fails as_user_unreadable_users_fails
 start_as_user
 t as-user-ids as_user_ids
 t as-user-owns-new-files as_user_owns_new_files
+t as-user-serves-hard-links as_user_serves_hard_links
 t as-user-cli-reaches-socket as_user_cli_reaches_socket
 t as-user-stops as_user_stops
 

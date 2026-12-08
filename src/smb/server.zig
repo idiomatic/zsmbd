@@ -449,12 +449,18 @@ pub const Server = struct {
     /// only, so they can check its cost.
     watch_visits: usize = 0,
 
-    /// Refuse files with more than one hard link: set when the server
-    /// runs as root, which may read and write any file, so that a local
-    /// user who links one in from elsewhere on the share's volume (which
-    /// needs no permission on it on macOS, or on Linux without
-    /// fs.protected_hardlinks) can't have it served. Tests set it.
-    refuse_linked: bool = false,
+    /// Refuse files with more than one hard link: while the server runs
+    /// as root, which may read and write any file, so that a local user who
+    /// links one in from elsewhere on the share's volume (which needs no
+    /// permission on it on macOS, or on Linux without
+    /// fs.protected_hardlinks) can't have it served. Null, the default,
+    /// asks at each open (`refusesLinked`), so a host that drops root after
+    /// `init` (`serve --user`) serves them; tests set it.
+    refuse_linked: ?bool = null,
+    /// Bumped by every host rename, under the lock: a rename that walked
+    /// to its names before the lock checks it there, and walks again if
+    /// another rename (of a directory on its path) came between.
+    renames: u64 = 0,
     /// Share roots held open, one per directory, for the trees reaching it.
     roots: std.ArrayList(HeldRoot) = .empty,
     stats: Stats = .{},
@@ -470,7 +476,6 @@ pub const Server = struct {
             .guid = undefined,
             .digest_key = undefined,
             .start_ms = Io.Clock.real.now(io).toMilliseconds(),
-            .refuse_linked = std.c.geteuid() == 0,
             .cfg = .{ .server_name = &.{}, .workgroup = &.{} },
         };
         io.random(&srv.guid);
@@ -492,6 +497,12 @@ pub const Server = struct {
         for (srv.roots.items) |r| vfs.closeFd(r.fd);
         srv.roots.deinit(srv.gpa);
         std.crypto.secureZero(u8, &srv.digest_key);
+    }
+
+    /// Whether opens refuse files with more than one hard link (see
+    /// `refuse_linked`): as root, unless set.
+    pub fn refusesLinked(srv: *const Server) bool {
+        return srv.refuse_linked orelse (std.c.geteuid() == 0);
     }
 
     /// Hold share root `path` open for a tree, so resolving a name beneath

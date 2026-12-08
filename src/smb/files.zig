@@ -595,7 +595,7 @@ fn attachFile(ctx: *Ctx, o: *Open, res: *const vfs.Resolved, p: Plan) !Checked(v
     // swapped in for a file since `resolve` looked.
     if (!p.make and info.kind != if (p.is_dir) vfs.Kind.dir else vfs.Kind.file) return .{ .fail = Status.access_denied };
     // Checked on what was opened, before anything (a truncation) acts on it.
-    if (!p.make and srv.refuse_linked and info.kind != .dir and info.nlink > 1) return .{ .fail = Status.access_denied };
+    if (!p.make and srv.refusesLinked() and info.kind != .dir and info.nlink > 1) return .{ .fail = Status.access_denied };
     if (try register(ctx, o, info)) |s| {
         if (made) |m| unmake(srv, path, m);
         return .{ .fail = s };
@@ -1718,27 +1718,35 @@ fn rename(ctx: *Ctx, o: *Open, data: []const u8) !?u32 {
     defer gpa.free(new_rel);
     if (new_rel.len == 0) return Status.object_name_invalid;
 
-    const res = resolveIn(gpa, ctx.tree, new_rel) catch |e| return vfs.status(e);
-    defer res.deinit(gpa);
-    const old_path = old: {
-        srv.lock();
-        defer srv.unlock();
-        break :old try gpa.dupeSentinel(u8, o.namePath(), 0);
-    };
-    defer gpa.free(old_path);
-    const target = switch (try renameTarget(gpa, o, res, new_rel, old_path, replace)) {
-        .ok => |t| t orelse return null,
-        .fail => |s| return s,
-    };
-    defer gpa.free(target.path);
-    var moved: std.ArrayList(u64) = .empty;
-    defer moved.deinit(gpa);
-    if (try moveFile(ctx, o, old_path, target, new_rel, &moved)) |s| return s;
+    // Another client's renames can keep moving the target's directory
+    // between the walk and the lock; after this many, the rename fails.
+    var tries: usize = 8;
+    while (true) : (tries -= 1) {
+        const old_path, const gen = old: {
+            srv.lock();
+            defer srv.unlock();
+            break :old .{ try gpa.dupeSentinel(u8, o.namePath(), 0), srv.renames };
+        };
+        defer gpa.free(old_path);
+        const res = resolveIn(gpa, ctx.tree, new_rel) catch |e| return vfs.status(e);
+        defer res.deinit(gpa);
+        const target = switch (try renameTarget(gpa, o, res, new_rel, old_path, replace)) {
+            .ok => |t| t orelse return null,
+            .fail => |s| return s,
+        };
+        defer gpa.free(target.path);
+        var moved: std.ArrayList(u64) = .empty;
+        defer moved.deinit(gpa);
+        if (moveFile(ctx, o, old_path, gen, target, new_rel, &moved) catch |e| switch (e) {
+            error.Stale => if (tries > 1) continue else return Status.access_denied,
+            else => |x| return x,
+        }) |s| return s;
 
-    srv.dirRenamed(moved.items, target.path);
-    parentChanged(ctx, old_path);
-    if (!std.mem.eql(u8, vfs.dirname(old_path), vfs.dirname(target.path))) parentChanged(ctx, target.path);
-    return null;
+        srv.dirRenamed(moved.items, target.path);
+        parentChanged(ctx, old_path);
+        if (!std.mem.eql(u8, vfs.dirname(old_path), vfs.dirname(target.path))) parentChanged(ctx, target.path);
+        return null;
+    }
 }
 
 const RenameTarget = struct {
@@ -1834,8 +1842,10 @@ const Replaced = struct {
 /// first; the server lock then covers only checks of the tables and
 /// calls through the descriptors walked to. Appends to `moved` the
 /// directory opens whose path moved (for their notifies). Returns the
-/// status refusing it, or null.
-fn moveFile(ctx: *Ctx, o: *Open, old_path: [:0]const u8, target: RenameTarget, new_rel: []const u8, moved: *std.ArrayList(u64)) !?u32 {
+/// status refusing it, or null; error.Stale when a rename since `gen`
+/// (`Server.renames`, read before the walks) may have moved a directory
+/// on either path, so the caller walks again.
+fn moveFile(ctx: *Ctx, o: *Open, old_path: [:0]const u8, gen: u64, target: RenameTarget, new_rel: []const u8, moved: *std.ArrayList(u64)) !?u32 {
     const srv = ctx.srv();
     const gpa = ctx.gpa();
     const from = try vfs.entryOf(old_path);
@@ -1848,6 +1858,9 @@ fn moveFile(ctx: *Ctx, o: *Open, old_path: [:0]const u8, target: RenameTarget, n
     };
     srv.lock();
     defer srv.unlock();
+    // The walks may have reached a directory renamed since: the file
+    // would land in it, its handles naming where it was.
+    if (srv.renames != gen) return error.Stale;
     // Moved by another connection since `old_path` was read.
     if (!std.mem.eql(u8, o.namePath(), old_path)) return Status.access_denied;
     // A directory can't be renamed while anything beneath it is open, or
@@ -1874,6 +1887,7 @@ fn moveFile(ctx: *Ctx, o: *Open, old_path: [:0]const u8, target: RenameTarget, n
             try vfs.renameEntry(from, to);
         },
     }
+    srv.renames +%= 1;
     moves.apply(o.node.?, old_path, from, target.how == .case_only, moved);
     return null;
 }
@@ -3614,10 +3628,41 @@ test "a replacing rename checks the target under the lock it renames in" {
     try testing.expectEqual(Status.success, try f.write(b.fid, 0, "art"));
     var moved: std.ArrayList(u64) = .empty;
     defer moved.deinit(gpa);
-    try testing.expectEqual(@as(?u32, Status.access_denied), try moveFile(&f.ctx, o, old_path, target, "b.txt", &moved));
+    try testing.expectEqual(@as(?u32, Status.access_denied), try moveFile(&f.ctx, o, old_path, f.srv.renames, target, "b.txt", &moved));
     try testing.expect(f.exists("a.txt"));
     try testing.expectEqual(Status.success, try f.read(b.fid, 0, 10));
     try testing.expectEqualStrings("art", f.body()[16..]);
+}
+
+test "a rename whose target's directory moved after its walk walks again" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const gpa = testing.allocator;
+    const d = try f.create("d", Access.read_data | Access.delete, share_all, Disposition.create, CreateOptions.directory_file);
+    const x = try f.create("x", rw | Access.delete, share_all, Disposition.create, 0);
+    const o = f.conn.opens.map.get(x.fid.volatile_).?;
+    // The target is walked to in `d`...
+    const gen = f.srv.renames;
+    const res = try vfs.resolve(gpa, f.tree.root, "d/x");
+    defer res.deinit(gpa);
+    const old_path = try gpa.dupeSentinel(u8, o.namePath(), 0);
+    defer gpa.free(old_path);
+    const target = (try renameTarget(gpa, o, res, "d/x", old_path, false)).ok.?;
+    defer gpa.free(target.path);
+    // ...then another client renames `d`, and makes another `d`.
+    try testing.expectEqual(Status.success, try f.rename(d.fid, "e", false));
+    const d2 = try f.create("d", Access.read_data, share_all, Disposition.create, CreateOptions.directory_file);
+    try testing.expectEqual(Status.success, try f.close(d2.fid));
+    var moved: std.ArrayList(u64) = .empty;
+    defer moved.deinit(gpa);
+    try testing.expectError(error.Stale, moveFile(&f.ctx, o, old_path, gen, target, "d/x", &moved));
+    try testing.expect(f.exists("x"));
+    // Renamed in full, it walks again: the file is where its name says.
+    try testing.expectEqual(Status.success, try f.rename(x.fid, "d\\x", false));
+    try testing.expect(f.exists("d/x"));
+    try testing.expect(!f.exists("e/x"));
+    try f.expectName(x.fid, "d\\x");
 }
 
 test "a replaced target that changed between its judging and the lock is refused" {

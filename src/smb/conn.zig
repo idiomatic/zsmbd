@@ -286,7 +286,13 @@ pub const Conn = struct {
         var it = c.sessions.valueIterator();
         while (it.next()) |s| freeSession(c.srv, c.gpa, s.*);
         c.sessions.deinit(c.gpa);
+        c.sessions = .empty;
+        // The activity view counts the table, under the lock, until the
+        // connection leaves the server's list.
+        c.srv.lock();
+        defer c.srv.unlock();
         c.opens.map.deinit(c.gpa);
+        c.opens.map = .empty;
     }
 
     /// Free the notify queues and the connection itself.
@@ -1273,6 +1279,22 @@ fn shutdown(c: *Conn) void {
 // ---------------------------------------------------------------- tests
 
 const testing = std.testing;
+
+test "the activity view counts a connection's opens while it ends" {
+    var t: TestConn = undefined;
+    try t.init();
+    defer t.deinit();
+    const c = t.conn;
+    try t.srv.conns.append(testing.allocator, c);
+    try c.opens.map.ensureTotalCapacity(testing.allocator, 4);
+    // Released (its handles closed, its tables freed) before it leaves
+    // the server's list of connections.
+    c.release();
+    var a = try t.srv.activity(testing.allocator);
+    defer a.deinit();
+    try testing.expectEqual(@as(usize, 1), a.connections.len);
+    try testing.expectEqual(@as(u32, 0), a.connections[0].opens);
+}
 
 test "credits: window, reuse, and multi-credit charges" {
     var cr: Credits = .{};
