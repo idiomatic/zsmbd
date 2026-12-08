@@ -537,11 +537,28 @@ pub fn treeConnect(c: *Conn, s: *Session, msg: []const u8, out: *Buf) !TreeOutco
     defer gpa.free(target.configured);
     errdefer gpa.free(target.root);
     errdefer gpa.free(target.share);
+    // Names resolve beneath a descriptor held for the root from now on.
+    // A refusal isn't an error, so it frees what the errdefers would.
+    const root_fd: vfs.Fd = if (ipc) -1 else c.srv.holdRoot(target.root) catch |e| switch (e) {
+        error.OutOfMemory => return e,
+        error.TooManyOpens => {
+            gpa.free(target.root);
+            gpa.free(target.share);
+            return .{ .status = Status.insufficient_resources };
+        },
+        else => {
+            c.srv.log(c.id, .tree, "share {s}: path {s} unavailable: {s}", .{ target.share, target.configured, @errorName(e) });
+            gpa.free(target.root);
+            gpa.free(target.share);
+            return .{ .status = Status.bad_network_name };
+        },
+    };
+    errdefer if (root_fd >= 0) c.srv.releaseRoot(root_fd);
 
     const id = nextTreeId(s);
     const t = try gpa.create(Tree);
     errdefer gpa.destroy(t);
-    t.* = .{ .id = id, .share = target.share, .root = target.root, .dev = target.dev, .ipc = ipc, .read_only = target.read_only };
+    t.* = .{ .id = id, .share = target.share, .root = target.root, .dev = target.dev, .root_fd = root_fd, .ipc = ipc, .read_only = target.read_only };
     try s.trees.put(gpa, id, t);
     // Once in the table, `t` must leave it before the errdefers above free it.
     errdefer _ = s.trees.remove(id);

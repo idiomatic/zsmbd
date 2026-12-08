@@ -11,6 +11,7 @@ the version lives in [build.zig.zon](build.zig.zon), and each release is tagged 
 - `zsmbw`, the client workload ([test/clients](test/clients/README.md)): `zig build clients` cross-compiles it for macOS and Windows guests, where it checks the OS's own SMB client step by step through file APIs; `zsmbw client` also mounts the shares, checks the connection, and runs the OS's copy tools.
 
 ### Changed
+- Each share's root is opened once, at connect, and held, so a request no longer walks the root's path: in a benchmark, `stat` latency fell by about a fifth and small-file creation and listing ran about twice as fast.
 - CI pins its Fedora and Alpine images by digest in every job.
 - `zig build check` is described as building without running.
 - libsmbd's header says which calls run host callbacks on the caller's thread, and states the Linux limit on writes of up to 2 KiB under TCP memory pressure.

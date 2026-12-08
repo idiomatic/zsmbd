@@ -17,6 +17,7 @@ const Conn = conn_mod.Conn;
 const Open = conn_mod.Open;
 const activity_json = @import("activity_json.zig");
 const accept = @import("../shared/accept.zig");
+const vfs = @import("vfs.zig");
 
 /// The settings a host chooses. `setConfig` copies them.
 pub const Config = struct {
@@ -153,6 +154,14 @@ pub const Activity = struct {
 
 /// One row of the activity view: a valid session or one of its trees. The
 /// rows mirror `Conn.sessions`, which only the connection's thread may read.
+/// A share root held open for the trees that reach it (`Server.holdRoot`).
+const HeldRoot = struct {
+    dev: u64,
+    ino: u64,
+    fd: vfs.Fd,
+    trees: usize,
+};
+
 const Watch = struct {
     conn_id: u64,
     session_id: u64,
@@ -445,6 +454,8 @@ pub const Server = struct {
     /// needs no permission on it on macOS, or on Linux without
     /// fs.protected_hardlinks) can't have it served. Tests set it.
     refuse_linked: bool = false,
+    /// Share roots held open, one per directory, for the trees reaching it.
+    roots: std.ArrayList(HeldRoot) = .empty,
     stats: Stats = .{},
     next_id: std.atomic.Value(u64) = .init(1),
 
@@ -477,7 +488,66 @@ pub const Server = struct {
         for (srv.watch.values()) |*rows| Watch.freeRows(rows, srv.gpa);
         srv.watch.deinit(srv.gpa);
         srv.logon_slots.deinit(srv.gpa);
+        for (srv.roots.items) |r| vfs.closeFd(r.fd);
+        srv.roots.deinit(srv.gpa);
         std.crypto.secureZero(u8, &srv.digest_key);
+    }
+
+    /// Hold share root `path` open for a tree, so resolving a name beneath
+    /// it starts at a descriptor rather than walking the root from `/`
+    /// again (`vfs.resolveAt`). One descriptor serves every tree that
+    /// reaches the same directory (device and inode), counted against the
+    /// server's opens; a directory the root's path no longer names (a share
+    /// moved, or its root replaced) gets its own. Release with
+    /// `releaseRoot`.
+    pub fn holdRoot(srv: *Server, path: []const u8) (vfs.Error || error{TooManyOpens})!vfs.Fd {
+        const fd = try vfs.openStrict(path);
+        const i = vfs.statFd(fd) catch |e| {
+            vfs.closeFd(fd);
+            return e;
+        };
+        srv.lock();
+        defer srv.unlock();
+        for (srv.roots.items) |*r| if (r.dev == i.dev and r.ino == i.ino) {
+            vfs.closeFd(fd);
+            r.trees += 1;
+            return r.fd;
+        };
+        const limit = srv.file_limit orelse fileLimitFor(descriptorLimit(), srv.conn_limit);
+        srv.file_limit = limit;
+        if (srv.files >= limit) {
+            vfs.closeFd(fd);
+            return error.TooManyOpens;
+        }
+        srv.roots.append(srv.gpa, .{ .dev = i.dev, .ino = i.ino, .fd = fd, .trees = 1 }) catch {
+            vfs.closeFd(fd);
+            return error.OutOfMemory;
+        };
+        srv.files += 1;
+        return fd;
+    }
+
+    /// A tree is done with root descriptor `fd` (`holdRoot`); the last
+    /// closes it.
+    pub fn releaseRoot(srv: *Server, fd: vfs.Fd) void {
+        srv.lock();
+        defer srv.unlock();
+        for (srv.roots.items, 0..) |*r, k| if (r.fd == fd) {
+            r.trees -= 1;
+            if (r.trees == 0) {
+                vfs.closeFd(r.fd);
+                _ = srv.roots.swapRemove(k);
+                srv.files -= 1;
+            }
+            return;
+        };
+    }
+
+    /// Root descriptors held, for tests.
+    pub fn heldRoots(srv: *Server) usize {
+        srv.lock();
+        defer srv.unlock();
+        return srv.roots.items.len;
     }
 
     /// A keyed SHA-256 of NT hash `nt`, which a session keeps in place of
@@ -1519,6 +1589,50 @@ test "a host's failed logons are answered one per delay" {
     try testing.expectEqual(ms(500), srv.logonWait(art, later));
     try testing.expectEqual(@as(usize, 1), srv.logon_slots.items.len);
     try testing.expectEqual(ms(500), srv.logonWait(null, later));
+}
+
+test "a share root is held once for every tree that reaches it" {
+    var t: conn_mod.TestConn = undefined;
+    try t.init();
+    defer t.deinit();
+    const srv = &t.srv;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(testing.io, "a", .default_dir);
+    try tmp.dir.createDir(testing.io, "b", .default_dir);
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(testing.io, &buf)];
+    var pa: [std.fs.max_path_bytes]u8 = undefined;
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    const a = try std.fmt.bufPrint(&pa, "{s}/a", .{base});
+    const b = try std.fmt.bufPrint(&pb, "{s}/b", .{base});
+    const files = srv.files;
+    // Two trees on one directory share a descriptor, counted once.
+    const fa = try srv.holdRoot(a);
+    try testing.expectEqual(fa, try srv.holdRoot(a));
+    const fb = try srv.holdRoot(b);
+    try testing.expect(fb != fa);
+    try testing.expectEqual(@as(usize, 2), srv.heldRoots());
+    try testing.expectEqual(files + 2, srv.files);
+    // The last tree's release closes it.
+    srv.releaseRoot(fa);
+    try testing.expectEqual(@as(usize, 2), srv.heldRoots());
+    srv.releaseRoot(fa);
+    srv.releaseRoot(fb);
+    try testing.expectEqual(@as(usize, 0), srv.heldRoots());
+    try testing.expectEqual(files, srv.files);
+    // A root replaced since is another directory, with its own.
+    const old = try srv.holdRoot(a);
+    try tmp.dir.rename("a", tmp.dir, "a.old", testing.io);
+    try tmp.dir.createDir(testing.io, "a", .default_dir);
+    const new = try srv.holdRoot(a);
+    try testing.expect(new != old);
+    srv.releaseRoot(old);
+    srv.releaseRoot(new);
+    try testing.expectEqual(files, srv.files);
+    // At the server's limit of opens, refused.
+    srv.file_limit = srv.files;
+    try testing.expectError(error.TooManyOpens, srv.holdRoot(a));
 }
 
 test "a connection's rows cost only the connection, however many others have" {

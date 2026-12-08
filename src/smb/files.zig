@@ -482,7 +482,7 @@ fn create(ctx: *Ctx, msg: []const u8, b: []const u8, out: *Buf) !Reply {
         else => |x| return x,
     };
     defer gpa.free(rel);
-    const res = vfs.resolve(gpa, ctx.tree.root, rel) catch |e| return st(vfs.status(e));
+    const res = resolveIn(gpa, ctx.tree, rel) catch |e| return st(vfs.status(e));
     defer res.deinit(gpa);
     if (res.info) |i| if (i.kind == .other or i.kind == .symlink) return st(Status.access_denied);
     const p = switch (plan(req, res.info)) {
@@ -538,6 +538,13 @@ fn create(ctx: *Ctx, msg: []const u8, b: []const u8, out: *Buf) !Reply {
     o.delete_on_close = req.has(CreateOptions.delete_on_close);
     if (p.make) parentChanged(ctx, res.path);
     return .{ .status = Status.success, .fid = fid };
+}
+
+/// Client name `rel` resolved in `tree`: beneath the root descriptor the
+/// server holds for it, or, for a tree without one, from `/`.
+fn resolveIn(gpa: Allocator, tree: *const Tree, rel: []const u8) vfs.Error!vfs.Resolved {
+    if (tree.root_fd >= 0) return vfs.resolveAt(gpa, tree.root, tree.root_fd, rel);
+    return vfs.resolve(gpa, tree.root, rel);
 }
 
 /// A new open on the request's session and tree, in no table yet: until
@@ -1202,7 +1209,7 @@ fn entryInfo(ctx: *Ctx, o: *Open, name: []const u8) !?vfs.Info {
     defer gpa.free(dir);
     const rel = if (dir.len == 0) try gpa.dupe(u8, name) else try std.fmt.allocPrint(gpa, "{s}/{s}", .{ dir, name });
     defer gpa.free(rel);
-    const r = vfs.resolve(gpa, ctx.tree.root, rel) catch return null;
+    const r = resolveIn(gpa, ctx.tree, rel) catch return null;
     defer r.deinit(gpa);
     return r.info;
 }
@@ -1711,7 +1718,7 @@ fn rename(ctx: *Ctx, o: *Open, data: []const u8) !?u32 {
     defer gpa.free(new_rel);
     if (new_rel.len == 0) return Status.object_name_invalid;
 
-    const res = vfs.resolve(gpa, ctx.tree.root, new_rel) catch |e| return vfs.status(e);
+    const res = resolveIn(gpa, ctx.tree, new_rel) catch |e| return vfs.status(e);
     defer res.deinit(gpa);
     const old_path = old: {
         srv.lock();
@@ -1787,10 +1794,10 @@ const Replaced = struct {
 
     /// Judge what is at `to`, host path `path` in the share at `root`;
     /// the status refusing the rename outright, or what is there.
-    fn judge(gpa: Allocator, root: []const u8, to: vfs.Entry, path: [:0]const u8) !Checked(Replaced) {
-        const rel = relUnder(root, path) orelse return .{ .fail = Status.access_denied };
+    fn judge(gpa: Allocator, tree: *const Tree, to: vfs.Entry, path: [:0]const u8) !Checked(Replaced) {
+        const rel = relUnder(tree.root, path) orelse return .{ .fail = Status.access_denied };
         const entry = try keyAt(to);
-        const r = vfs.resolve(gpa, root, rel) catch |e| switch (e) {
+        const r = resolveIn(gpa, tree, rel) catch |e| switch (e) {
             error.NotFound, error.PathNotFound, error.AccessDenied => return .{ .ok = .{ .entry = entry, .leads = null } },
             else => |x| return x,
         };
@@ -1835,7 +1842,7 @@ fn moveFile(ctx: *Ctx, o: *Open, old_path: [:0]const u8, target: RenameTarget, n
     defer from.close();
     const to = try vfs.entryOf(target.path);
     defer to.close();
-    const replaced: ?Replaced = if (target.how != .replace) null else switch (try Replaced.judge(gpa, ctx.tree.root, to, target.path)) {
+    const replaced: ?Replaced = if (target.how != .replace) null else switch (try Replaced.judge(gpa, ctx.tree, to, target.path)) {
         .ok => |r| r,
         .fail => |s| return s,
     };
@@ -2177,6 +2184,8 @@ const Fixture = struct {
             .share = @constCast("data"),
             .root = root,
             .dev = (try vfs.statPath(root)).dev,
+            // Held as TREE_CONNECT holds it; the server closes it.
+            .root_fd = try f.srv.holdRoot(root),
             .ipc = false,
             .read_only = false,
         };
@@ -2419,6 +2428,8 @@ const Fixture = struct {
         var t = f.tree;
         t.id = id;
         t.root = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/{s}", .{ f.tree.root, sub }, 0);
+        errdefer testing.allocator.free(t.root);
+        t.root_fd = try f.srv.holdRoot(t.root);
         t.read_only = read_only;
         return t;
     }
@@ -2923,7 +2934,9 @@ test "file opens across connections are capped server-wide" {
         other.notifies.deinit(gpa);
         gpa.destroy(other);
     }
-    f.srv.file_limit = 3;
+    // The share's root, held open, counts too.
+    const held = f.srv.files;
+    f.srv.file_limit = held + 3;
     const first = try f.create("hal", Access.read_data, share_all, Disposition.open_if, 0);
     try testing.expectEqual(Status.success, first.status);
     try testing.expectEqual(Status.success, (try f.create("hal", Access.read_data, share_all, Disposition.open, 0)).status);
@@ -2935,17 +2948,17 @@ test "file opens across connections are capped server-wide" {
     try testing.expectEqual(Status.insufficient_resources, (try f.create("hal", Access.read_data, share_all, Disposition.open, 0)).status);
     f.ctx.conn = f.conn;
     try testing.expectEqual(Status.insufficient_resources, (try f.create("", Access.read_data, share_all, Disposition.open, CreateOptions.directory_file)).status);
-    try testing.expectEqual(@as(usize, 3), f.srv.files);
+    try testing.expectEqual(held + 3, f.srv.files);
 
     // A refused open (here, a missing file) gives its count back; a close
     // makes room for the other connection.
     try testing.expectEqual(Status.success, try f.close(first.fid));
     try testing.expectEqual(Status.object_name_not_found, (try f.create("art", Access.read_data, share_all, Disposition.open, 0)).status);
-    try testing.expectEqual(@as(usize, 2), f.srv.files);
+    try testing.expectEqual(held + 2, f.srv.files);
     f.ctx.conn = other;
     try testing.expectEqual(Status.success, (try f.create("hal", Access.read_data, share_all, Disposition.open, 0)).status);
     f.ctx.conn = f.conn;
-    try testing.expectEqual(@as(usize, 3), f.srv.files);
+    try testing.expectEqual(held + 3, f.srv.files);
     try testing.expectEqual(@as(u32, 1), f.conn.opens.files);
     try testing.expectEqual(@as(u32, 2), other.opens.files);
 
@@ -3617,12 +3630,12 @@ test "a replaced target that changed between its judging and the lock is refused
     const to = try vfs.entryOf(path);
     defer to.close();
     // Judged while nothing is there, then a local user puts a file there.
-    const r = (try Replaced.judge(gpa, f.tree.root, to, path)).ok;
+    const r = (try Replaced.judge(gpa, &f.tree, to, path)).ok;
     try testing.expectEqual(@as(?u32, null), r.refusal(&f.srv, to));
     try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "b.txt", .data = "art" });
     try testing.expectEqual(@as(?u32, Status.access_denied), r.refusal(&f.srv, to));
     // Judged again, it may go.
-    const again = (try Replaced.judge(gpa, f.tree.root, to, path)).ok;
+    const again = (try Replaced.judge(gpa, &f.tree, to, path)).ok;
     try testing.expectEqual(@as(?u32, null), again.refusal(&f.srv, to));
 }
 

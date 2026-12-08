@@ -1012,11 +1012,28 @@ pub fn resolve(gpa: Allocator, root: []const u8, rel: []const u8) Error!Resolved
     return w.run(rel);
 }
 
+/// `resolve` beneath `root_fd`, a descriptor for `root` held open since
+/// the tree was connected (`Server.holdRoot`), so the root isn't walked
+/// from `/` again; the walk borrows it, and a result for the root itself
+/// gets a copy.
+pub fn resolveAt(gpa: Allocator, root: []const u8, root_fd: Fd, rel: []const u8) Error!Resolved {
+    var w: Walk = .{ .gpa = gpa, .root = root, .root_fd = root_fd, .borrowed = true };
+    defer w.deinit();
+    return w.run(rel);
+}
+
+/// A copy of descriptor `fd`, closed on exec.
+pub fn dupFd(fd: Fd) Error!Fd {
+    return sys(c.fcntl, .{ fd, c.F.DUPFD_CLOEXEC, @as(c_int, 0) });
+}
+
 /// `resolve`'s state.
 const Walk = struct {
     gpa: Allocator,
     root: []const u8,
     root_fd: Fd,
+    /// `root_fd` is the caller's (`resolveAt`): never closed here.
+    borrowed: bool = false,
     /// The directory reached, `root_fd` or one of its own.
     dir: Fd = -1,
     /// Its physical host path.
@@ -1031,7 +1048,7 @@ const Walk = struct {
 
     fn deinit(w: *Walk) void {
         if (w.dir >= 0 and w.dir != w.root_fd) closeFd(w.dir);
-        if (w.root_fd >= 0) closeFd(w.root_fd);
+        if (w.root_fd >= 0 and !w.borrowed) closeFd(w.root_fd);
         w.phys.deinit(w.gpa);
         w.gpa.free(w.todo);
         if (w.link) |l| w.gpa.free(l);
@@ -1056,8 +1073,10 @@ const Walk = struct {
     /// walk gives up its directory and link.
     fn done(w: *Walk, name: ?[]const u8, info: ?Info) !Resolved {
         const path = if (name) |n| try joinZ(w.gpa, w.phys.items, n) else try w.gpa.dupeSentinel(u8, w.phys.items, 0);
-        const dir = w.dir;
-        if (dir == w.root_fd) w.root_fd = -1;
+        errdefer w.gpa.free(path);
+        // The result owns its directory: a borrowed root is copied.
+        const dir = if (w.dir == w.root_fd and w.borrowed) try dupFd(w.dir) else w.dir;
+        if (w.dir == w.root_fd and !w.borrowed) w.root_fd = -1;
         w.dir = -1;
         const link = w.link;
         w.link = null;
@@ -1847,6 +1866,47 @@ test "a target's .. after a symlinked name is taken physically, as the kernel do
     try std.testing.expectEqualStrings(want_g, g.path);
     try std.testing.expectError(error.AccessDenied, resolve(gpa, e.root, "d/out"));
     try std.testing.expectError(error.AccessDenied, resolve(gpa, e.root, "d/root_up"));
+}
+
+test "resolveAt resolves beneath a held root, which it borrows" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var e: Escape = undefined;
+    try e.init();
+    defer e.deinit();
+    try e.tmp.dir.createDir(io, "share/d", .default_dir);
+    try e.tmp.dir.writeFile(io, .{ .sub_path = "share/d/f", .data = "hal" });
+    try e.tmp.dir.symLink(io, "d", "share/l", .{ .is_directory = true });
+    try e.tmp.dir.symLink(io, "../out/f", "share/escape", .{});
+    const root_fd = try openStrict(e.root);
+    defer closeFd(root_fd);
+    for ([_][]const u8{ "d/f", "l/f", "", "d", "missing" }) |rel| {
+        const a = try resolve(gpa, e.root, rel);
+        defer a.deinit(gpa);
+        const b = try resolveAt(gpa, e.root, root_fd, rel);
+        defer b.deinit(gpa);
+        try std.testing.expectEqualStrings(a.path, b.path);
+        try std.testing.expectEqualStrings(a.name, b.name);
+        try std.testing.expectEqual(a.info == null, b.info == null);
+        // The result's directory is its own, never the held root.
+        try std.testing.expect(b.dir != root_fd);
+    }
+    try std.testing.expectError(error.AccessDenied, resolveAt(gpa, e.root, root_fd, "escape"));
+    // Still open, after all of that.
+    _ = try statFd(root_fd);
+    // The root swapped for a link out of the share: names still resolve in
+    // the directory held, never through the link.
+    try e.tmp.dir.rename("share", e.tmp.dir, "share.moved", io);
+    try e.tmp.dir.symLink(io, e.out, "share", .{ .is_directory = true });
+    const r = try resolveAt(gpa, e.root, root_fd, "d/f");
+    defer r.deinit(gpa);
+    const st = try lstatAt(r.dir, r.name);
+    try std.testing.expect(r.info != null);
+    try std.testing.expect(st.ino != e.out_info.ino);
+    const missing = try resolveAt(gpa, e.root, root_fd, "f");
+    defer missing.deinit(gpa);
+    try std.testing.expectEqual(null, missing.info);
+    try e.expectOutsideUntouched();
 }
 
 test "resolve follows symlinks that stay in the share, and only those" {

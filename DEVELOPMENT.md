@@ -148,9 +148,15 @@ Profiles (macOS `sample` of the server under load):
 
 Findings:
 
-* **P1. The share-root walk dominates small requests**: `openStrict`
-  from `/` at every CREATE; [Root descriptor per tree](#root-descriptor-per-tree)
-  would remove it, and these numbers are its before.
+* **P1. The share-root walk dominated small requests**: `openStrict`
+  from `/` at every CREATE. Fixed by holding a descriptor per share root
+  (AGENTS.md Confinement). Measured alternately against the build before,
+  two runs each, Linux signed: one connection's `stat` 255 µs before and
+  207 µs after; 8 connections' 13,076 per s before and 17,961 after;
+  creating 1,000 files 1.23 to 3.72 s before and 0.48 to 0.67 after; a
+  cold `ls -l` of them 1.11 to 1.32 s before and 0.61 to 0.66 after;
+  `git status`, `find`, and per-file `stat` processes unchanged. The
+  remaining `openat` calls are the opens of the files themselves.
 * **P2. macOS creates cost about 50 ms each**: creating or overwriting a
   file through `mount_smbfs` (shell redirection, `cp -R`, `ditto`) takes
   50 to 70 ms a file, while `rsync`'s exclusive create and rename takes
@@ -177,15 +183,6 @@ config file (`[name]`'s `hard_links = yes`, shown in `share list` and the
 console) or one for `serve`; its name; and whether it warns at start, as
 a root `serve` without `--user` does. libsmbd gets it through `Share` (or
 `Config`), replacing `Server.refuse_linked`'s fixed rule.
-
-### Root descriptor per tree
-
-Every CREATE walks the share's root from `/` before the client's name,
-about two system calls per root component (opening a file three levels
-down under a root five deep takes 21 calls, up from 5 before the
-confinement walk). Keep one root descriptor per tree, opened at
-TREE_CONNECT, and walk from it; a share moved or removed then needs its
-descriptor replaced when its tree is reconciled.
 
 ### Browser UI
 

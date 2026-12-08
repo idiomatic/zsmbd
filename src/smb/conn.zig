@@ -125,6 +125,10 @@ pub const Tree = struct {
     root: [:0]u8,
     /// The device of `root`; file IDs on other devices are hashed.
     dev: u64,
+    /// A descriptor for `root`, held by the server for every tree reaching
+    /// it (`Server.holdRoot`), which names resolve beneath; -1 for IPC$, or
+    /// a tree made without one (tests), whose names walk `root` from `/`.
+    root_fd: vfs.Fd = -1,
     ipc: bool,
     read_only: bool,
 
@@ -266,7 +270,7 @@ pub const Conn = struct {
     fn release(c: *Conn) void {
         files.closeEveryOpen(c);
         var it = c.sessions.valueIterator();
-        while (it.next()) |s| freeSession(c.gpa, s.*);
+        while (it.next()) |s| freeSession(c.srv, c.gpa, s.*);
         c.sessions.deinit(c.gpa);
         c.opens.map.deinit(c.gpa);
     }
@@ -1189,7 +1193,7 @@ pub fn logoff(c: *Conn, s: *Session) void {
     files.closeSessionOpens(c, s.id);
     c.srv.unwatchSession(c.id, s.id);
     _ = c.sessions.remove(s.id);
-    freeSession(c.gpa, s);
+    freeSession(c.srv, c.gpa, s);
 }
 
 /// TREE_DISCONNECT: close the tree's handles, then forget it.
@@ -1197,18 +1201,19 @@ pub fn disconnectTree(c: *Conn, s: *Session, t: *Tree) void {
     files.closeTreeOpens(c, t);
     c.srv.unwatchTree(c.id, s.id, t.id);
     _ = s.trees.remove(t.id);
-    freeTree(c.gpa, t);
+    freeTree(c.srv, c.gpa, t);
 }
 
-fn freeTree(gpa: Allocator, t: *Tree) void {
+fn freeTree(srv: *Server, gpa: Allocator, t: *Tree) void {
+    if (t.root_fd >= 0) srv.releaseRoot(t.root_fd);
     gpa.free(t.share);
     gpa.free(t.root);
     gpa.destroy(t);
 }
 
-fn freeSession(gpa: Allocator, s: *Session) void {
+fn freeSession(srv: *Server, gpa: Allocator, s: *Session) void {
     var it = s.trees.valueIterator();
-    while (it.next()) |t| freeTree(gpa, t.*);
+    while (it.next()) |t| freeTree(srv, gpa, t.*);
     s.trees.deinit(gpa);
     if (s.auth) |*a| a.deinit();
     gpa.free(s.mech_types);
@@ -1645,7 +1650,7 @@ fn testShare(t: *TestConn, tmp: *testing.TmpDir) !void {
     errdefer gpa.free(root);
     const tree = try gpa.create(Tree);
     tree.* = .{ .id = 3, .share = try gpa.dupe(u8, "data"), .root = root, .dev = (try vfs.statPath(root)).dev, .ipc = false, .read_only = false };
-    freeTree(gpa, s.trees.get(3).?);
+    freeTree(t.conn.srv, gpa, s.trees.get(3).?);
     try s.trees.put(gpa, 3, tree);
 }
 

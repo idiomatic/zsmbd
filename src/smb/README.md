@@ -186,7 +186,8 @@ baseline `x86_64`, are for them.
 ## Files
 
 - **Confinement:** names are walked one component at a time beneath a
-  descriptor for the share root, and later operations on an open re-walk
+  descriptor for the share root (opened at TREE_CONNECT and held, one per
+  root directory, counted among the server's opens), and later operations on an open re-walk
   its stored path from `/` following no symlink, so the kernel never
   walks more than one component: a local user who swaps a directory for
   a symlink gets the client `STATUS_ACCESS_DENIED`, not a path outside

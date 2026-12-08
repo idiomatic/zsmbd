@@ -1161,8 +1161,17 @@ swaps a directory for a symlink can't send an operation outside the
 share. The same portable walk runs on Linux and macOS:
 
 - The root, an absolute canonical path (from `shareRoot`, section 7.5,
-  which followed only trusted links to reach it), is opened by walking it from `/`
-  with nothing followed (`openStrict`). Each directory is opened only to
+  which followed only trusted links to reach it), is opened once, at
+  TREE_CONNECT, by walking it from `/` with nothing followed
+  (`openStrict`), and held by the server (`Server.holdRoot`): one
+  descriptor per directory (device and inode), shared by every tree that
+  reaches it, counted against the server-wide opens, and closed when its
+  last tree goes (`releaseRoot`). `resolveAt` borrows it, so a name costs
+  only its own components (before, the root's path was walked at every
+  CREATE, most of the server's time on small requests); a result for the
+  root itself gets a copy (`dupFd`). A root moved or replaced after
+  TREE_CONNECT keeps serving its trees from the directory held, which a
+  later TREE_CONNECT doesn't share (another device and inode). Each directory is opened only to
   walk through it, `openat(O_NOFOLLOW | O_DIRECTORY)` with `O_PATH` on
   Linux and `O_SEARCH` (`O_EXEC`) on macOS, which need only search
   permission; where macOS refuses `O_EXEC` (`EINVAL`), it is opened
