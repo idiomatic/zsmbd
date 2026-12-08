@@ -3,7 +3,7 @@
 All notable changes to zsmbd. Versions follow [Semantic Versioning](https://semver.org/);
 the version lives in [build.zig.zon](build.zig.zon), and each release is tagged `vX.Y.Z`.
 
-## Unreleased
+## 0.4.0 (2026-12-08)
 
 ### Added
 - AES-GMAC signing, chosen when the client offers it first, as macOS and Windows do: signed transfers from macOS ran about 60 to 90% faster in a benchmark.

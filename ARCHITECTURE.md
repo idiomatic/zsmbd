@@ -402,7 +402,7 @@ for no password or no user), and `log` (level and `EventKind`).
   loopback), under the connection limits (section 7.1).
 - **Stopping:** idempotent; later `smbd_listen` is `SMBD_ESTOPPED`.
 - **Also:** `smbd_version`, `smbd_hardware_aes`; the shared library is
-  versioned (`libsmbd.0.3.0.dylib`); RLIMIT_NOFILE is the embedder's
+  versioned (`libsmbd.0.4.0.dylib`); RLIMIT_NOFILE is the embedder's
   (section 7.6).
 
 ### Open-file nodes
