@@ -12,6 +12,7 @@ the version lives in [build.zig.zon](build.zig.zon), and each release is tagged 
 - `zsmbw`, the client workload ([test/clients](test/clients/README.md)): `zig build clients` cross-compiles it for macOS and Windows guests, where it checks the OS's own SMB client step by step through file APIs; `zsmbw client` also mounts the shares, checks the connection, and runs the OS's copy tools.
 
 ### Changed
+- Interim (`STATUS_PENDING`) responses are no longer signed, as MS-SMB2 advises; clients don't verify them.
 - Each share's root is opened once, at connect, and held, so a request no longer walks the root's path: in a benchmark, `stat` latency fell by about a fifth and small-file creation and listing ran about twice as fast.
 - CI pins its Fedora and Alpine images by digest in every job.
 - `zig build check` is described as building without running.
@@ -40,6 +41,7 @@ the version lives in [build.zig.zon](build.zig.zon), and each release is tagged 
 - `serve --web`, `zsmbd web start` and `web stop`, and the control socket's `web start`, `web stop`, and `msg` replies: run `zsmbd web` instead.
 
 ### Fixed
+- The package embedders fetch (`build.zig.zon`'s `.paths`) now carries LICENSE.
 - A share changed under a name spelled in another case, Unicode included, now reconnects the clients using it, as connecting matches names.
 - The web console's kick answers 502, as its other calls do, when `serve` runs but can't be asked.
 - CI checks the downloaded Zig's SHA-256 itself and refuses a malformed pin, rather than relying on `sha256sum -c`, which on macOS passes a malformed line.
@@ -48,7 +50,7 @@ the version lives in [build.zig.zon](build.zig.zon), and each release is tagged 
 - `zsmbw`'s `readonly-attr` step clears the read-only attribute when it fails, so its file can be removed.
 - `zsmbw` reports a copy tool it can't start as a failed step and still prints its summary, and on Windows requires a connection for both shares.
 - `zsmbw` prints `ENOTSUP` (not `EENOTSUP`) and says which option is missing its value.
-- The interoperability tests time out a refusal or a stop that hangs instead of stalling, and check that `serve --user` keeps no permitted capabilities.
+- The interoperability tests time out every `smbclient` and console request, and a stop that hangs, instead of stalling, and check that `serve --user` keeps no permitted capabilities.
 - The layering test decodes escaped import paths and refuses unknown named modules.
 - A file swapped for a FIFO or a device just as a client opens it is refused at once, instead of stalling that client's connection.
 - Deleting a file when its last handle closes, renaming, and cleaning up after a failed create no longer hold the server-wide lock while walking long paths, so one deep or slow path doesn't stall other clients.
@@ -59,7 +61,7 @@ the version lives in [build.zig.zon](build.zig.zon), and each release is tagged 
 - Deleting a symbolic link to a read-only file works the same whether delete-on-close is requested at open or later.
 - Clients can delete a read-only file when they ask to ignore the read-only attribute (FileDispositionInformationEx), as Windows allows.
 - A password changed while a client was signing in with the old one no longer leaves that client signed in.
-- A failed sign-in no longer keeps a connection open past the 60-second sign-in deadline; such a client is dropped without an answer.
+- A failed sign-in no longer keeps a connection open past the 60-second sign-in deadline: a logon whose turn in its host's queue would come later isn't checked at all, and the client is dropped without an answer at the deadline, so opening more connections doesn't check more guesses.
 - Session keys copied for pending change notifications, and the hashing contexts of a sign-in, are wiped from memory when no longer needed.
 - Share, user, and server names that aren't valid UTF-8 no longer break the web console's activity view; they show with replacement characters.
 - The activity view's open count now includes named-pipe (`IPC$`) opens.
@@ -83,7 +85,7 @@ the version lives in [build.zig.zon](build.zig.zon), and each release is tagged 
 - Many sessions and trees no longer slow every connection's teardown, or the activity view: each connection's rows are kept apart, so dropping or listing them costs only its own.
 - A share's path follows a symbolic link only where root or the server's own user put it, so another user who can write beside a share's root can't redirect the share; a share reached through anyone else's link, or through a link inside another share (which that share's clients could have moved there), is unavailable until given its real path.
 - Reads and edits by root's CLI and console follow a symbolic link to the users or config file only where root put it, read only a regular file (in a directory another user owns, not a hard-linked one), refuse an edit when the file was replaced or changed since it was read, and a file in a directory another user owns goes to that user (so `serve --user NAME`'s users file stays readable by NAME).
-- `serve --user` hands its control socket to NAME without a window in which NAME could redirect the change of owner.
+- `serve --user` hands its control socket to NAME without a window in which NAME could redirect the change of owner, or where root makes the socket.
 - A change `serve` can't apply (it can't read its files, say) is no longer counted as applied: the control socket answers `err`, the CLI warns that the change is saved but not applied, and the console logs it.
 - Interrupted system calls are retried in every file operation, not just opens, reads, and writes.
 - A failed SMB listen blamed missing root for any error; the hint now fits the error.

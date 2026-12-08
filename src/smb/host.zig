@@ -28,7 +28,6 @@ pub const Share = struct {
     }
 };
 
-/// Frees a share list returned by `Host.listShares`.
 /// The share `name` names in `shares`: the one spelled so, else one equal
 /// under Unicode simple case folding. A host may list names that differ only
 /// in case (zsmbd's store refuses them), and each stays reachable by its own
@@ -39,6 +38,7 @@ pub fn findShare(shares: []const Share, name: []const u8) ?Share {
     return null;
 }
 
+/// Frees a share list returned by `Host.listShares`.
 pub fn freeShares(gpa: Allocator, shares: []const Share) void {
     for (shares) |s| s.free(gpa);
     gpa.free(shares);

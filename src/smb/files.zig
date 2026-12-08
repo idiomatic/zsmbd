@@ -1191,7 +1191,9 @@ fn entryInfo(ctx: *Ctx, o: *Open, name: []const u8) !?vfs.Info {
         // a symlink to the root): nothing above the share shows.
         const self = try vfs.statFd(o.fd);
         if (isRoot(ctx.srv(), o)) return self;
-        const root = try vfs.statPath(ctx.tree.root);
+        // The directory the tree connected to (held), not what its path
+        // names now.
+        const root = if (ctx.tree.root_fd >= 0) try vfs.statFd(ctx.tree.root_fd) else try vfs.statPath(ctx.tree.root);
         if (self.dev == root.dev and self.ino == root.ino) return self;
         // By its path, physical and beneath the root, not the kernel's
         // `..`: the directory may have been moved out of the share.
@@ -1469,8 +1471,11 @@ fn nameInfo(out: *Buf, prefix: []const u8, rel: []const u8) !void {
 
 fn queryFs(ctx: *Ctx, o: *Open, class: u8, out: *Buf) !?u32 {
     if (o.kind == .pipe) return Status.invalid_parameter;
-    const fd = if (o.fd >= 0) o.fd else try vfs.openDir(ctx.tree.root);
-    defer if (fd != o.fd) vfs.closeFd(fd);
+    // The open's file system, else (an attribute-only open) the share's,
+    // through the root the tree connected to.
+    const opened = o.fd < 0 and ctx.tree.root_fd < 0;
+    const fd = if (o.fd >= 0) o.fd else if (ctx.tree.root_fd >= 0) ctx.tree.root_fd else try vfs.openDir(ctx.tree.root);
+    defer if (opened) vfs.closeFd(fd);
     const bps: u32 = 512;
     switch (class) {
         FsInfo.volume => {
@@ -3634,6 +3639,29 @@ test "a replacing rename checks the target under the lock it renames in" {
     try testing.expectEqualStrings("art", f.body()[16..]);
 }
 
+test "an open finds what was planned for, not a FIFO swapped in since" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const gpa = testing.allocator;
+    try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "x", .data = "art" });
+    const res = try vfs.resolve(gpa, f.tree.root, "x");
+    defer res.deinit(gpa);
+    const req: CreateRequest = .{ .desired = Access.read_attributes, .attrs = 0, .share = share_all, .disp = Disposition.open, .opts = 0 };
+    const p = (plan(req, res.info)).ok;
+    // Swapped for a FIFO after the walk; an open for attributes alone,
+    // which takes no descriptor when the host refuses one, still sees it.
+    try f.tmp.dir.deleteFile(testing.io, "x");
+    const posix = struct {
+        extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+    };
+    try testing.expectEqual(@as(c_int, 0), posix.mkfifo(res.path, 0o600));
+    const o = try newOpen(&f.ctx, .file, "x", res.path, Access.read_attributes, req);
+    defer discardOpen(gpa, o);
+    const got = try attachFile(&f.ctx, o, &res, p);
+    try testing.expectEqual(Status.access_denied, got.fail);
+}
+
 test "a rename whose target's directory moved after its walk walks again" {
     var f: Fixture = undefined;
     try f.init();
@@ -3663,6 +3691,29 @@ test "a rename whose target's directory moved after its walk walks again" {
     try testing.expect(f.exists("d/x"));
     try testing.expect(!f.exists("e/x"));
     try f.expectName(x.fid, "d\\x");
+}
+
+test "a root replaced after TREE_CONNECT doesn't change what `..` of the root shows" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.tmp.dir.createDir(testing.io, "share", .default_dir);
+    var t = try f.subtree(4, "share", false);
+    defer testing.allocator.free(t.root);
+    f.ctx.tree = &t;
+    defer f.ctx.tree = &f.tree;
+    // The root, reached through a link in it.
+    try f.tmp.dir.symLink(testing.io, ".", "share/lnk", .{ .is_directory = true });
+    const d = try f.create("lnk", Access.read_data, share_all, Disposition.open, CreateOptions.directory_file);
+    try testing.expectEqual(Status.success, d.status);
+    const o = f.conn.opens.map.get(d.fid.volatile_).?;
+    // Then the share's path names another directory.
+    try f.tmp.dir.rename("share", f.tmp.dir, "old", testing.io);
+    try f.tmp.dir.createDir(testing.io, "share", .default_dir);
+    const self = try vfs.statFd(o.fd);
+    const up = (try entryInfo(&f.ctx, o, "..")).?;
+    try testing.expectEqual(self.ino, up.ino);
+    try testing.expectEqual(Status.success, try f.close(d.fid));
 }
 
 test "a replaced target that changed between its judging and the lock is refused" {

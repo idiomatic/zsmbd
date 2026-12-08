@@ -287,6 +287,9 @@ pub const OpenMode = enum {
             },
             .CLOEXEC = true,
             .NOFOLLOW = true,
+            // A terminal swapped in is refused after the open; meanwhile
+            // it mustn't become the server's controlling terminal.
+            .NOCTTY = true,
         };
     }
 };
@@ -1031,6 +1034,10 @@ pub fn dupFd(fd: Fd) Error!Fd {
     return sys(c.fcntl, .{ fd, c.F.DUPFD_CLOEXEC, @as(c_int, 0) });
 }
 
+/// Walks started again at the root, counted in tests only, so they can
+/// check a walk's cost.
+var restarts: usize = 0;
+
 /// `resolve`'s state.
 const Walk = struct {
     gpa: Allocator,
@@ -1042,6 +1049,10 @@ const Walk = struct {
     dir: Fd = -1,
     /// Its physical host path.
     phys: std.ArrayList(u8) = .empty,
+    /// The device and inode of each directory below the root on `phys`,
+    /// as the walk found them, so a `..` takes the kernel's parent and
+    /// checks it is the one walked through (`up`).
+    ids: std.ArrayList([2]u64) = .empty,
     /// The components to walk, '/'-separated, from `pos` on.
     todo: []u8 = &.{},
     pos: usize = 0,
@@ -1054,6 +1065,7 @@ const Walk = struct {
         if (w.dir >= 0 and w.dir != w.root_fd) closeFd(w.dir);
         if (w.root_fd >= 0 and !w.borrowed) closeFd(w.root_fd);
         w.phys.deinit(w.gpa);
+        w.ids.deinit(w.gpa);
         w.gpa.free(w.todo);
         if (w.link) |l| w.gpa.free(l);
     }
@@ -1061,7 +1073,9 @@ const Walk = struct {
     /// Start (again) at the root, with `todo` left to walk, which it
     /// takes, failing or not.
     fn restart(w: *Walk, todo: []u8) !void {
+        if (builtin.is_test) restarts += 1;
         w.phys.clearRetainingCapacity();
+        w.ids.clearRetainingCapacity();
         w.phys.appendSlice(w.gpa, w.root) catch |e| {
             w.gpa.free(todo);
             return e;
@@ -1143,16 +1157,42 @@ const Walk = struct {
             w.dir = next;
             if (w.phys.items.len > 1) try w.phys.append(w.gpa, '/');
             try w.phys.appendSlice(w.gpa, name);
+            try w.ids.append(w.gpa, .{ i.dev, i.ino });
             w.pos = w.todo.len - rest.len;
         }
     }
 
-    /// A `..` from a link's target, with `rest` left after it: the walk
-    /// starts again at the root with the physical parent of the directory
-    /// reached, then `rest`. Above the share's root is AccessDenied, as
-    /// for a target that leaves it.
+    /// A `..` from a link's target, with `rest` left after it: the
+    /// physical parent of the directory reached, the kernel's `..` when it
+    /// is the directory the walk came through (so a chain of them costs one
+    /// step each), else the walk starts again at the root with the parent's
+    /// path, then `rest`. Above the share's root is AccessDenied, as for a
+    /// target that leaves it.
     fn up(w: *Walk, rest: []const u8) Error!void {
         if (w.phys.items.len <= w.root.len) return error.AccessDenied;
+        if (w.ids.items.len == w.physDepth()) fast: {
+            const n = w.ids.items.len;
+            const parent: Fd = if (n == 1) w.root_fd else p: {
+                const fd = step(w.dir, "..") catch break :fast;
+                const i = statFd(fd) catch {
+                    closeFd(fd);
+                    break :fast;
+                };
+                const want = w.ids.items[n - 2];
+                if (i.dev != want[0] or i.ino != want[1]) {
+                    closeFd(fd);
+                    break :fast;
+                }
+                break :p fd;
+            };
+            if (w.dir != w.root_fd) closeFd(w.dir);
+            w.dir = parent;
+            w.ids.items.len = n - 1;
+            const slash = std.mem.lastIndexOfScalar(u8, w.phys.items, '/').?;
+            w.phys.items.len = if (n == 1) w.root.len else slash;
+            w.pos = w.todo.len - rest.len;
+            return;
+        }
         const at = if (std.mem.eql(u8, w.root, "/")) w.phys.items[1..] else w.phys.items[w.root.len + 1 ..];
         const parent = if (std.mem.lastIndexOfScalar(u8, at, '/')) |k| at[0..k] else at[0..0];
         const todo = if (parent.len == 0)
@@ -1162,6 +1202,12 @@ const Walk = struct {
         else
             try std.fmt.allocPrint(w.gpa, "{s}/{s}", .{ parent, rest });
         try w.restart(todo);
+    }
+
+    /// How many components `phys` has below the root.
+    fn physDepth(w: *const Walk) usize {
+        const below = w.phys.items[w.root.len..];
+        return std.mem.count(u8, below, "/") + @intFromBool(std.mem.eql(u8, w.root, "/") and below.len > 0);
     }
 
     /// Follow the symlink `name` in `w.dir`, with `rest` left after it:
@@ -1829,6 +1875,40 @@ test "a share's root follows only symlinks root or the server put there" {
     try dir.symLink(io, "loop", "loop", .{});
     try std.testing.expectError(error.AccessDenied, shareRoot(gpa, try e.tmpPath("loop"), &.{}));
     try std.testing.expectError(error.NotFound, shareRoot(gpa, "", &.{}));
+}
+
+test "a target's .. costs one step, not a walk from the root" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var e: Escape = undefined;
+    try e.init();
+    defer e.deinit();
+    const dir = e.tmp.dir;
+    // `s` leads 30 directories deep; `x` climbs back out of it, a
+    // physical `..` at a time, to the root's `f`.
+    var at: std.ArrayList(u8) = .empty;
+    defer at.deinit(gpa);
+    try at.appendSlice(gpa, "share");
+    var x: std.ArrayList(u8) = .empty;
+    defer x.deinit(gpa);
+    try x.appendSlice(gpa, "s/");
+    for (0..30) |_| {
+        try at.appendSlice(gpa, "/d");
+        try dir.createDir(io, at.items, .default_dir);
+        try x.appendSlice(gpa, "../");
+    }
+    try x.appendSlice(gpa, "f");
+    try dir.writeFile(io, .{ .sub_path = "share/f", .data = "f" });
+    try dir.symLink(io, at.items["share/".len..], "share/s", .{ .is_directory = true });
+    try dir.symLink(io, x.items, "share/x", .{});
+    restarts = 0;
+    const r = try resolve(gpa, e.root, "x");
+    defer r.deinit(gpa);
+    const want = try e.path("share/f");
+    defer gpa.free(want);
+    try std.testing.expectEqualStrings(want, r.path);
+    // The walk's start, then each link's; none for each `..`.
+    try std.testing.expectEqual(@as(usize, 3), restarts);
 }
 
 test "a target's .. after a symlinked name is taken physically, as the kernel does" {

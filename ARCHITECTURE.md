@@ -425,13 +425,17 @@ errors with `auth.describe`.
 - **Login timing.** An unknown user still costs the NTLMv2 HMACs against a
   stand-in hash that never matches, so timing doesn't reveal which names
   exist. Failed SMB logons are paced per host (an IPv4 address or an IPv6
-  /64), across all its connections: each waits until 500 ms
-  (`Server.logon_delay`) after that host's previous failure is answered
-  (`Server.logonWait`), so a host gets about two guesses a second however
-  many connections it opens. A wait that would end past the connection's
-  sign-in deadline ends at it instead, and `serve` drops the connection
-  unanswered, so no client stays unsigned-in past 60 s; the dropped guess
-  still took its slot. Successes never wait. The table holds at most
+  /64), across all its connections: before its proof is checked, a logon
+  takes the slot 500 ms (`Server.logon_delay`) after that host's previous
+  one (`Server.logonWait`); a failure is answered at its slot, and a
+  success gives the slot back (`Server.logonRelease`) and never waits, so
+  a host gets about two guesses a second however many connections it
+  opens. A slot that would come after the connection's sign-in deadline
+  isn't taken and the proof isn't checked: the connection waits for its
+  deadline and `serve` drops it unanswered, so no client stays
+  unsigned-in past 60 s, and a flood of connections, each dropped at its
+  deadline, checks no more guesses than the slots allow (a correct guess
+  would otherwise be told apart by its prompt answer). The table holds at most
   1,024 hosts; past that, a host's failure waits 500 ms on its own
   connection. The console's 256-bit sign-in token needs no such delay.
 - **Limit:** a host flooding failures delays its own later failures,
@@ -751,7 +755,8 @@ reply a task hand-off, and the host is in trouble by then.
   constant-time; sessions
   without a key never verify), or get `STATUS_ACCESS_DENIED`.
 - Replies are signed on signing sessions, whenever the request was signed,
-  and for the final SESSION_SETUP and LOGOFF; each response's `Signer` is a
+  and for the final SESSION_SETUP and LOGOFF, but never an interim
+  (`STATUS_PENDING`) response; each response's `Signer` is a
   copy, since the request may have ended the session. An error reply uses
   the session the chain had found.
 - A transform frame (`transformSession`, `unseal`) must name a session with
@@ -936,8 +941,9 @@ and nothing encrypted, built from `std`'s AES and GHASH so the Signature
 field is hashed as zeros without copying the message). GMAC's nonce is the
 message ID, then a little-endian 32-bit field with bit 0 set for the
 server's messages and bit 1 for a CANCEL (`conn.gmacNonce`, MS-SMB2
-3.1.4.1); a nonce must never repeat under a key, so an interim response,
-whose final response shares its message ID, goes unsigned under GMAC.
+3.1.4.1); a nonce must never repeat under a key, and an interim response,
+whose final response shares its message ID, goes unsigned, as MS-SMB2
+3.3.4.2 advises under either algorithm.
 Encryption uses AES-CCM
 (`crypto.ccmEncrypt`, written in Zig because `std` lacks SMB's 11-byte
 nonce) or AES-128-GCM (`crypto.gcmEncrypt`, over `std`). The preauth chain
@@ -1556,17 +1562,20 @@ for what only it knows.
   (`listenOwned`): it makes a private directory beside the socket
   (`.N`, N one of 36 letters and digits tried from a random one, mode
   0700, checked after opening to be root's with no group or other bits),
-  binds `.N/s` in it, gives that
+  binds `s` in it through its descriptor (`bindIn`: a forked child
+  `fchdir`s to the descriptor and binds the relative name, calling only
+  async-signal-safe functions, so a link NAME swaps in for `.N` isn't
+  followed and root makes no socket elsewhere; `fchdir` in `serve` itself
+  would move its other threads' current directory, macOS has no public
+  `bindat`, and `/proc/self/fd` is missing in some containers), gives that
   to NAME through the directory's descriptor (`fchownat`, not following
   links), renames it to the socket's name (replacing whatever NAME put
   there), and removes the directory. A chown by path could be sent to
   another file by NAME renaming a hard link over the name. If a step
   fails, `serve` runs without a socket and warns, as for other socket
-  failures. The path bound puts `.N/s` in place of the socket's name, so
-  it is at most 3 bytes longer than the socket's (a one-byte name), and a
-  socket path within the 100-byte limit binds within macOS's 104 (NUL
-  included): Zig's `UnixAddress` checks Linux's 108 and its listen panics
-  past macOS's, so `Listener.start` checks the 100 bytes itself. Clients check the server's user first (`control.trusts`),
+  failures. Zig's `UnixAddress` checks Linux's 108-byte limit and its
+  listen panics past macOS's 104, so `Listener.start` checks the 100
+  bytes itself. Clients check the server's user first (`control.trusts`),
   which is the user who called `listen` (`SO_PEERCRED`, `getpeereid`):
   every client trusts a socket bound by itself or root, and so a `serve
   --user`'s, which binds as root before it drops; a root client also

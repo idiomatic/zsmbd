@@ -153,16 +153,20 @@ pub const Activity = struct {
     }
 };
 
-/// One row of the activity view: a valid session or one of its trees. The
-/// rows mirror `Conn.sessions`, which only the connection's thread may read.
 /// A share root held open for the trees that reach it (`Server.holdRoot`).
 const HeldRoot = struct {
     dev: u64,
     ino: u64,
+    /// The physical path it was opened by, owned: some file systems
+    /// (overlayfs without `xino`, some FUSE mounts) give two directories
+    /// one device and inode.
+    path: []u8,
     fd: vfs.Fd,
     trees: usize,
 };
 
+/// One row of the activity view: a valid session or one of its trees. The
+/// rows mirror `Conn.sessions`, which only the connection's thread may read.
 const Watch = struct {
     conn_id: u64,
     session_id: u64,
@@ -494,7 +498,10 @@ pub const Server = struct {
         for (srv.watch.values()) |*rows| Watch.freeRows(rows, srv.gpa);
         srv.watch.deinit(srv.gpa);
         srv.logon_slots.deinit(srv.gpa);
-        for (srv.roots.items) |r| vfs.closeFd(r.fd);
+        for (srv.roots.items) |r| {
+            vfs.closeFd(r.fd);
+            srv.gpa.free(r.path);
+        }
         srv.roots.deinit(srv.gpa);
         std.crypto.secureZero(u8, &srv.digest_key);
     }
@@ -508,7 +515,7 @@ pub const Server = struct {
     /// Hold share root `path` open for a tree, so resolving a name beneath
     /// it starts at a descriptor rather than walking the root from `/`
     /// again (`vfs.resolveAt`). One descriptor serves every tree that
-    /// reaches the same directory (device and inode), counted against the
+    /// reaches the same directory (device, inode, and path), counted against the
     /// server's opens; a directory the root's path no longer names (a share
     /// moved, or its root replaced) gets its own. Release with
     /// `releaseRoot`.
@@ -520,7 +527,7 @@ pub const Server = struct {
         };
         srv.lock();
         defer srv.unlock();
-        for (srv.roots.items) |*r| if (r.dev == i.dev and r.ino == i.ino) {
+        for (srv.roots.items) |*r| if (r.dev == i.dev and r.ino == i.ino and std.mem.eql(u8, r.path, path)) {
             vfs.closeFd(fd);
             r.trees += 1;
             return r.fd;
@@ -531,7 +538,12 @@ pub const Server = struct {
             vfs.closeFd(fd);
             return error.TooManyOpens;
         }
-        srv.roots.append(srv.gpa, .{ .dev = i.dev, .ino = i.ino, .fd = fd, .trees = 1 }) catch {
+        const owned = srv.gpa.dupe(u8, path) catch {
+            vfs.closeFd(fd);
+            return error.OutOfMemory;
+        };
+        srv.roots.append(srv.gpa, .{ .dev = i.dev, .ino = i.ino, .path = owned, .fd = fd, .trees = 1 }) catch {
+            srv.gpa.free(owned);
             vfs.closeFd(fd);
             return error.OutOfMemory;
         };
@@ -548,6 +560,7 @@ pub const Server = struct {
             r.trees -= 1;
             if (r.trees == 0) {
                 vfs.closeFd(r.fd);
+                srv.gpa.free(r.path);
                 _ = srv.roots.swapRemove(k);
                 srv.files -= 1;
             }
@@ -577,12 +590,17 @@ pub const Server = struct {
     /// When a host's latest failed logon is answered.
     pub const LogonSlot = struct { host: HostKey, at: Io.Timestamp };
 
-    /// How long a failed logon from `host` at `now` (awake clock) waits
-    /// before its answer: until `logon_delay` after the same host's
-    /// previous failure is answered, so a host's failures are answered one
-    /// per `logon_delay` however many connections it opens. A connection
-    /// without a host (a test's) waits `logon_delay`.
-    pub fn logonWait(srv: *Server, host: ?HostKey, now: Io.Timestamp) Io.Duration {
+    /// Takes a slot for a logon from `host` at `now` (awake clock), before
+    /// its proof is checked: how long it waits if it fails, until
+    /// `logon_delay` after the same host's previous slot, so a host's
+    /// proofs are checked at most one per `logon_delay` however many
+    /// connections it opens. Null, taking nothing, when that is past `by`
+    /// (the connection's sign-in deadline): the proof isn't checked at
+    /// all, so connections dropped at their deadline can't each check a
+    /// guess. A logon that doesn't fail gives its slot back
+    /// (`logonRelease`). A connection without a host (a test's) waits
+    /// `logon_delay`.
+    pub fn logonWait(srv: *Server, host: ?HostKey, now: Io.Timestamp, by: ?Io.Timestamp) ?Io.Duration {
         const key = host orelse return srv.logon_delay;
         srv.lock();
         defer srv.unlock();
@@ -594,14 +612,29 @@ pub const Server = struct {
             } else i += 1;
         }
         for (srv.logon_slots.items) |*s| if (s.host.eql(key)) {
-            s.at = s.at.addDuration(srv.logon_delay);
-            return now.durationTo(s.at);
+            const at = s.at.addDuration(srv.logon_delay);
+            if (by) |b| if (at.compare(.gt, b)) return null;
+            s.at = at;
+            return now.durationTo(at);
         };
+        if (by) |b| if (now.addDuration(srv.logon_delay).compare(.gt, b)) return null;
         // Each slot is a host with a failure answered in the future, so a
         // connection's worth bounds them; past that, a host just waits.
         if (srv.logon_slots.items.len < max_connections)
             srv.logon_slots.append(srv.gpa, .{ .host = key, .at = now.addDuration(srv.logon_delay) }) catch {};
         return srv.logon_delay;
+    }
+
+    /// A logon from `host` that took a slot (`logonWait`) didn't fail: the
+    /// host's queue is one `logon_delay` shorter.
+    pub fn logonRelease(srv: *Server, host: ?HostKey) void {
+        const key = host orelse return;
+        srv.lock();
+        defer srv.unlock();
+        for (srv.logon_slots.items) |*s| if (s.host.eql(key)) {
+            s.at = s.at.addDuration(.{ .nanoseconds = -srv.logon_delay.nanoseconds });
+            return;
+        };
     }
 
     pub fn nowMs(srv: *Server) i64 {
@@ -1582,6 +1615,31 @@ test "a changed password makes the user's sessions stale" {
     try testing.expectEqual(@as(usize, 0), try srv.reconcileUser("art"));
 }
 
+test "a logon slot past the sign-in deadline isn't taken, and a success gives its slot back" {
+    var t: conn_mod.TestConn = undefined;
+    try t.init();
+    defer t.deinit();
+    const srv = &t.srv;
+    srv.logon_delay = .fromMilliseconds(500);
+    const ms = Io.Duration.fromMilliseconds;
+    const hal: HostKey = .of(try .parse("192.0.2.1", 445));
+    const now: Io.Timestamp = .fromNanoseconds(1_000_000_000_000);
+    const by = now.addDuration(ms(1200));
+    try testing.expectEqual(ms(500), srv.logonWait(hal, now, by).?);
+    try testing.expectEqual(ms(1000), srv.logonWait(hal, now, by).?);
+    // The third would wait past the deadline: refused, taking nothing, so
+    // a flood of connections checks no more guesses than the delay allows.
+    try testing.expectEqual(@as(?Io.Duration, null), srv.logonWait(hal, now, by));
+    try testing.expectEqual(@as(?Io.Duration, null), srv.logonWait(hal, now, by));
+    // One that succeeded gives its slot back.
+    srv.logonRelease(hal);
+    try testing.expectEqual(ms(1000), srv.logonWait(hal, now, by).?);
+    // A deadline that the delay alone passes takes no slot.
+    srv.logonRelease(hal);
+    srv.logonRelease(hal);
+    try testing.expectEqual(@as(?Io.Duration, null), srv.logonWait(hal, now, now.addDuration(ms(100))));
+}
+
 test "a host's failed logons are answered one per delay" {
     var t: conn_mod.TestConn = undefined;
     try t.init();
@@ -1594,18 +1652,18 @@ test "a host's failed logons are answered one per delay" {
     const now: Io.Timestamp = .fromNanoseconds(1_000_000_000_000);
     // Three at once from one host queue behind each other; another host
     // waits only its own delay.
-    try testing.expectEqual(ms(500), srv.logonWait(hal, now));
-    try testing.expectEqual(ms(1000), srv.logonWait(hal, now));
-    try testing.expectEqual(ms(1500), srv.logonWait(hal, now));
-    try testing.expectEqual(ms(500), srv.logonWait(art, now));
+    try testing.expectEqual(ms(500), srv.logonWait(hal, now, null).?);
+    try testing.expectEqual(ms(1000), srv.logonWait(hal, now, null).?);
+    try testing.expectEqual(ms(1500), srv.logonWait(hal, now, null).?);
+    try testing.expectEqual(ms(500), srv.logonWait(art, now, null).?);
     // A second later, half a second of the queue is left.
-    try testing.expectEqual(ms(1000), srv.logonWait(hal, now.addDuration(ms(1000))));
+    try testing.expectEqual(ms(1000), srv.logonWait(hal, now.addDuration(ms(1000)), null).?);
     // Once the queue has passed, a failure waits the delay again, and the
     // table forgets the hosts.
     const later = now.addDuration(ms(10_000));
-    try testing.expectEqual(ms(500), srv.logonWait(art, later));
+    try testing.expectEqual(ms(500), srv.logonWait(art, later, null).?);
     try testing.expectEqual(@as(usize, 1), srv.logon_slots.items.len);
-    try testing.expectEqual(ms(500), srv.logonWait(null, later));
+    try testing.expectEqual(ms(500), srv.logonWait(null, later, null).?);
 }
 
 test "a share root is held once for every tree that reaches it" {

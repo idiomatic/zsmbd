@@ -33,7 +33,8 @@ pub const Env = struct {
     runSteps: *const fn (gpa: Allocator, io: Io, rw_root: []const u8, ro_root: []const u8, r: *Report) anyerror!void,
 };
 
-/// One line of stdin, without its line ending, unechoed at a terminal.
+/// One line of stdin, without its line ending, unechoed at a terminal;
+/// PasswordNotUtf8 unless it is UTF-8.
 pub fn readPassword(gpa: Allocator, io: Io, os: type) ![]u8 {
     const stdin = Io.File.stdin();
     const tty = stdin.isTty(io) catch false;
@@ -50,6 +51,7 @@ pub fn readPassword(gpa: Allocator, io: Io, os: type) ![]u8 {
     if (tty) std.debug.print("\n", .{});
     const pw = std.mem.trimEnd(u8, line, "\r");
     if (pw.len == 0) return error.NoPassword;
+    if (!std.unicode.utf8ValidateSlice(pw)) return error.PasswordNotUtf8;
     return gpa.dupe(u8, pw);
 }
 

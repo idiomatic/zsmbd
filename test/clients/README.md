@@ -61,7 +61,11 @@ zsmbw client HOST [--expect signed|encrypted]
 ```
 
 Defaults: `signed`, `hal`, and 4450. The password is one line of stdin
-(unechoed when typed); `client` runs on macOS and Windows only, a usage
+(unechoed when typed). HOST, the user, and the password must be UTF-8:
+the host, user, and password reach PowerShell as UTF-8, and a password
+typed in another console code page would become another password, so
+it is refused (exit 1; `chcp 65001` sets the console to UTF-8), as is a
+HOST or user that isn't (exit 2). `client` runs on macOS and Windows only, a usage
 error elsewhere. Its own lines come before and after the steps':
 
 ```bash

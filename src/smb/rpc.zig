@@ -4,6 +4,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const wire = @import("../shared/wire.zig");
+const fold = @import("../shared/fold.zig");
 const Buf = wire.Buf;
 
 pub const ShareEntry = struct {
@@ -350,8 +351,14 @@ fn netrShareGetInfo(b: *Buf, stub: []const u8, shares: []const ShareEntry) !bool
     const name = wire.utf16ToUtf8(fba.allocator(), name16) catch return false;
 
     const base = b.len();
+    // As TREE_CONNECT finds a share (`host.findShare`): spelled so, else
+    // equal under Unicode simple case folding.
     var found: ?ShareEntry = null;
-    for (shares) |s| if (std.ascii.eqlIgnoreCase(s.name, name)) {
+    for (shares) |s| if (std.mem.eql(u8, s.name, name)) {
+        found = s;
+        break;
+    };
+    if (found == null) for (shares) |s| if (fold.eql(s.name, name)) {
         found = s;
         break;
     };
@@ -516,6 +523,22 @@ test "NetrShareGetInfo unknown share" {
     defer out.deinit();
     try std.testing.expect(try netrShareGetInfo(&out, stub.items(), &.{.{ .name = "public" }}));
     try std.testing.expectEqual(werr_net_name_not_found, wire.get32(out.items(), 8));
+}
+
+test "NetrShareGetInfo finds a share as TREE_CONNECT does, by Unicode folding" {
+    const gpa = std.testing.allocator;
+    for ([_][]const u8{ "\u{C9}T\u{C9}", "\u{E9}t\u{E9}" }) |asked| {
+        var stub = Buf.init(gpa);
+        defer stub.deinit();
+        try stub.u32_(0);
+        try putString(&stub, 0, asked);
+        try stub.alignTo(4);
+        try stub.u32_(1);
+        var out = Buf.init(gpa);
+        defer out.deinit();
+        try std.testing.expect(try netrShareGetInfo(&out, stub.items(), &.{.{ .name = "\u{E9}t\u{E9}" }}));
+        try std.testing.expectEqual(werr_ok, wire.get32(out.items(), out.len() - 4));
+    }
 }
 
 test "fuzz: DCE/RPC pipe" {

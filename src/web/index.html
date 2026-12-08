@@ -292,6 +292,10 @@ async function loadShares() {
 }
 
 function signedIn() {
+  // A request that failed as the last session ended left its message in
+  // a hidden view; it says nothing about this session.
+  show($("shares-msg"), "");
+  show($("smb-msg"), "");
   $("who").hidden = false;
   $("login-view").hidden = true;
   $("smb-view").hidden = false;

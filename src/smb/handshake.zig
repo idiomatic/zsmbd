@@ -337,20 +337,27 @@ fn setupStep(c: *Conn, s: *Session, client_mode: u8, token: []const u8, out: *Bu
     var lookup: Lookup = .{ .c = c };
     defer std.crypto.secureZero(u8, &lookup.digest);
     const epoch = c.srv.userEpoch();
+    // Slow guessing: each proof takes a slot behind the client host's
+    // earlier ones on any connection (`Server.logonWait`), and a failure's
+    // answer waits for it; each guess needs a new session, so a host gets
+    // one guess per `logon_delay`. A slot past the sign-in deadline isn't
+    // taken, nor the proof checked: the connection waits for its deadline,
+    // when `serve` drops it unanswered.
+    const io = c.srv.io;
+    const now = std.Io.Clock.awake.now(io);
+    const by: ?std.Io.Clock.Timestamp = if (c.pendingDeadline()) |d| d.toClock(io, .awake) else null;
+    const wait = c.srv.logonWait(c.host, now, if (by) |b| b.raw else null) orelse {
+        const deadline: std.Io.Timeout = .{ .deadline = by.? };
+        deadline.sleep(io) catch {};
+        return logonFailure(c, nm);
+    };
+    var failed = false;
+    defer if (!failed) c.srv.logonRelease(c.host);
     var res = ntlm.authenticate(&s.auth.?, nm, &lookup, lookupNtHash) catch |e| switch (e) {
         error.LogonFailure => {
-            // Slow guessing: the answer waits, behind the client host's
-            // earlier failures on any connection (`Server.logonWait`), and
-            // each guess needs a new session, so a host gets one guess per
-            // `logon_delay`. It waits no later than the sign-in deadline,
-            // after which `serve` drops the connection unanswered.
-            const io = c.srv.io;
-            const now = std.Io.Clock.awake.now(io);
-            const wait = c.srv.logonWait(c.host, now);
-            const until: std.Io.Clock.Timestamp = .{ .raw = now.addDuration(wait), .clock = .awake };
-            const by = if (c.pendingDeadline()) |d| d.toClock(io, .awake) else until;
-            const timeout: std.Io.Timeout = .{ .deadline = if (by.compare(.lt, until)) by else until };
-            timeout.sleep(io) catch {};
+            failed = true;
+            const until: std.Io.Timeout = .{ .deadline = .{ .raw = now.addDuration(wait), .clock = .awake } };
+            until.sleep(io) catch {};
             return logonFailure(c, nm);
         },
         error.Malformed => return logonFailure(c, nm),
@@ -1599,7 +1606,7 @@ test "a password changed during a logon refuses the session the old one signed i
     try testing.expectEqual(Status.success, try logon(&t, 2, "hal", "open the pod bay doors", &out));
 }
 
-test "a failed logon's wait ends at the sign-in deadline, unanswered" {
+test "a logon whose slot is past the sign-in deadline goes unchecked and unanswered" {
     const gpa = testing.allocator;
     const io = testing.io;
     var th: host_mod.TestHost = .{ .gpa = gpa };
@@ -1607,7 +1614,8 @@ test "a failed logon's wait ends at the sign-in deadline, unanswered" {
     try th.putUser("hal", "daisy");
     var srv: @import("server.zig").Server = try .init(gpa, io, th.host(), .{ .server_name = "hal9000", .signing_required = false });
     defer srv.deinit();
-    // The wait would last 5 s; the deadline comes first.
+    // Its slot would come in 5 s; the deadline comes first, so the proof
+    // isn't checked: even the right password gets no answer.
     srv.signin_timeout = .{ .raw = .fromMilliseconds(500), .clock = .awake };
     srv.logon_delay = .fromSeconds(5);
     const addr: std.Io.net.IpAddress = try .parse("127.0.0.1", 0);
@@ -1631,7 +1639,7 @@ test "a failed logon's wait ends at the sign-in deadline, unanswered" {
     const neg = try negotiateRequest(gpa, 0, &.{0x0311}, sha512_id, &.{}, &.{});
     defer gpa.free(neg);
     try link.exchange(neg, &out);
-    try testing.expectError(error.EndOfStream, logonVia(link, 1, "hal", "dave", &out));
+    try testing.expectError(error.EndOfStream, logonVia(link, 1, "hal", "daisy", &out));
     const took = start.untilNow(io).raw.toMilliseconds();
     try testing.expect(took >= 400 and took < 3000);
 }

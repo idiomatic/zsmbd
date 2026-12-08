@@ -842,7 +842,9 @@ pub fn serve(c: *Conn) void {
 }
 
 /// Answer one frame and send the answer, leaving `out` ready for the
-/// next; false when the connection ends (its cause logged).
+/// next; false when the connection ends: a failure's cause is logged,
+/// while a reply that ends it (`keep` false) or a missed sign-in deadline
+/// says nothing more here.
 fn answerFrame(c: *Conn, frame: []const u8, out: *Buf) bool {
     var reply = handleFrame(c, frame, out) catch |e| {
         c.srv.log(c.id, .smb, "dropped: {s}", .{@errorName(e)});
@@ -994,10 +996,11 @@ fn walkChain(c: *Conn, frame: []const u8, out: *Buf, enc_sid: ?u64) !bool {
         // A sealed chain is authenticated by the cipher, not signed. A
         // signed request gets a signed reply (MS-SMB2 3.3.4.1.1).
         const signed_req = flags & proto.Flags.signed != 0;
-        // An interim response under AES-GMAC goes unsigned (MS-SMB2
-        // 3.3.4.2): its final response has its message ID, so its nonce.
-        const interim_gmac = res.status == Status.pending and if (res.signer) |sg| sg.key.alg == .gmac else false;
-        const key: ?SignKey = if (chain.encrypted or interim_gmac) null else if (res.signer) |sg| (if (sg.always or signed_req) sg.key else null) else null;
+        // An interim response goes unsigned (MS-SMB2 3.3.4.1.1, 3.3.4.2;
+        // clients skip verifying one, 3.2.5.1.3): under AES-GMAC its final
+        // response, with its message ID, would reuse its nonce.
+        const interim = res.status == Status.pending;
+        const key: ?SignKey = if (chain.encrypted or interim) null else if (res.signer) |sg| (if (sg.always or signed_req) sg.key else null) else null;
         try spans.append(c.gpa, .{ .start = out.len(), .len = one.len(), .key = key });
         try out.bytes(one.items());
         if (!keep) break;
@@ -1294,6 +1297,29 @@ test "the activity view counts a connection's opens while it ends" {
     defer a.deinit();
     try testing.expectEqual(@as(usize, 1), a.connections.len);
     try testing.expectEqual(@as(u32, 0), a.connections[0].opens);
+}
+
+test "a freed tree releases its share root" {
+    var t: TestConn = undefined;
+    try t.init();
+    defer t.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(testing.io, &buf)];
+    const tree = try testing.allocator.create(Tree);
+    tree.* = .{
+        .id = 1,
+        .share = try testing.allocator.dupe(u8, "data"),
+        .root = try testing.allocator.dupeSentinel(u8, dir, 0),
+        .dev = 0,
+        .root_fd = try t.srv.holdRoot(dir),
+        .ipc = false,
+        .read_only = false,
+    };
+    try testing.expectEqual(@as(usize, 1), t.srv.heldRoots());
+    freeTree(&t.srv, testing.allocator, tree);
+    try testing.expectEqual(@as(usize, 0), t.srv.heldRoots());
 }
 
 test "credits: window, reuse, and multi-credit charges" {
@@ -2509,6 +2535,60 @@ test "an AES-GMAC session signs by MS-SMB2 3.1.4.1, and leaves its interims unsi
     try testing.expectEqual(@as(usize, 1), t.conn.notifies.items.len);
     const k = t.conn.notifies.items[0].protection.sign;
     try testing.expectEqual(SignAlg.gmac, k.alg);
+}
+
+test "an AES-CMAC session leaves its interims unsigned too" {
+    var t: TestConn = undefined;
+    try t.init();
+    defer t.deinit();
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try testShare(&t, &tmp);
+    const s = t.conn.sessions.get(7).?;
+    s.protect = .sign;
+    s.sign_alg = .cmac;
+    s.signing_key = @splat(0x5A);
+    t.conn.credits.high = 8;
+    var out = Buf.init(gpa);
+    defer out.deinit();
+    var create: Buf = .init(gpa);
+    defer create.deinit();
+    try create.zeros(hdr);
+    testHeader(create.items(), .create, 1, 0, 0);
+    wire.put64(create.items(), 40, 7);
+    wire.put32(create.items(), 36, 3);
+    try create.u16_(57);
+    try create.zeros(22);
+    try create.u32_(proto.Access.read_data);
+    try create.u32_(0);
+    try create.u32_(7);
+    try create.u32_(1); // open
+    try create.u32_(proto.CreateOptions.directory_file);
+    try create.u16_(hdr + 56);
+    try create.u16_(0);
+    try create.u32_(0);
+    try create.u32_(0);
+    try create.u8_(0);
+    signMessage(create.items(), s.signKey());
+    _ = try processChain(t.conn, create.items(), &out);
+    try testing.expectEqual(Status.success, statusAt(&out, 0));
+    try testing.expect(wire.get32(out.items(), 16) & proto.Flags.signed != 0);
+    const fid = out.items()[hdr + 64 ..][0..16].*;
+    var notify: [hdr + 32]u8 = @splat(0);
+    testHeader(&notify, .change_notify, 2, 0, 0);
+    wire.put64(&notify, 40, 7);
+    wire.put32(&notify, 36, 3);
+    wire.put16(&notify, hdr, 32);
+    wire.put32(&notify, hdr + 4, 4096);
+    @memcpy(notify[hdr + 8 ..][0..16], &fid);
+    wire.put32(&notify, hdr + 24, 0x17);
+    signMessage(&notify, s.signKey());
+    out.clear();
+    _ = try processChain(t.conn, &notify, &out);
+    try testing.expectEqual(Status.pending, statusAt(&out, 0));
+    try testing.expect(wire.get32(out.items(), 16) & proto.Flags.signed == 0);
+    try testing.expectEqualSlices(u8, &@as([16]u8, @splat(0)), out.items()[48..64]);
 }
 
 test "a notify completed in its own compound waits for the interim" {

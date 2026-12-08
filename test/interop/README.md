@@ -29,9 +29,13 @@ config and users files in a temporary directory.
 `serve`'s own control-socket line in its log, and the console is started
 as the `zsmbd` process itself, so its stop can be checked.
 
-Nothing waits forever: a test expecting a refusal runs its command under
-`timeout 30` (coreutils; a timeout, status 124, fails the test), and a
-stop that hasn't ended 30 s after SIGTERM is killed (SIGKILL) and fails.
+No SMB or console client waits forever: a test expecting a refusal runs
+its command under `timeout -k 5 30` (coreutils; a timeout, status 124,
+fails the test), other `smbclient` runs under `timeout -k 5 300` (for
+transfers), and `curl` with `--max-time 30`; a stop that hasn't ended
+30 s after SIGTERM is killed (SIGKILL) and fails. The kernel client's
+commands (`mount`, `cp`, `rsync`, `dd`) have no limit, as a process
+stuck in the kernel can't be killed anyway.
 "No capability is left" means `CapEff` and `CapPrm` are both 0 in every
 thread.
 

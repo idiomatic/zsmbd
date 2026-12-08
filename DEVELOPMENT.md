@@ -36,95 +36,39 @@ From the 2026-12-08 code review and security audit of `831ddef`
 earlier rounds' findings were all fixed or accepted. Each is marked
 Reproduced or Read (from code).
 
-R1 to R5 (the High and Medium findings) are fixed.
+R1 to R7, R10 to R12, and R14 to R18 are fixed; R8 (macOS ACLs), R9 (a
+pending delete through a link blocks its target), and R13 (a
+group-writable root store directory) are accepted as `Limit:` lines in
+[AGENTS.md](AGENTS.md). Of the notes, interims are now unsigned under
+either algorithm, and the misplaced doc comments, `answerFrame`'s
+comment, `O_NOCTTY`, the srvsvc lookup's folding, the Type checks line,
+LICENSE in `.paths`, and tests for `releaseRoot` and `attachFile`'s kind
+check are done. Still open, all minor:
 
-#### Low
-
-* **R6. Held roots keyed by device and inode** (Read): overlayfs without
-  `xino` and some FUSE mounts can give two directories one pair
-  ([server.zig:512](src/smb/server.zig:512)). Fix: also compare the
-  root's path, or don't share descriptors across shares.
-* **R7. Physical `..` in link targets is quadratic** (Reproduced: 99 to
-  209 ms a link): a local user's chain of links stalls a client's
-  requests ([vfs.zig:1150](src/smb/vfs.zig:1150)). Fix: keep the walk's
-  directory stack instead of re-walking.
-* **R8. The trust rule ignores macOS ACLs** (Read): a directory others
-  may write through an ACL counts as trusted
-  ([trust.zig:12](src/shared/trust.zig:12)).
-* **R9. A delete through a link blocks opens of its target** (Read).
-* **R10. `..` listings and file-system queries use the root's path**
-  (Read): not the held descriptor, so after a root is replaced they
-  describe the new directory, against AGENTS.md's Limit
-  ([files.zig:1194](src/smb/files.zig:1194),
-  [files.zig:1472](src/smb/files.zig:1472)).
-* **R11. Failed logons capped by the deadline pace faster than stated**
-  (Reproduced, scaled): one host makes about 4.3 guesses a second, not
-  SECURITY.md's 2, and a longer logon delay no longer slows guessing.
-  Fix: refuse new logons from a host whose queue reaches the deadline,
-  rather than shortening the wait.
-* **R12. The private socket directory is bound by path** (Reproduced in
-  116 restarts): `serve --user`'s account can swap `.N` for a link so
-  root makes a stray socket `s` elsewhere
-  ([control.zig:455](src/control/control.zig:455)). Fix: bind relative to
-  the directory's descriptor (`fchdir` before any thread, or a
-  `/dev/fd`-style path where the platform allows).
-* **R13. A group-writable root store directory locks `--user` out**
-  (Reproduced): with `root:GROUP 2770`, one root CLI change leaves the
-  users file `root:GROUP 0600`, which NAME can't read, so the next
-  `serve --user` exits 1; the rule is as AGENTS.md says, the consequence
-  unrecorded. Fix: keep the file's group readable (0640) when its group
-  is the directory's, or document it.
-* **R14. A 401's message survives sign-in** (Read): it lands in the
-  hidden views and shows after signing in again
-  ([index.html](src/web/index.html)).
-* **R15. The layering test skips symlinks** (Reproduced):
-  `src/smb/lnk -> ../store` lets `smb/` import `store/`
-  ([layering.zig:95](test/layering/layering.zig:95)). Fix: refuse
-  symlinks under `src/`.
-* **R16. zsmbw takes non-UTF-8 values on Windows** (Read): a password
-  in a console code page becomes another password, reported as a logon
-  failure ([windows.zig:279](test/clients/windows.zig:279)). Fix: refuse
-  invalid UTF-8 with a clear error.
-* **R17. Interop timeouts are incomplete** (Read): the wrong-token
-  `curl` and the success paths have none, and `timeout` without `-k`
-  waits on a process that ignores SIGTERM
-  ([run.sh](test/interop/run.sh)).
-* **R18. smbd.h says log messages are cut at 255 bytes**: they're cut at
-  200 ([smbd.h:119](include/smbd.h:119)).
-
-#### Clarity, Design, Info, and Tests
-
-* **Spec and docs:** AGENTS.md cites MS-SMB2 3.3.4.2 for unsigned
-  interims under GMAC only, though the spec advises against signing any
-  interim (decide AES-CMAC's too); its Type checks line leaves out
-  zsmbw's test binary; docs don't say a root `serve` serves files a local
-  user moves into a share; doc comments sit on the wrong declarations
-  ([host.zig:31](src/smb/host.zig:31),
-  [server.zig:156](src/smb/server.zig:156)); `answerFrame`'s comment says
-  every drop's cause is logged, and one isn't.
 * **Code:** activity rows' growth and removal re-implement `secret.zig`
-  ([server.zig:230](src/smb/server.zig:230)); attribute changes by path
-  skip the hard-link check; a replacing rename is refused if a file
-  appeared at the target meanwhile; `openAt` lacks `O_NOCTTY`; the
-  srvsvc share-info lookup matches by ASCII case
-  ([rpc.zig:354](src/smb/rpc.zig:354)), and a share change can match
-  more shares than its own for an embedder
-  ([server.zig:1107](src/smb/server.zig:1107)); TREE_CONNECT walks the
-  root three times; `Server.init` wipes its digest key only after
+  ([server.zig](src/smb/server.zig), `Watch.append`, `freeRows`);
+  attribute changes by path skip the hard-link check; a share change can
+  match more shares than its own for an embedder
+  ([server.zig](src/smb/server.zig), `staleOnShare`); TREE_CONNECT walks
+  the root three times; `Server.init` wipes its digest key only after
   returning a copy.
 * **Local and supply chain:** `serve --user`'s account can block the
   control socket by making all 36 `.N` names first; under macOS's bash
   3.2 an uppercase pin passes zig.sh's form check (the hash comparison
   still fails it); the tag job matches the version as a regular
   expression; `package.sh` packs the working tree, not `git archive`;
-  macOS's mount URL buffer can still grow for a one-character host; the
-  package's `.paths` leaves out LICENSE; release builds take the distros'
-  current `tar`, `gzip`, and `gcc`, which AGENTS.md doesn't say.
-* **Tests:** removing `releaseRoot` from `freeTree`, `attachFile`'s kind
-  check, the activity rows' wipes, `Notify.wipe`, or the activity view's
-  skipping of duplicate session rows leaves every test passing; the
+  macOS's mount URL buffer can still grow for a one-character host;
+  release builds take the distros' current `tar`, `gzip`, and `gcc`,
+  which AGENTS.md doesn't say.
+* **Tests:** the activity rows' wipes, `Notify.wipe`, and the activity
+  view's skipping of duplicate session rows are untested; the
   activity-cost test counts calls to its hook, not work; zsmbt runs its
   notify, CANCEL, and compound suites only with AES-CMAC.
+* **Unexplained:** at `ac5cf6e` plus the Low fixes, Linux interop's
+  `kernel-dd` failed once in three runs (a Debug build, software AES, in
+  Alpine): `dd` reported "Resource temporarily unavailable" closing its
+  200 MB file. The server's log wasn't kept, and the next two runs passed
+  47 of 47; keep `serve`'s log when it recurs.
 
 ### Documentation audit findings
 

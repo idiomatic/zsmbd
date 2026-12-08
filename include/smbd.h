@@ -116,8 +116,9 @@ typedef struct smbd_host {
                    unsigned char hash[16]);
     /* Optional (NULL drops the log). `conn_id` 0 is the
        server; `kind` is "smb", "auth", "tree", "share", or
-       "user"; `msg` is cut to 255 bytes; the strings last only
-       for the call. */
+       "user"; `msg` is cut to at most 200 bytes, at a
+       character boundary; the strings last only for the
+       call. */
     void (*log)(void *ctx, int level, uint64_t conn_id,
                 const char *kind, const char *msg);
 } smbd_host;

@@ -452,14 +452,7 @@ fn listenOwned(gpa: Allocator, io: Io, path: [:0]const u8, o: Listener.Owner) !n
     // Still the directory just made, not one `o` swapped in.
     const st = textfile.File.statOwner(tfd, ".") catch return error.SocketDirectory;
     if (st.uid != std.c.geteuid() or st.mode & 0o077 != 0) return error.SocketDirectory;
-    const full = try std.fmt.allocPrint(gpa, "{s}/{s}/s", .{ dir_path, tmp });
-    defer gpa.free(full);
-    const ua = try net.UnixAddress.init(full);
-    var server = server: {
-        const old = std.c.umask(0o177);
-        defer _ = std.c.umask(old);
-        break :server try ua.listen(io, .{});
-    };
+    var server = try bindIn(tfd);
     errdefer server.deinit(io);
     errdefer _ = std.c.unlinkat(tfd, "s", 0);
     // Through the descriptor: had `o` swapped the directory before the
@@ -467,6 +460,43 @@ fn listenOwned(gpa: Allocator, io: Io, path: [:0]const u8, o: Listener.Owner) !n
     if (std.c.fchownat(tfd, "s", o.uid, o.gid, std.c.AT.SYMLINK_NOFOLLOW) != 0) return error.SocketOwner;
     if (std.c.renameat(tfd, "s", dfd, base) != 0) return error.SocketDirectory;
     return server;
+}
+
+/// A listening socket bound as `s` in directory `dir`, mode 0600: bound
+/// by a child process that changes to the directory through its
+/// descriptor, so no name is looked up on the way (a path to it would
+/// follow whatever link its owner swapped in for a directory, and root
+/// would make the socket there), while this process's directory, which
+/// its other threads may rely on, stays. The child calls only
+/// async-signal-safe functions. Neither Linux's `/proc/self/fd` (absent
+/// in some containers) nor macOS (no public `bindat`) offers another way.
+fn bindIn(dir: std.c.fd_t) !net.Server {
+    const sock = std.c.socket(std.c.AF.UNIX, std.c.SOCK.STREAM, 0);
+    if (sock < 0) return error.SocketDirectory;
+    errdefer _ = std.c.close(sock);
+    if (std.c.fcntl(sock, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC)) < 0) return error.SocketDirectory;
+    var sa: std.c.sockaddr.un = std.mem.zeroes(std.c.sockaddr.un);
+    sa.family = std.c.AF.UNIX;
+    sa.path[0] = 's';
+    const len: std.c.socklen_t = @intCast(@offsetOf(std.c.sockaddr.un, "path") + 2);
+    const pid = std.c.fork();
+    if (pid < 0) return error.SocketDirectory;
+    if (pid == 0) {
+        _ = std.c.umask(0o177);
+        if (std.c.fchdir(dir) != 0) std.c._exit(1);
+        if (std.c.bind(sock, @ptrCast(&sa), len) != 0) std.c._exit(2);
+        std.c._exit(0);
+    }
+    var status: c_int = 0;
+    while (std.c.waitpid(pid, &status, 0) < 0) {
+        if (std.c.errno(@as(c_int, -1)) != .INTR) return error.SocketDirectory;
+    }
+    if (!std.c.W.IFEXITED(@bitCast(status)) or std.c.W.EXITSTATUS(@bitCast(status)) != 0) return error.SocketDirectory;
+    if (std.c.listen(sock, net.default_kernel_backlog) != 0) return error.SocketDirectory;
+    return .{
+        .socket = .{ .handle = sock, .address = .{ .ip4 = .loopback(0) } },
+        .options = {},
+    };
 }
 
 fn acceptLoop(l: *Listener) void {
@@ -798,6 +828,26 @@ fn keep(buf: []u8, t: []const u8) []const u8 {
 
 const testing = std.testing;
 const long: [200]u8 = @splat('x');
+
+test "the socket is bound in the directory held, not where its name now leads" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "made", .default_dir);
+    try tmp.dir.createDir(io, "elsewhere", .default_dir);
+    var held = try tmp.dir.openDir(io, "made", .{});
+    defer held.close(io);
+    // Its owner moves the directory and puts a link to another in its
+    // place, before the bind.
+    try tmp.dir.rename("made", tmp.dir, "moved", io);
+    try tmp.dir.symLink(io, "elsewhere", "made", .{ .is_directory = true });
+    var server = try bindIn(held.handle);
+    defer server.deinit(io);
+    const st = try tmp.dir.statFile(io, "moved/s", .{ .follow_symlinks = false });
+    try std.testing.expectEqual(Io.File.Kind.unix_domain_socket, st.kind);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "elsewhere/s", .{}));
+    if (@hasDecl(Io.File.Permissions, "toMode")) try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), st.permissions.toMode() & 0o777);
+}
 
 test "requests parse, and everything else is refused" {
     try testing.expectEqualStrings("docs", parse("share docs").?.share);

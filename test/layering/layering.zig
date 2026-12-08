@@ -92,6 +92,13 @@ test "each component imports only what the layering allows" {
     var files: usize = 0;
     var bad: usize = 0;
     while (try walker.next(io)) |e| {
+        // A link would let one component's path reach another's files,
+        // past the arrows below, and the walk doesn't follow it.
+        if (e.kind == .sym_link) {
+            std.debug.print("layering: src/{s} is a symbolic link; none may be under src/\n", .{e.path});
+            bad += 1;
+            continue;
+        }
         if (e.kind != .file or !std.mem.endsWith(u8, e.path, ".zig")) continue;
         files += 1;
         var arena_state: std.heap.ArenaAllocator = .init(gpa);

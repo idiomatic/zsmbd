@@ -271,8 +271,9 @@ frame must be taken as fast; else the client is dropped. A write of over
 Linux, while all of TCP is short of memory, a write of up to 2 KiB can
 block past its deadline. Failed logons are answered one per 500 ms per
 host (an IPv4 address or IPv6 /64), across all its connections, for at
-most 1,024 hosts at once, but no later than the sign-in deadline, when
-the client is dropped unanswered; successes never wait. **Limit:** a
+most 1,024 hosts at once; a logon whose turn would come after the
+sign-in deadline isn't checked, and the client is dropped unanswered then;
+successes never wait. **Limit:** a
 host flooding failures delays its own later ones, a real user's behind the same NAT too.
 
 Past these limits a request gets `STATUS_INSUFFICIENT_RESOURCES`:

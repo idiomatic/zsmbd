@@ -178,8 +178,15 @@ fn clientCommand(init: std.process.Init, args: []const []const u8) !u8 {
             .@"--port" => o.port = std.fmt.parseInt(u16, value, 10) catch usageExit("bad --port"),
         }
     }
+    // Windows passes them to PowerShell as UTF-8; other bytes would
+    // silently become other characters, and a logon failure.
+    if (!std.unicode.utf8ValidateSlice(o.host) or !std.unicode.utf8ValidateSlice(o.user)) usageExit("HOST and --user must be UTF-8");
     const password = client.readPassword(init.gpa, init.io, os) catch |e| {
-        std.debug.print("zsmbw: reading the password from stdin: {s}\n", .{@errorName(e)});
+        const why = switch (e) {
+            error.PasswordNotUtf8 => "it isn't UTF-8 (set the console to UTF-8, chcp 65001, or use ASCII)",
+            else => @errorName(e),
+        };
+        std.debug.print("zsmbw: reading the password from stdin: {s}\n", .{why});
         return 1;
     };
     defer {

@@ -43,26 +43,29 @@ t() {
     fi
 }
 
-# sc SHARE COMMANDS [OPTION]: smbclient signed in as hal.
+# sc SHARE COMMANDS [OPTION]: smbclient signed in as hal, ended after
+# $SLOW s.
 sc() {
-    smbclient "//127.0.0.1/$1" -p $PORT -U "hal%$PW" -m SMB3_11 \
+    timeout -k 5 $SLOW smbclient "//127.0.0.1/$1" -p $PORT -U "hal%$PW" -m SMB3_11 \
         --option="${3:-client smb encrypt=default}" -c "$2"
 }
 
 # anon SHARE COMMANDS: smbclient with no sign-in, ended after $LIMIT s.
 anon() {
-    timeout $LIMIT smbclient "//127.0.0.1/$1" -p $PORT -N -m SMB3_11 -c "$2"
+    timeout -k 5 $LIMIT smbclient "//127.0.0.1/$1" -p $PORT -N -m SMB3_11 -c "$2"
 }
 
 # A test expecting a refusal runs its command under `timeout $LIMIT`, so
 # a command that hangs instead fails (status 124) rather than stalling
-# the run.
+# the run; other smbclient runs get $SLOW, for transfers. `-k 5` kills
+# one that ignores SIGTERM.
 LIMIT=30
+SLOW=300
 
 # refused COMMAND...: COMMAND failed within $LIMIT s (a timeout, 124,
 # isn't a refusal).
 refused() {
-    timeout $LIMIT "$@"
+    timeout -k 5 $LIMIT "$@"
     st=$?
     if [ "$st" -eq 124 ]; then
         echo "$1 timed out after $LIMIT s"
@@ -175,14 +178,14 @@ unicode_and_long_names() {
 }
 
 wrong_password_refused() {
-    out=$(timeout $LIMIT smbclient //127.0.0.1/data -p $PORT -U 'hal%wrong' -m SMB3_11 -c ls 2>&1)
+    out=$(timeout -k 5 $LIMIT smbclient //127.0.0.1/data -p $PORT -U 'hal%wrong' -m SMB3_11 -c ls 2>&1)
     echo "$out"
     echo "$out" | grep -q NT_STATUS_LOGON_FAILURE
 }
 
 read_only_share_denies_writes() {
     cd "$W/local" || return 1
-    out=$(timeout $LIMIT smbclient //127.0.0.1/rodata -p $PORT -U "hal%$PW" -m SMB3_11 -c "put tiny.txt x" 2>&1)
+    out=$(timeout -k 5 $LIMIT smbclient //127.0.0.1/rodata -p $PORT -U "hal%$PW" -m SMB3_11 -c "put tiny.txt x" 2>&1)
     echo "$out"
     echo "$out" | grep -q NT_STATUS_ACCESS_DENIED && [ ! -e "$W/ro/x" ]
 }
@@ -208,7 +211,7 @@ parallel_sessions() { # COUNT [enc]
         (
             cd "$W/par" || exit 1
             echo "$i" >"p$i"
-            timeout 90 smbclient //127.0.0.1/data -p $PORT -U "hal%$PW" -m SMB3_11 \
+            timeout -k 5 90 smbclient //127.0.0.1/data -p $PORT -U "hal%$PW" -m SMB3_11 \
                 --option="$opt" -c "put p$i par$i; get par$i back$i" >/dev/null 2>&1
             echo $? >"rc$i"
         ) &
@@ -233,7 +236,7 @@ parallel_20_encrypted() { parallel_sessions 20 enc; }
 # login TOKEN: the HTTP status of a console sign-in with TOKEN; the
 # session token it returns, on success, goes in $W/session.
 login() {
-    code=$(curl -s -o "$W/login.json" -w '%{http_code}' -H 'X-Zsmbd: 1' \
+    code=$(curl -s --max-time $LIMIT -o "$W/login.json" -w '%{http_code}' -H 'X-Zsmbd: 1' \
         -H 'Content-Type: application/json' --data "{\"token\":\"$1\"}" \
         http://127.0.0.1:8445/api/login)
     if [ "$code" = 200 ]; then
@@ -244,7 +247,7 @@ login() {
 
 # api METHOD PATH [BODY]: a signed-in console request.
 api() {
-    curl -s -H "Authorization: Bearer $(cat "$W/session")" -H 'X-Zsmbd: 1' \
+    curl -s --max-time $LIMIT -H "Authorization: Bearer $(cat "$W/session")" -H 'X-Zsmbd: 1' \
         -H 'Content-Type: application/json' \
         -X "$1" ${3:+--data "$3"} "http://127.0.0.1:8445$2"
 }
@@ -264,14 +267,14 @@ web_lists_serve_shares() {
 }
 
 ephemeral_share_cannot_take_stored_name() {
-    out=$(timeout $LIMIT "$BIN" --config "$W/zsmbd.conf" --users "$W/users" serve --smb 127.0.0.1:0 --share "data:$W/pub" 2>&1 </dev/null)
+    out=$(timeout -k 5 $LIMIT "$BIN" --config "$W/zsmbd.conf" --users "$W/users" serve --smb 127.0.0.1:0 --share "data:$W/pub" 2>&1 </dev/null)
     echo "$out"
     echo "$out" | grep -q 'a stored entry has that name'
 }
 
 encryption_in_use() {
     cd "$W/local" || return 1
-    out=$(smbclient //127.0.0.1/data -p $PORT -U "hal%$PW" -m SMB3_11 -d 10 -c ls 2>&1)
+    out=$(timeout -k 5 $LIMIT smbclient //127.0.0.1/data -p $PORT -U "hal%$PW" -m SMB3_11 -d 10 -c ls 2>&1)
     echo "$out" | grep -c 'Encrypted SMB2 message'
     echo "$out" | grep -q 'smb2_signing_encrypt_pdu: Encrypted SMB2 message'
 }
@@ -463,7 +466,7 @@ as_user_ids() {
 
 as_user_owns_new_files() {
     cd "$W/local" || return 1
-    smbclient //127.0.0.1/data -p 445 -U "hal%$PW" -m SMB3_11 -c "put tiny.txt new.txt" &&
+    timeout -k 5 $LIMIT smbclient //127.0.0.1/data -p 445 -U "hal%$PW" -m SMB3_11 -c "put tiny.txt new.txt" &&
         ls -ln "$U/data/new.txt" &&
         [ "$(stat -c %u:%g "$U/data/new.txt")" = "$(id -u "$AS"):$(id -g "$AS")" ]
 }
@@ -476,7 +479,7 @@ as_user_serves_hard_links() {
     chown "$AS" "$U/data/linked.txt"
     cd "$W/local" || return 1
     rm -f got.txt
-    smbclient //127.0.0.1/data -p 445 -U "hal%$PW" -m SMB3_11 -c "get linked2.txt got.txt" &&
+    timeout -k 5 $LIMIT smbclient //127.0.0.1/data -p 445 -U "hal%$PW" -m SMB3_11 -c "get linked2.txt got.txt" &&
         grep -q linked got.txt
 }
 
@@ -497,7 +500,7 @@ as_user_stops() {
 # A users file $AS can't read fails at startup, with exit status 1.
 as_user_unreadable_users_fails() {
     chown root "$U/users"
-    timeout $LIMIT "$BIN" --config "$U/zsmbd.conf" --users "$U/users" --socket none serve --smb 127.0.0.1:0 --user "$AS" </dev/null >"$W/as2.log" 2>&1
+    timeout -k 5 $LIMIT "$BIN" --config "$U/zsmbd.conf" --users "$U/users" --socket none serve --smb 127.0.0.1:0 --user "$AS" </dev/null >"$W/as2.log" 2>&1
     st=$?
     chown "$AS" "$U/users"
     cat "$W/as2.log"
@@ -505,7 +508,7 @@ as_user_unreadable_users_fails() {
 }
 
 as_user_needs_root() {
-    out=$(timeout $LIMIT setpriv --reuid="$AS" --regid="$(id -g "$AS")" --init-groups "$BIN" serve --smb 127.0.0.1:0 --user root </dev/null 2>&1)
+    out=$(timeout -k 5 $LIMIT setpriv --reuid="$AS" --regid="$(id -g "$AS")" --init-groups "$BIN" serve --smb 127.0.0.1:0 --user root </dev/null 2>&1)
     st=$?
     echo "$out"
     [ "$st" -eq 1 ] && echo "$out" | grep -q -- "--user needs root"
@@ -513,7 +516,7 @@ as_user_needs_root() {
 
 # 0.3's --user LOGIN:PASSWORD is a usage error, with a hint.
 as_user_login_refused() {
-    out=$(timeout $LIMIT "$BIN" serve --user hal:secret </dev/null 2>&1)
+    out=$(timeout -k 5 $LIMIT "$BIN" serve --user hal:secret </dev/null 2>&1)
     st=$?
     echo "$out"
     [ "$st" -eq 2 ] && echo "$out" | grep -q -- "SMB logins go in --users FILE"
