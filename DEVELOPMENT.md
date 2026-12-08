@@ -16,8 +16,8 @@ accepted as a limit (noted where it applies, with why).
 
 | Task | Scope | Last done | Commit |
 |---|---|---|---|
-| Security review | Untrusted SMB clients (before and after signing in), share confinement and symlink races, authentication and crypto, resource limits, the web console, the control socket, secrets at rest, and the CI and release supply chain | 2026-12-07 | `4ad39a0` |
-| Code review | libsmbd and zsmbd: correctness, clarity, and conformance to [AGENTS.md](AGENTS.md) and the [specifications](docs/specifications/README.md) | 2026-12-07 | `4ad39a0` |
+| Security review | Untrusted SMB clients (before and after signing in), share confinement and symlink races, authentication and crypto, resource limits, the web console, the control socket, secrets at rest, and the CI and release supply chain | 2026-12-08 | `831ddef` |
+| Code review | libsmbd and zsmbd: correctness, clarity, and conformance to [AGENTS.md](AGENTS.md) and the [specifications](docs/specifications/README.md) | 2026-12-08 | `831ddef` |
 | Documentation audit | Every document against current behavior and [AGENTS.md](AGENTS.md) | 2026-12-07 | `d8b36fb` |
 | Interoperability | Current macOS (`mount_smbfs`) and Windows (mapped drives) clients in VMs, running `zsmbw client` ([test/clients](test/clients/README.md)), and Finder and Explorer by hand, with captures; [test/interop](test/interop/README.md) covers Linux in CI; `zsmbt` under `--profile samba` and `--profile windows` against those servers | 2026-12-07 (macOS 27.2, Windows 11; `zsmbw` only) | `59cdd76` |
 | Performance baseline | Sequential read and write throughput (signed and encrypted), metadata-heavy work (Finder listings, `git status`, `rsync`), server-side copies, and latency by connection count, from Linux and macOS clients; profile the hot paths; record the numbers here ([Performance baseline](#performance-baseline)) | 2026-12-07 (Linux and macOS clients; no Finder) | `d8b36fb` |
@@ -31,13 +31,145 @@ accepted as a limit (noted where it applies, with why).
 
 ### Review findings
 
-From the 2026-12-07 code review and security audit of `4ad39a0`
-(covering `12a4687..4ad39a0`), in eight parts run one at a time: none
-open. Each was fixed, or accepted as a `Limit:` in [AGENTS.md](AGENTS.md)
-(writes of up to 2 KiB under Linux TCP memory pressure, pending deletes
-after a tightening change, walks left under the server lock, Linux
-casefolding directories, hard-linked files under a root `serve`, and
-PowerShell script-block logging of `zsmbw`'s test password).
+From the 2026-12-08 code review and security audit of `831ddef`
+(covering `4ad39a0..831ddef`), in six parts run one at a time; the
+earlier rounds' findings were all fixed or accepted. Each is marked
+Reproduced or Read (from code).
+
+#### High
+
+* **R1. A nested share's root reached through an in-share link**
+  (Reproduced, macOS and Linux as root): a signed-in user of an outer
+  share can move a relative symlink that stays in the outer share onto a
+  nested share's path; the share-root rule trusts it, as the directory
+  holding it belongs to the server's user or root
+  ([vfs.zig:587](src/smb/vfs.zig:587)), and the nested share then serves
+  where it points (a root `serve`'s `/etc/shadow`). Fix: a share root's
+  path follows no link inside another share's root (or none a client
+  could have made: refuse links in any directory reachable through a
+  share), and test a nested share.
+
+#### Medium
+
+* **R2. `serve --user` still refuses hard-linked files** (Reproduced,
+  Linux): `refuse_linked` is set from `geteuid()` at `Server.init`
+  ([server.zig:473](src/smb/server.zig:473)), while `serve` is still
+  root ([serve.zig:53](src/serve.zig:53)), so the documented way to serve
+  them doesn't work. Fix: decide after the drop (at `start`), or let the
+  host say.
+* **R3. A rename's destination walked before the lock can be stale**
+  (Reproduced with a test hook): another connection renaming the
+  destination's folder between the walk and the lock leaves the file in
+  the moved folder and its handle on the old path; a later
+  delete-on-close then deleted an unrelated file
+  ([files.zig:1843](src/smb/files.zig:1843)). Fix: a rename generation
+  checked under the lock (walk again, or refuse, if it moved).
+* **R4. The activity view reads a freed open table** (Reproduced as a
+  state; the window read): counting a connection's opens reads its
+  table after the connection may have freed it, and a release build
+  panics, taking the server down
+  ([server.zig:1038](src/smb/server.zig:1038),
+  [conn.zig:289](src/smb/conn.zig:289)); needs an activity poll (the
+  console, or an embedder) during a connection's teardown. Fix: count
+  opens under the lock that guards the table's lifetime, or keep a count
+  in the connection's registry entry.
+* **R5. Store reads follow any symlink** (Reproduced, Alpine): root's CLI
+  and console read the users and config files through any link, and
+  nothing ties the file read to the file written
+  ([textfile.zig:145](src/store/textfile.zig:145)), so `serve --user`'s
+  account can have parseable lines of a root-only file (another
+  instance's NT hashes) written into a file it owns, or hang root's CLI
+  with a FIFO. Fix: read through the same trusted walk as writes,
+  non-blocking and regular files only, and check the file written is
+  the one read (device and inode).
+
+#### Low
+
+* **R6. Held roots keyed by device and inode** (Read): overlayfs without
+  `xino` and some FUSE mounts can give two directories one pair
+  ([server.zig:512](src/smb/server.zig:512)). Fix: also compare the
+  root's path, or don't share descriptors across shares.
+* **R7. Physical `..` in link targets is quadratic** (Reproduced: 99 to
+  209 ms a link): a local user's chain of links stalls a client's
+  requests ([vfs.zig:1150](src/smb/vfs.zig:1150)). Fix: keep the walk's
+  directory stack instead of re-walking.
+* **R8. The trust rule ignores macOS ACLs** (Read): a directory others
+  may write through an ACL counts as trusted
+  ([trust.zig:12](src/shared/trust.zig:12)).
+* **R9. A delete through a link blocks opens of its target** (Read).
+* **R10. `..` listings and file-system queries use the root's path**
+  (Read): not the held descriptor, so after a root is replaced they
+  describe the new directory, against AGENTS.md's Limit
+  ([files.zig:1194](src/smb/files.zig:1194),
+  [files.zig:1472](src/smb/files.zig:1472)).
+* **R11. Failed logons capped by the deadline pace faster than stated**
+  (Reproduced, scaled): one host makes about 4.3 guesses a second, not
+  SECURITY.md's 2, and a longer logon delay no longer slows guessing.
+  Fix: refuse new logons from a host whose queue reaches the deadline,
+  rather than shortening the wait.
+* **R12. The private socket directory is bound by path** (Reproduced in
+  116 restarts): `serve --user`'s account can swap `.N` for a link so
+  root makes a stray socket `s` elsewhere
+  ([control.zig:455](src/control/control.zig:455)). Fix: bind relative to
+  the directory's descriptor (`fchdir` before any thread, or a
+  `/dev/fd`-style path where the platform allows).
+* **R13. A group-writable root store directory locks `--user` out**
+  (Reproduced): with `root:GROUP 2770`, one root CLI change leaves the
+  users file `root:GROUP 0600`, which NAME can't read, so the next
+  `serve --user` exits 1; the rule is as AGENTS.md says, the consequence
+  unrecorded. Fix: keep the file's group readable (0640) when its group
+  is the directory's, or document it.
+* **R14. A 401's message survives sign-in** (Read): it lands in the
+  hidden views and shows after signing in again
+  ([index.html](src/web/index.html)).
+* **R15. The layering test skips symlinks** (Reproduced):
+  `src/smb/lnk -> ../store` lets `smb/` import `store/`
+  ([layering.zig:95](test/layering/layering.zig:95)). Fix: refuse
+  symlinks under `src/`.
+* **R16. zsmbw takes non-UTF-8 values on Windows** (Read): a password
+  in a console code page becomes another password, reported as a logon
+  failure ([windows.zig:279](test/clients/windows.zig:279)). Fix: refuse
+  invalid UTF-8 with a clear error.
+* **R17. Interop timeouts are incomplete** (Read): the wrong-token
+  `curl` and the success paths have none, and `timeout` without `-k`
+  waits on a process that ignores SIGTERM
+  ([run.sh](test/interop/run.sh)).
+* **R18. smbd.h says log messages are cut at 255 bytes**: they're cut at
+  200 ([smbd.h:119](include/smbd.h:119)).
+
+#### Clarity, Design, Info, and Tests
+
+* **Spec and docs:** AGENTS.md cites MS-SMB2 3.3.4.2 for unsigned
+  interims under GMAC only, though the spec advises against signing any
+  interim (decide AES-CMAC's too); its Type checks line leaves out
+  zsmbw's test binary; docs don't say a root `serve` serves files a local
+  user moves into a share; doc comments sit on the wrong declarations
+  ([host.zig:31](src/smb/host.zig:31),
+  [server.zig:156](src/smb/server.zig:156)); `answerFrame`'s comment says
+  every drop's cause is logged, and one isn't.
+* **Code:** activity rows' growth and removal re-implement `secret.zig`
+  ([server.zig:230](src/smb/server.zig:230)); attribute changes by path
+  skip the hard-link check; a replacing rename is refused if a file
+  appeared at the target meanwhile; `openAt` lacks `O_NOCTTY`; the
+  srvsvc share-info lookup matches by ASCII case
+  ([rpc.zig:354](src/smb/rpc.zig:354)), and a share change can match
+  more shares than its own for an embedder
+  ([server.zig:1107](src/smb/server.zig:1107)); TREE_CONNECT walks the
+  root three times; `Server.init` wipes its digest key only after
+  returning a copy.
+* **Local and supply chain:** `serve --user`'s account can block the
+  control socket by making all 36 `.N` names first; under macOS's bash
+  3.2 an uppercase pin passes zig.sh's form check (the hash comparison
+  still fails it); the tag job matches the version as a regular
+  expression; `package.sh` packs the working tree, not `git archive`;
+  macOS's mount URL buffer can still grow for a one-character host; the
+  package's `.paths` leaves out LICENSE; release builds take the distros'
+  current `tar`, `gzip`, and `gcc`, which AGENTS.md doesn't say.
+* **Tests:** removing `releaseRoot` from `freeTree`, `attachFile`'s kind
+  check, the activity rows' wipes, `Notify.wipe`, or the activity view's
+  skipping of duplicate session rows leaves every test passing; the
+  activity-cost test counts calls to its hook, not work; zsmbt runs its
+  notify, CANCEL, and compound suites only with AES-CMAC.
 
 ### Documentation audit findings
 
