@@ -654,9 +654,11 @@ pub const Admin = struct {
         return switch (try control.notify(a.io, path, try std.fmt.bufPrint(&line, "kick {d}", .{in.id}), &buf)) {
             .done => respondJson(req, arena, .{ .ok = true }),
             .refused => respondError(req, .not_found, "no such connection"),
+            // Nothing to kick: 503. One that runs but can't be asked: 502,
+            // as for the lists and activity.
             .no_server => respondError(req, .service_unavailable, "serve isn't running"),
-            .denied => respondError(req, .service_unavailable, "permission denied on serve's control socket"),
-            .failed => |why| respondError(req, .service_unavailable, why),
+            .denied => respondError(req, .bad_gateway, "permission denied on serve's control socket"),
+            .failed => |why| respondError(req, .bad_gateway, why),
         };
     }
 
@@ -1352,6 +1354,26 @@ test "the console refuses changes when serve can't be asked for its lists" {
     t.serve.lists_fail = false;
     t.serve.tabbed_share = false;
     try std.testing.expectEqualStrings("HTTP/1.1 200", &(try t.request("PUT", "/api/users", "{\"name\":\"hal\",\"password\":\"perihelion\"}")).status);
+}
+
+test "a kick says whether serve runs, couldn't be asked, or has no such connection" {
+    const saved = std.testing.log_level;
+    std.testing.log_level = .err;
+    defer std.testing.log_level = saved;
+    var t: TestConsole = undefined;
+    try t.init();
+    defer t.deinit();
+    const sock = t.admin.control;
+    defer t.admin.control = sock;
+    // serve answers, and has no connection 9.
+    try std.testing.expectEqualStrings("HTTP/1.1 404", &(try t.request("POST", "/api/kick", "{\"id\":9}")).status);
+    // serve can't be asked: 502, as for its lists.
+    const long: [200]u8 = @splat('x');
+    t.admin.control = &long;
+    try std.testing.expectEqualStrings("HTTP/1.1 502", &(try t.request("POST", "/api/kick", "{\"id\":9}")).status);
+    // No serve: nothing to kick.
+    t.admin.control = null;
+    try std.testing.expectEqualStrings("HTTP/1.1 503", &(try t.request("POST", "/api/kick", "{\"id\":9}")).status);
 }
 
 test "a new password ends the user's SMB sessions" {

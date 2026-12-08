@@ -39,6 +39,8 @@ the version lives in [build.zig.zon](build.zig.zon), and each release is tagged 
 - `serve --web`, `zsmbd web start` and `web stop`, and the control socket's `web start`, `web stop`, and `msg` replies: run `zsmbd web` instead.
 
 ### Fixed
+- A share changed under a name spelled in another case, Unicode included, now reconnects the clients using it, as connecting matches names.
+- The web console's kick answers 502, as its other calls do, when `serve` runs but can't be asked.
 - CI checks the downloaded Zig's SHA-256 itself and refuses a malformed pin, rather than relying on `sha256sum -c`, which on macOS passes a malformed line.
 - Releases publish and attest only the 16 expected archives, and a tag that isn't on `main`, doesn't match the version, or has no changelog section now stops before anything is built or attested.
 - `zsmbw client` on Windows passes a host, user name, or password with non-ASCII characters intact.

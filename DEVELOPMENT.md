@@ -42,26 +42,12 @@ PowerShell script-block logging of `zsmbw`'s test password).
 ### Documentation audit findings
 
 From the 2026-12-07 documentation audit of `d8b36fb` (covering
-`12a4687..d8b36fb`); what was plainly wrong is fixed.
+`12a4687..d8b36fb`); what was plainly wrong is fixed, and D2 to D4 since.
 
 * **D1. Long spec bullets** (style): Control socket and Plain-text files
   run about 1,800 characters each, and CI, Resource limits, Confinement,
   and Web console 1,300 to 1,500 ([AGENTS.md](AGENTS.md)). Split each
   into a short section of bullets.
-* **D2. `--user` socket path can be too long on macOS**: the private
-  directory makes the bound path up to 9 bytes longer than the socket's,
-  so a path within the 100-byte limit can pass macOS's 104 and leave
-  `serve` without a socket ([control.zig](src/control/control.zig),
-  `listenOwned`). Fix: bind with a relative path from the private
-  directory, or lower the limit for `--user`.
-* **D3. Share changes match names by ASCII case**: `reconcileShare` and
-  `staleOnShare` ([server.zig](src/smb/server.zig)) compare share names
-  with `eqlIgnoreCase`, while TREE_CONNECT takes the exact spelling, then
-  Unicode folding (AGENTS.md Share names); only embedders listing
-  fold-equal names can tell.
-* **D4. Kick answers 503**: `POST /api/kick` answers 503 when `serve`
-  can't be asked ([web/server.zig](src/web/server.zig)); AGENTS.md's Web
-  console says 502. Pick one.
 * **D5. Changelog before 0.4.0**: Unreleased's Fixed section has lines
   for bugs in features added since 0.3.0 (zsmbw, `serve --user`'s
   warning and socket, the package's case-folding table), and a Changed

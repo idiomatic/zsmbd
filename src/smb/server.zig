@@ -18,6 +18,7 @@ const Open = conn_mod.Open;
 const activity_json = @import("activity_json.zig");
 const accept = @import("../shared/accept.zig");
 const vfs = @import("vfs.zig");
+const fold = @import("../shared/fold.zig");
 
 /// The settings a host chooses. `setConfig` copies them.
 pub const Config = struct {
@@ -1102,7 +1103,8 @@ pub const Server = struct {
             for (rows.items) |w| {
                 if (w.row != .tree) continue;
                 const t = w.row.tree;
-                if (!std.ascii.eqlIgnoreCase(t.share, share)) continue;
+                // As TREE_CONNECT matches names (`host.findShare`).
+                if (!fold.eql(t.share, share)) continue;
                 const stale = if (cur) |c|
                     (!t.read_only and c.read_only) or !std.mem.eql(u8, t.path, c.path) or
                         (!c.guest_ok and std.mem.indexOfScalar(u64, anonymous.items, w.session_id) != null) or
@@ -1133,9 +1135,7 @@ pub const Server = struct {
     pub fn reconcileShare(srv: *Server, name: []const u8, relax: Kick) !usize {
         const shares = try srv.host.listShares(srv.gpa);
         defer host_mod.freeShares(srv.gpa, shares);
-        const cur: ?Share = for (shares) |sh| {
-            if (std.ascii.eqlIgnoreCase(sh.name, name)) break sh;
-        } else null;
+        const cur = host_mod.findShare(shares, name);
         const ids = try srv.staleOnShare(srv.gpa, name, cur, relax);
         defer srv.gpa.free(ids);
         const n = srv.kickAll(ids);
@@ -1506,6 +1506,12 @@ test "which connections a changed share leaves stale" {
     try testing.expectEqualSlices(u64, &.{1}, guests_closed); // the usual noguest rule
     // Nothing is registered as a live connection, so nothing is dropped.
     try testing.expectEqual(@as(usize, 0), try srv.reconcileShare("data", .none));
+    // A share named in another case, Unicode too, is the same share, as
+    // TREE_CONNECT reaches it.
+    srv.watchTree(3, 30, 9, "\u{c9}t\u{e9}", "/srv/ete", false);
+    const folded = try srv.staleOnShare(gpa, "\u{e9}T\u{c9}", null, .none);
+    defer gpa.free(folded);
+    try testing.expectEqualSlices(u64, &.{3}, folded);
 
     // Tightened settings: requiring signing shuts out each connection
     // whose NEGOTIATE didn't require it (connection 1, registered here, and

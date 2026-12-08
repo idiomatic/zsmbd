@@ -1376,7 +1376,7 @@ hold all 64 connections by reconnecting at least every 30 s.
 |---|---|
 | `POST /api/login`, `POST /api/logout`, `GET /api/me` | Sign in with `{"token"}`, sign out, and check (`{"ok":true}`). |
 | `GET /api/activity` | Live connections, recent events, and counters, from `serve` (below). |
-| `POST /api/kick` | Drop a connection by ID (`{"id"}`): 404 if `serve` has none, 503 if no `serve` answers or it can't be asked (permission denied on its socket included). |
+| `POST /api/kick` | Drop a connection by ID (`{"id"}`): 404 if `serve` has none, 503 if no `serve` answers (nothing to kick), 502 if it can't be asked (permission denied on its socket included). |
 | `GET`, `PUT`, `DELETE /api/shares` | List, create or replace, and delete shares. |
 | `GET`, `PUT`, `DELETE /api/users` | List users (`name`, `has_password`, `ephemeral`); create a user if missing and set its SMB password (`password`, hashed on the server) or clear it (`no_password`); delete one; each change answering `{"ok":true,"disconnected":N}`, plus `"warning"` (below). An empty or absent password is left unchanged, setting and clearing at once is refused, and so are unknown fields. |
 | `GET`, `PUT /api/settings` | Read all settings with defaults and help text; update any subset in one rewrite (all or none), answering `{"ok":true,"disconnected":N}`, plus `"warning"` (below). |
@@ -1386,7 +1386,7 @@ validation; 404 for a name not found; 409 for an ephemeral entry, users
 from stdin, or a `serve` reading other files (below); 500 for a store
 error (its message, with file and line, from `Db.problem`) or running out
 of memory; and 502 when `serve` can't be asked or sends an unreadable
-list, its activity included (but 503 for a kick, above). A catch-all in `handle` answers anything else. The Set SMB password
+list, its activity included (and a kick, above, but 503 when no `serve` runs). A catch-all in `handle` answers anything else. The Set SMB password
 form prefixes errors with "Password not set: ".
 
 ### Reaching `serve`
@@ -1482,8 +1482,11 @@ characters made `?` when logged (`cleanText`).
 **Share changes and connected clients.** Each `Tree` copies the share's
 flags at TREE_CONNECT, so changes reach later connections, while
 tightening (the cases in [AGENTS.md](AGENTS.md)) also revokes access
-already held. `reconcileShare` compares the host's share with the watch
-rows (each tree's share, configured path, and read-only flag), and
+already held. `reconcileShare` finds the host's share as TREE_CONNECT
+does (`host.findShare`: the spelling given, else one equal under Unicode
+simple case folding) and compares it with the watch rows, matched by
+folding too (so a host listing two names that fold equal may reconnect
+both's clients for a change to one) (each tree's share, configured path, and read-only flag), and
 `staleOnShare` picks the connections to shut down, so each client
 reconnects under the new rules: writable trees of a now read-only share,
 any tree of a moved or deleted share, and anonymous sessions on it once
@@ -1522,17 +1525,19 @@ for what only it knows.
   elsewhere). A `serve --user NAME` binds as root, in a directory NAME
   may write, so it never changes an owner by path there
   (`listenOwned`): it makes a private directory beside the socket
-  (`.zXXXX`, 4 random hex digits, mode 0700, checked after opening to be
-  root's with no group or other bits), binds `.zXXXX/s` in it, gives that
+  (`.N`, N one of 36 letters and digits tried from a random one, mode
+  0700, checked after opening to be root's with no group or other bits),
+  binds `.N/s` in it, gives that
   to NAME through the directory's descriptor (`fchownat`, not following
   links), renames it to the socket's name (replacing whatever NAME put
   there), and removes the directory. A chown by path could be sent to
   another file by NAME renaming a hard link over the name. If a step
   fails, `serve` runs without a socket and warns, as for other socket
-  failures. The path bound puts `.zXXXX/s` in place of the socket's
-  name, so it is longer than the socket's for a name under 8 bytes (by
-  up to 9, for a one-byte name with no directory, which gets `./`); the
-  100-byte limit is checked on the socket's. Clients check the server's user first (`control.trusts`),
+  failures. The path bound puts `.N/s` in place of the socket's name, so
+  it is at most 3 bytes longer than the socket's (a one-byte name), and a
+  socket path within the 100-byte limit binds within macOS's 104 (NUL
+  included): Zig's `UnixAddress` checks Linux's 108 and its listen panics
+  past macOS's, so `Listener.start` checks the 100 bytes itself. Clients check the server's user first (`control.trusts`),
   which is the user who called `listen` (`SO_PEERCRED`, `getpeereid`):
   every client trusts a socket bound by itself or root, and so a `serve
   --user`'s, which binds as root before it drops; a root client also

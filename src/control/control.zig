@@ -372,6 +372,9 @@ pub const Listener = struct {
     /// `error.AddressInUse`; one that can't be tried (another user's, say)
     /// and any other kind of file are left alone and an error.
     pub fn start(gpa: Allocator, io: Io, path: []const u8, hooks: Hooks, owner: ?Owner) !*Listener {
+        // Within every platform's `sun_path` (Zig's own check allows
+        // Linux's 108 bytes, and its listen panics past macOS's 104).
+        if (path.len > max_path) return error.NameTooLong;
         const ua = try net.UnixAddress.init(path);
         const z = try gpa.dupeSentinel(u8, path, 0);
         errdefer gpa.free(z);
@@ -428,17 +431,20 @@ fn listenOwned(gpa: Allocator, io: Io, path: [:0]const u8, o: Listener.Owner) !n
     const dfd = std.c.open(dir_z, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true });
     if (dfd < 0) return error.SocketDirectory;
     defer _ = std.c.close(dfd);
-    // A name nobody else is using; short, as a socket's path is.
-    var name_buf: [8]u8 = undefined;
-    var tmp: [:0]const u8 = undefined;
-    var tries: usize = 0;
-    while (true) : (tries += 1) {
-        var r: [2]u8 = undefined;
-        io.random(&r);
-        tmp = std.fmt.bufPrintSentinel(&name_buf, ".z{x:0>4}", .{std.mem.readInt(u16, &r, .little)}, 0) catch unreachable;
+    // A name nobody else is using, two bytes long, so the path bound
+    // (`DIR/.N/s`) is at most 3 bytes longer than the socket's own
+    // (`DIR/B`, B at least 1 byte), and a socket path within `max_path`
+    // fits every platform's `sun_path` (macOS's 104 bytes, NUL included).
+    const names = "0123456789abcdefghijklmnopqrstuvwxyz";
+    var r: [1]u8 = undefined;
+    io.random(&r);
+    var name_buf: [3]u8 = .{ '.', 0, 0 };
+    const tmp: [:0]const u8 = name_buf[0..2 :0];
+    for (0..names.len) |k| {
+        name_buf[1] = names[(r[0] + k) % names.len];
         if (std.c.mkdirat(dfd, tmp, 0o700) == 0) break;
-        if (std.c.errno(@as(c_int, -1)) != .EXIST or tries == 32) return error.SocketDirectory;
-    }
+        if (std.c.errno(@as(c_int, -1)) != .EXIST) return error.SocketDirectory;
+    } else return error.SocketDirectory;
     defer _ = std.c.unlinkat(dfd, tmp, std.c.AT.REMOVEDIR);
     const tfd = std.c.openat(dfd, tmp, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true });
     if (tfd < 0) return error.SocketDirectory;
@@ -1053,7 +1059,7 @@ test "a socket made for another user is theirs, made where they can't redirect i
     var pbuf: [std.fs.max_path_bytes]u8 = undefined;
     const path = try tmpSocket(&tmp, &pbuf);
     // The private directory's name is longer than most sockets'.
-    if (path.len + 8 > max_path) return error.SkipZigTest;
+    if (path.len > max_path) return error.SkipZigTest;
     // As root, nobody's; otherwise the only owner a chown can give.
     const root = std.c.geteuid() == 0;
     const owner: Listener.Owner = if (root) .{ .uid = 65534, .gid = 65534 } else .{ .uid = std.c.geteuid(), .gid = std.c.getegid() };
@@ -1123,6 +1129,27 @@ test "a reply's text is shown escaped, and list lines with control characters ar
     try testing.expect(parseUserLine("hal\x1b[1m\tpassword") == null);
     try testing.expect(parseUserLine("hal\tpassword\r") == null);
     try testing.expectEqualStrings("hi", parseShareLine("docs\t/srv\tread-only\t# hi").?.comment);
+}
+
+test "a socket made for another user binds at the longest path allowed" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = dbuf[0..try tmp.dir.realPath(testing.io, &dbuf)];
+    // A directory whose path, with "/x", is exactly `max_path` bytes.
+    if (base.len + 3 > max_path - 2) return error.SkipZigTest;
+    var pad: [max_path]u8 = @splat('d');
+    const sub = pad[0 .. max_path - 2 - base.len - 1];
+    try tmp.dir.createDir(testing.io, sub, .default_dir);
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&pbuf, "{s}/{s}/x", .{ base, sub });
+    try testing.expectEqual(@as(usize, max_path), path.len);
+    const owner: Listener.Owner = .{ .uid = std.c.geteuid(), .gid = std.c.getegid() };
+    var c: Count = .{};
+    const l = try Listener.start(testing.allocator, testing.io, path, c.hooks(), owner);
+    defer l.stop();
+    var nb: [reply_max]u8 = undefined;
+    try testing.expectEqual(@as(usize, 3), (try notify(testing.io, path, "settings", &nb)).done);
 }
 
 test "a silent client times out, and the server goes on serving" {
