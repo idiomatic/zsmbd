@@ -257,6 +257,10 @@ pub const Conn = struct {
     opens: files.Opens = .{},
     /// Serializes socket writes (this thread and notify completions).
     write_mutex: Io.Mutex = .init,
+    /// A write failed, and was logged: the connection is being dropped,
+    /// so later writes (pending notifies completed at stop) fail quietly.
+    /// Under `write_mutex`.
+    write_failed: bool = false,
     /// Protects `notifies`, `outbox`, `posting`, and `next_async`.
     notify_mutex: Io.Mutex = .init,
     notifies: std.ArrayList(Notify) = .empty,
@@ -562,10 +566,12 @@ pub const Conn = struct {
         // socket is shut down (by the writer's watchdog, for a large one),
         // which ends its own task's read.
         const head: []const u8 = if (sealing != null) &th else &.{};
+        if (c.write_failed) return error.WriteFailed;
         sendAll(&w.interface, &.{ &frame, head, body }) catch |e| {
             c.stream.shutdown(io, .both) catch {};
-            // Logged here, with its cause, for replies and notify
-            // completions alike; `serve` doesn't log it again.
+            // Logged here, once per connection, with its cause, for replies
+            // and notify completions alike; `serve` doesn't log it again.
+            c.write_failed = true;
             const cause = w.err orelse e;
             if (cause == error.Timeout)
                 c.srv.log(c.id, .smb, "dropped: a write timed out", .{})
@@ -2744,7 +2750,7 @@ test "a client taking a frame slowly is dropped at the frame's deadline" {
     _ = try r.interface.discardRemaining();
 }
 
-test "a failed write is logged with its cause" {
+test "a failed write is logged once, with its cause" {
     var t: TestConn = undefined;
     try t.init();
     defer t.deinit();
@@ -2763,6 +2769,8 @@ test "a failed write is logged with its cause" {
         t.conn.writeFrame(&msg, null) catch break;
         try io.sleep(.fromMilliseconds(5), .awake);
     } else return error.TestUnexpectedResult;
+    // Later writes, such as notifies completed at stop, fail unlogged.
+    try testing.expectError(error.WriteFailed, t.conn.writeFrame(&msg, null));
     try testing.expectEqual(@as(usize, 1), t.srv.event_count);
     const logged = t.srv.events[0].msgStr();
     try testing.expect(std.mem.startsWith(u8, logged, "dropped while writing: "));

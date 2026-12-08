@@ -57,7 +57,7 @@ the version lives in [build.zig.zon](build.zig.zon), and each release is tagged 
 - Session keys copied for pending change notifications, and the hashing contexts of a sign-in, are wiped from memory when no longer needed.
 - Share, user, and server names that aren't valid UTF-8 no longer break the web console's activity view; they show with replacement characters.
 - The activity view's open count now includes named-pipe (`IPC$`) opens.
-- A failed reply write is logged once, with its cause, and a write that times out just as it completes is reported.
+- A failed reply write is logged once per connection, with its cause, and a write that times out just as it completes is reported.
 - `user list` and `share list` print a running `serve`'s lists only after reading each line, with control characters escaped, and show its error messages escaped too.
 - A change to the config or users file fails if it can't be synced to disk, and the directory is synced after the rename, so a crash leaves the old file or the new one.
 - A web console settings change with several keys is written all at once, or not at all.
