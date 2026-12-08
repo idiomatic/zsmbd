@@ -38,7 +38,7 @@ frames. The exit status is 1 on any failure, 2 on a usage error.
 | Suite | Covers |
 |---|---|
 | `negotiate` | Dialect choice, 3.1.1 required, the contexts (missing, repeated, no overlap), a repeated NEGOTIATE, the SMB1 upgrade |
-| `session` | NTLMv2 logon, wrong password and unknown user, LOGOFF, no session, another connection's session ID, unsigned and mis-signed requests |
+| `session` | NTLMv2 logon, wrong password and unknown user, LOGOFF, no session, another connection's session ID, unsigned and mis-signed requests, AES-GMAC signing when offered first (an AES-CMAC signature refused) |
 | `tcon` | A share, `IPC$`, case folding, unknown and missing share names, distinct tree IDs, TREE_DISCONNECT |
 | `create` | Each disposition and its action, directories, invalid and Unicode names, share modes, delete on close and delete pending, the read-only attribute, CLOSE with and without attributes, handles of another tree |
 | `readwrite` | Offsets, gaps, appending, end of file and MinimumCount, zero lengths, multi-credit sizes up to the negotiated maximum, credit charges, access, FLUSH |

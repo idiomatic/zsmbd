@@ -19,6 +19,7 @@ const Conn = conn_mod.Conn;
 const Cipher = conn_mod.Cipher;
 const Session = conn_mod.Session;
 const Signer = conn_mod.Signer;
+const SignAlg = conn_mod.SignAlg;
 const Tree = conn_mod.Tree;
 
 const hdr = proto.header_size;
@@ -122,8 +123,8 @@ const Offer = struct {
     /// An ENCRYPTION context came; `cipher` is the best it lists, if any.
     encryption: bool = false,
     cipher: ?Cipher = null,
-    /// A SIGNING context came (listing AES-CMAC).
-    signing: bool = false,
+    /// A SIGNING context came: the algorithm chosen from it.
+    signing: ?SignAlg = null,
 };
 
 /// The `count` negotiate contexts of `msg` starting at `first`. Each kind
@@ -152,10 +153,8 @@ fn parseContexts(msg: []const u8, first: usize, count: u16) error{ Invalid, NoSi
                 o.cipher = if (hasId(ids, proto.Cipher.aes128_gcm)) .aes128_gcm else if (hasId(ids, proto.Cipher.aes128_ccm)) .aes128_ccm else null;
             },
             proto.NegCtx.signing => {
-                if (o.signing or d.len < 4 or wire.get16(d, 0) == 0) return error.Invalid;
-                // AES-CMAC is the only algorithm.
-                if (!hasId(try idList(d), proto.SigningAlg.aes_cmac)) return error.NoSigningOverlap;
-                o.signing = true;
+                if (o.signing != null or d.len < 4 or wire.get16(d, 0) == 0) return error.Invalid;
+                o.signing = pickSigning(try idList(d)) orelse return error.NoSigningOverlap;
             },
             proto.NegCtx.compression => {
                 if (compression) return error.Invalid;
@@ -169,6 +168,18 @@ fn parseContexts(msg: []const u8, first: usize, count: u16) error{ Invalid, NoSi
         }
     }
     return o;
+}
+
+/// The first algorithm in a SIGNING context's list (the client's order of
+/// preference) that the server supports: AES-GMAC or AES-CMAC.
+fn pickSigning(ids: []const u8) ?SignAlg {
+    var i: usize = 0;
+    while (i + 2 <= ids.len) : (i += 2) switch (wire.get16(ids, i)) {
+        proto.SigningAlg.aes_gmac => return .gmac,
+        proto.SigningAlg.aes_cmac => return .cmac,
+        else => {},
+    };
+    return null;
 }
 
 /// The algorithm IDs of an ENCRYPTION or SIGNING context, after their count.
@@ -196,7 +207,7 @@ pub fn negotiate(c: *Conn, msg: []const u8, out: *Buf) !Outcome {
     if (!sha512) return .{ .status = Status.no_preauth_integrity_hash_overlap };
 
     const signing_required = c.srv.negotiateSigning(c);
-    const ctx_count: u16 = 1 + @as(u16, @intFromBool(offer.encryption)) + @intFromBool(offer.signing);
+    const ctx_count: u16 = 1 + @as(u16, @intFromBool(offer.encryption)) + @intFromBool(offer.signing != null);
     const ctx_pos = try negotiateBody(c, out, proto.Dialect.smb311, ctx_count, signing_required);
     try out.alignTo(8);
     out.set32(ctx_pos, @intCast(out.len()));
@@ -208,9 +219,12 @@ pub fn negotiate(c: *Conn, msg: []const u8, out: *Buf) !Outcome {
     try putContext(out, proto.NegCtx.preauth_integrity, &pre);
     // No common cipher is answered with ID 0: negotiated, without encryption.
     if (offer.encryption) try putIdContext(out, proto.NegCtx.encryption, if (offer.cipher) |x| @backingInt(x) else 0);
-    if (offer.signing) try putIdContext(out, proto.NegCtx.signing, proto.SigningAlg.aes_cmac);
+    if (offer.signing) |alg| try putIdContext(out, proto.NegCtx.signing, switch (alg) {
+        .cmac => proto.SigningAlg.aes_cmac,
+        .gmac => proto.SigningAlg.aes_gmac,
+    });
 
-    c.neg = .{ .dialect = .smb311, .cipher = offer.cipher, .signing_required = signing_required };
+    c.neg = .{ .dialect = .smb311, .cipher = offer.cipher, .signing_required = signing_required, .sign_alg = offer.signing orelse .cmac };
     crypto.preauthExtend(&c.neg.preauth, msg);
     return .{ .status = Status.success };
 }
@@ -363,6 +377,7 @@ fn setupStep(c: *Conn, s: *Session, client_mode: u8, token: []const u8, out: *Bu
         flags |= proto.SessionFlags.is_null;
     } else {
         s.signing_key = crypto.kdf(&res.session_key, "SMBSigningKey\x00", &s.preauth);
+        s.sign_alg = c.neg.sign_alg;
         s.enc_key = crypto.kdf(&res.session_key, "SMBS2CCipherKey\x00", &s.preauth);
         s.dec_key = crypto.kdf(&res.session_key, "SMBC2SCipherKey\x00", &s.preauth);
         const sign = c.neg.signing_required or client_mode & proto.SecurityMode.signing_required != 0;
@@ -403,7 +418,7 @@ fn setupStep(c: *Conn, s: *Session, client_mode: u8, token: []const u8, out: *Bu
         return .{ .status = Status.success };
     }
     c.srv.log(c.id, .auth, "{s} logged on from {s}", .{ s.user, res.workstation });
-    return .{ .status = Status.success, .signer = .{ .key = s.signing_key, .always = true } };
+    return .{ .status = Status.success, .signer = .{ .key = s.signKey(), .always = true } };
 }
 
 /// Count and log a failed logon; the status never says which part was wrong.
@@ -705,6 +720,21 @@ test "NEGOTIATE settles 3.1.1, the cipher, and the preauth hash" {
     try testing.expectEqualSlices(u8, &want, &t.conn.neg.preauth);
 }
 
+/// The algorithm a NEGOTIATE response's SIGNING context names, if any.
+fn signingAnswer(r: []const u8) ?u16 {
+    var pos: usize = wire.get32(r, hdr + 60);
+    for (0..wire.get16(r, hdr + 6)) |_| {
+        pos = std.mem.alignForward(usize, pos, 8);
+        const len = wire.get16(r, pos + 2);
+        if (wire.get16(r, pos) == proto.NegCtx.signing) {
+            std.debug.assert(wire.get16(r, pos + 8) == 1);
+            return wire.get16(r, pos + 10);
+        }
+        pos += 8 + len;
+    }
+    return null;
+}
+
 test "NEGOTIATE refusals" {
     const gpa = testing.allocator;
     var t: TestConn = undefined;
@@ -717,7 +747,7 @@ test "NEGOTIATE refusals" {
         .{ .dialects = &.{ 0x0202, 0x0300 }, .alg = sha512_id, .status = Status.not_supported, .keep = false },
         .{ .dialects = &.{0x0311}, .alg = null, .status = Status.invalid_parameter, .keep = true },
         .{ .dialects = &.{0x0311}, .alg = 0x0002, .status = Status.no_preauth_integrity_hash_overlap, .keep = true },
-        .{ .dialects = &.{0x0311}, .alg = sha512_id, .signing = &.{proto.SigningAlg.aes_gmac}, .status = Status.no_signing_algorithm_overlap, .keep = true },
+        .{ .dialects = &.{0x0311}, .alg = sha512_id, .signing = &.{proto.SigningAlg.hmac_sha256}, .status = Status.no_signing_algorithm_overlap, .keep = true },
         .{ .dialects = &.{}, .alg = sha512_id, .status = Status.invalid_parameter, .keep = true },
     };
     for (cases) |cs| {
@@ -738,6 +768,26 @@ test "NEGOTIATE refusals" {
     _ = try run(&t, req, &out);
     try testing.expectEqual(Status.success, conn_mod.statusAt(&out, 0));
     try testing.expect(t.conn.neg.cipher == null);
+
+    // Signing: the first of AES-GMAC and AES-CMAC in the client's order,
+    // answered in the response's SIGNING context; AES-CMAC without one.
+    const Pick = struct { offered: []const u16, alg: conn_mod.SignAlg, answer: ?u16 };
+    const picks = [_]Pick{
+        .{ .offered = &.{ proto.SigningAlg.aes_gmac, proto.SigningAlg.aes_cmac }, .alg = .gmac, .answer = proto.SigningAlg.aes_gmac },
+        .{ .offered = &.{ proto.SigningAlg.hmac_sha256, proto.SigningAlg.aes_cmac, proto.SigningAlg.aes_gmac }, .alg = .cmac, .answer = proto.SigningAlg.aes_cmac },
+        .{ .offered = &.{proto.SigningAlg.aes_gmac}, .alg = .gmac, .answer = proto.SigningAlg.aes_gmac },
+        .{ .offered = &.{}, .alg = .cmac, .answer = null },
+    };
+    for (picks) |pk| {
+        t.conn.neg = .{};
+        t.conn.credits = .{};
+        const sreq = try negotiateRequest(gpa, 0, &.{0x0311}, sha512_id, &.{}, pk.offered);
+        defer gpa.free(sreq);
+        _ = try run(&t, sreq, &out);
+        try testing.expectEqual(Status.success, conn_mod.statusAt(&out, 0));
+        try testing.expectEqual(pk.alg, t.conn.neg.sign_alg);
+        try testing.expectEqual(pk.answer, signingAnswer(out.items()));
+    }
 
     // Other commands before NEGOTIATE end the connection.
     t.conn.neg = .{};
@@ -1055,7 +1105,7 @@ test "SESSION_SETUP: NTLMv2 through SPNEGO, keys, MICs, and the signed response"
     const tree = try treeRequest(gpa, 2, "\\\\hal9000\\IPC$");
     defer gpa.free(tree);
     wire.put64(tree, 40, sid);
-    conn_mod.signMessage(tree, sk);
+    conn_mod.signMessage(tree, .{ .key = sk, .alg = .cmac });
     _ = try run(&t, tree, &out);
     try testing.expectEqual(Status.success, conn_mod.statusAt(&out, 0));
     const again = try setupRequest(gpa, 3, sid, 0, tok);
@@ -1090,7 +1140,7 @@ test "a signed request gets a signed reply on a session that does not sign" {
     const signed = try treeRequest(gpa, 3, "\\\\hal9000\\IPC$");
     defer gpa.free(signed);
     wire.put64(signed, 40, sid);
-    conn_mod.signMessage(signed, sk);
+    conn_mod.signMessage(signed, .{ .key = sk, .alg = .cmac });
     _ = try run(&t, signed, &out);
     try testing.expectEqual(Status.success, conn_mod.statusAt(&out, 0));
     try testing.expect(wire.get32(out.items(), 16) & proto.Flags.signed != 0);
@@ -1101,7 +1151,7 @@ test "a signed request gets a signed reply on a session that does not sign" {
     conn_mod.testHeader(&off, .logoff, 4, 0, 0);
     wire.put64(&off, 40, sid);
     wire.put16(&off, hdr, 4);
-    conn_mod.signMessage(&off, sk);
+    conn_mod.signMessage(&off, .{ .key = sk, .alg = .cmac });
     _ = try run(&t, &off, &out);
     try testing.expectEqual(Status.success, conn_mod.statusAt(&out, 0));
     try testing.expect(wire.get32(out.items(), 16) & proto.Flags.signed != 0);

@@ -154,12 +154,14 @@ Findings:
   same guest, takes 45.8 ms a create against `zsmbd`'s 51.6: the client
   sleeps, whatever the server. Nothing to fix here; `TCP_NODELAY` didn't
   change it either.
-* **P3. Signing is slower than encryption**: from macOS, signed transfers
-  run at about 60% of encrypted ones (AES-CMAC against AES-GCM). macOS
-  27.2's client offers AES-128-GMAC (`smbutil statshares`:
-  `SMB_SIGN_ALGORITHMS AES_128_GMAC_ENABLED`), and SMB 3.1.1 can
-  negotiate AES-GMAC signing (`SMB2_SIGNING_CAPABILITIES`,
-  MS-SMB2 2.2.3.1.7), or the CMAC could be made faster.
+* **P3. Signing was slower than encryption**: from macOS, signed
+  transfers ran at about 60% of encrypted ones (AES-CMAC against
+  AES-GCM). Fixed by negotiating AES-GMAC signing (AGENTS.md Signing),
+  which macOS 27.2 and Windows 11 both choose. Measured alternately
+  against the build before, macOS signed, 1 GiB: write 159 and 156 MiB/s
+  before, 233 and 268 after; read 165 and 161 before, 277 and 314 after.
+  Linux's kernel client sends no SIGNING context by default, so it stays
+  on AES-CMAC.
 * **P4. Encrypted small requests cost more than they should**: from
   Linux, creating 1,000 files takes 1.7 to 2.3 s encrypted against 0.5
   signed, with the same request count. Unexplained.

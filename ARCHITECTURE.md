@@ -17,7 +17,7 @@ the data between them, and the security decisions behind them. Plans are in
 | Goal | Consequence for the design |
 |---|---|
 | Fewest configuration options | Every setting has a working default, and no file is required. The command line names the store (files or memory), listen addresses, the control socket, `serve`'s ephemeral shares and logins, and the account a root `serve` runs as (`--user`). Four settings, edited from the web console, the CLI, or the file. |
-| SMB 3.1.1 as the minimum | One signing algorithm, one key derivation, and preauthentication integrity on every connection. Windows 10 and later, macOS, and Linux speak it; Windows 8.1 and older, and clients limited to 2.x or 3.0, can't connect. SMB1 is never spoken. |
+| SMB 3.1.1 as the minimum | One key derivation, AES signing (CMAC, or GMAC where the client offers it first), and preauthentication integrity on every connection. Windows 10 and later, macOS, and Linux speak it; Windows 8.1 and older, and clients limited to 2.x or 3.0, can't connect. SMB1 is never spoken. |
 | Modern clients | Signing is required by default because Windows 11 24H2 refuses unsigned sessions with non-domain servers. Only NTLMv2 is accepted. |
 | Linux and macOS hosts | File access goes through a thin POSIX layer ([vfs.zig](src/smb/vfs.zig)) with small per-OS branches (`statx` on Linux, `statfs` layout on Darwin). |
 | Pure Zig | No C sources, no `translate-c`, and no library but libc. Cryptography missing from Zig's standard library (MD4, RC4, AES-CCM, the SP 800-108 KDF) is written in Zig. |
@@ -738,7 +738,8 @@ reply a task hand-off, and the host is in trouble by then.
 
 **Signing and sealing.**
 - Requests on signing sessions, and requests flagged signed, must carry a
-  valid AES-CMAC signature (`signatureValid`, constant-time; sessions
+  valid signature by the connection's algorithm (`signatureValid`,
+  constant-time; sessions
   without a key never verify), or get `STATUS_ACCESS_DENIED`.
 - Replies are signed on signing sessions, whenever the request was signed,
   and for the final SESSION_SETUP and LOGOFF; each response's `Signer` is a
@@ -835,8 +836,12 @@ Negotiate contexts (`parseContexts`):
 - **Encryption:** AES-128-GCM if offered, else AES-128-CCM; the 256-bit
   ciphers aren't offered. With none in common, the response names cipher
   0, the session is unencrypted, and it is refused when `encrypt` is on.
-- **Signing:** AES-CMAC; a signing context that omits it gets
-  `STATUS_SMB_NO_SIGNING_ALGORITHM_OVERLAP`.
+- **Signing:** the first of AES-GMAC and AES-CMAC in the context's list
+  (the client's order of preference, `pickSigning`), answered in the
+  response's SIGNING context; AES-CMAC without a context; a list with
+  neither gets `STATUS_SMB_NO_SIGNING_ALGORITHM_OVERLAP`. The choice is
+  `Negotiated.sign_alg`, copied to each session with its key
+  (`Session.sign_alg`), and carried by every `Signer` and `SignKey`.
 - **Compression, RDMA, transport, and netname** contexts are ignored. A
   repeated encryption, signing, compression, or RDMA context gets
   `STATUS_INVALID_PARAMETER`.
@@ -916,7 +921,15 @@ counter mode, 128-bit output) and the preauth hash as context:
 | Server → client encryption | `SMBS2CCipherKey` |
 | Client → server decryption | `SMBC2SCipherKey` |
 
-Signing uses AES-CMAC (`crypto.cmacSig`). Encryption uses AES-CCM
+Signing uses AES-CMAC (`crypto.cmacSigZeroed`) or AES-GMAC
+(`crypto.gmacSigZeroed`: GCM's tag with the message as additional data
+and nothing encrypted, built from `std`'s AES and GHASH so the Signature
+field is hashed as zeros without copying the message). GMAC's nonce is the
+message ID, then a little-endian 32-bit field with bit 0 set for the
+server's messages and bit 1 for a CANCEL (`conn.gmacNonce`, MS-SMB2
+3.1.4.1); a nonce must never repeat under a key, so an interim response,
+whose final response shares its message ID, goes unsigned under GMAC.
+Encryption uses AES-CCM
 (`crypto.ccmEncrypt`, written in Zig because `std` lacks SMB's 11-byte
 nonce) or AES-128-GCM (`crypto.gcmEncrypt`, over `std`). The preauth chain
 is `crypto.preauthExtend`. Each encrypted message gets a fresh random

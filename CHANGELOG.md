@@ -6,6 +6,7 @@ the version lives in [build.zig.zon](build.zig.zon), and each release is tagged 
 ## Unreleased
 
 ### Added
+- AES-GMAC signing, chosen when the client offers it first, as macOS and Windows do: signed transfers from macOS ran about 60 to 90% faster in a benchmark.
 - `serve --user NAME`: started as root, `serve` binds its port, then runs as NAME, so SMB parsing and file access no longer run as root. A root `serve` without it warns.
 - x86_64 Linux `-compat` release archives (glibc and musl) for CPUs without AVX, such as NAS Atoms (Goldmont, Tremont), which the standard archives can't run.
 - `zsmbw`, the client workload ([test/clients](test/clients/README.md)): `zig build clients` cross-compiles it for macOS and Windows guests, where it checks the OS's own SMB client step by step through file APIs; `zsmbw client` also mounts the shares, checks the connection, and runs the OS's copy tools.

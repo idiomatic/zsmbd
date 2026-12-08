@@ -56,6 +56,7 @@ pub const Negotiated = struct {
     cipher: ?Cipher = null,
     /// What the NEGOTIATE response promised, whatever later reloads say.
     signing_required: bool = false,
+    sign_alg: SignAlg = .cmac,
     /// SHA-512 over the NEGOTIATE request and response; each session
     /// continues it through SESSION_SETUP.
     preauth: [64]u8 = @splat(0),
@@ -69,15 +70,22 @@ pub const Negotiated = struct {
     };
 };
 
+/// The signing algorithm NEGOTIATE settled (MS-SMB2 2.2.3.1.7): AES-CMAC,
+/// unless the client listed AES-GMAC before it.
+pub const SignAlg = enum { cmac, gmac };
+
+/// A signing key and its algorithm.
+pub const SignKey = struct { key: [16]u8, alg: SignAlg };
+
 /// The key that signs a response, and whether it signs one whose request
 /// wasn't signed.
-pub const Signer = struct { key: [16]u8, always: bool };
+pub const Signer = struct { key: SignKey, always: bool };
 
 /// How a message sent on its own goes out: plain, signed with a key, or
 /// sealed with one.
 pub const Protection = union(enum) {
     none,
-    sign: [16]u8,
+    sign: SignKey,
     seal: [16]u8,
 };
 
@@ -93,11 +101,17 @@ pub const Session = struct {
     /// signature check).
     protect: enum { none, sign, seal } = .none,
     signing_key: [16]u8 = @splat(0),
+    /// The connection's signing algorithm, when the key was made.
+    sign_alg: SignAlg = .cmac,
     dec_key: [16]u8 = @splat(0),
     enc_key: [16]u8 = @splat(0),
     preauth: [64]u8 = @splat(0),
     trees: std.AutoHashMapUnmanaged(u32, *Tree) = .empty,
     next_tree_id: u32 = 1,
+
+    pub fn signKey(s: *const Session) SignKey {
+        return .{ .key = s.signing_key, .alg = s.sign_alg };
+    }
 
     pub fn hasKey(s: *const Session) bool {
         return s.state == .valid and !s.anonymous;
@@ -107,14 +121,14 @@ pub const Session = struct {
     /// the session signs or seals, else on those to signed requests.
     pub fn signer(s: *const Session) ?Signer {
         if (!s.hasKey()) return null;
-        return .{ .key = s.signing_key, .always = s.protect != .none };
+        return .{ .key = s.signKey(), .always = s.protect != .none };
     }
 
     /// How a response sent on its own (a CHANGE_NOTIFY completion) goes
     /// out; `sealed` says its request came encrypted.
     pub fn protection(s: *const Session, sealed: bool) Protection {
         if (sealed or s.protect == .seal) return .{ .seal = s.enc_key };
-        if (s.protect == .sign) return .{ .sign = s.signing_key };
+        if (s.protect == .sign) return .{ .sign = s.signKey() };
         return .none;
     }
 };
@@ -485,8 +499,8 @@ pub const Conn = struct {
         try files.notifyBody(&b);
         switch (n.protection) {
             .none => try c.writeFrame(b.items(), null),
-            .sign => |key| {
-                signMessage(b.items(), key);
+            .sign => |k| {
+                signMessage(b.items(), k);
                 try c.writeFrame(b.items(), null);
             },
             .seal => |key| try c.writeFrame(b.items(), .{ .session_id = n.session_id, .key = key }),
@@ -600,12 +614,32 @@ pub fn unseal(cipher: Cipher, key: [16]u8, frame: []const u8, plain: []u8) error
     }
 }
 
-/// Sign one message in place with AES-CMAC and set the signed flag.
-pub fn signMessage(msg: []u8, signing_key: [16]u8) void {
+/// Sign one message in place and set the signed flag.
+pub fn signMessage(msg: []u8, k: SignKey) void {
     wire.put32(msg, 16, wire.get32(msg, 16) | proto.Flags.signed);
-    @memset(msg[48..64], 0);
-    const sig = crypto.cmacSig(&signing_key, msg);
+    const sig = signature(k, msg);
     @memcpy(msg[48..64], &sig);
+}
+
+/// The signature of `msg` (one message of a chain, through its padding),
+/// its Signature field taken as zero (MS-SMB2 3.1.4.1).
+pub fn signature(k: SignKey, msg: []const u8) [16]u8 {
+    return switch (k.alg) {
+        .cmac => crypto.cmacSigZeroed(&k.key, msg),
+        .gmac => crypto.gmacSigZeroed(&k.key, &gmacNonce(msg), msg),
+    };
+}
+
+/// AES-GMAC's nonce for `msg` (MS-SMB2 3.1.4.1): its MessageId, then a
+/// little-endian 32-bit field with bit 0 set when the server sends it and
+/// bit 1 for a CANCEL, which shares its target's MessageId.
+fn gmacNonce(msg: []const u8) [12]u8 {
+    var n: [12]u8 = undefined;
+    @memcpy(n[0..8], msg[24..32]);
+    const server = wire.get32(msg, 16) & proto.Flags.server_to_redir != 0;
+    const is_cancel = wire.get16(msg, 12) == @backingInt(Command.cancel);
+    wire.put32(&n, 8, @as(u32, @intFromBool(server)) | @as(u32, @intFromBool(is_cancel)) << 1);
+    return n;
 }
 
 // ---------------------------------------------------------------- framing
@@ -890,7 +924,7 @@ const Chain = struct {
 };
 
 /// A response in `out`, signed with `key` once the chain is complete.
-const Span = struct { start: usize, len: usize, key: ?[16]u8 };
+const Span = struct { start: usize, len: usize, key: ?SignKey };
 
 /// The outcome of one request of a chain.
 const Result = struct {
@@ -937,7 +971,7 @@ fn walkChain(c: *Conn, frame: []const u8, out: *Buf, enc_sid: ?u64) !bool {
         one.clear();
         try responseHeader(&one, msg, granted);
         var res = try answer(c, cmd, msg, &chain, &one, out.len());
-        defer if (res.signer) |*sg| std.crypto.secureZero(u8, &sg.key);
+        defer if (res.signer) |*sg| std.crypto.secureZero(u8, &sg.key.key);
         defer if (res.notify) |*n| n.wipe();
         pend(c, &res, &one);
         if (res.status != Status.success and res.status != Status.pending and one.len() == hdr) try files.errorBody(&one);
@@ -954,7 +988,10 @@ fn walkChain(c: *Conn, frame: []const u8, out: *Buf, enc_sid: ?u64) !bool {
         // A sealed chain is authenticated by the cipher, not signed. A
         // signed request gets a signed reply (MS-SMB2 3.3.4.1.1).
         const signed_req = flags & proto.Flags.signed != 0;
-        const key: ?[16]u8 = if (chain.encrypted) null else if (res.signer) |sg| (if (sg.always or signed_req) sg.key else null) else null;
+        // An interim response under AES-GMAC goes unsigned (MS-SMB2
+        // 3.3.4.2): its final response has its message ID, so its nonce.
+        const interim_gmac = res.status == Status.pending and if (res.signer) |sg| sg.key.alg == .gmac else false;
+        const key: ?SignKey = if (chain.encrypted or interim_gmac) null else if (res.signer) |sg| (if (sg.always or signed_req) sg.key else null) else null;
         try spans.append(c.gpa, .{ .start = out.len(), .len = one.len(), .key = key });
         try out.bytes(one.items());
         if (!keep) break;
@@ -1067,11 +1104,12 @@ fn emptyBody(out: *Buf) !void {
 }
 
 /// Whether `msg` (one message of a chain, through its padding) carries the
-/// session's AES-CMAC signature (MS-SMB2 3.1.5.1). Sessions without a key
-/// (anonymous, or still in SESSION_SETUP) never verify.
+/// session's signature, by the connection's algorithm (MS-SMB2 3.1.5.1).
+/// Sessions without a key (anonymous, or still in SESSION_SETUP) never
+/// verify.
 fn signatureValid(s: *const Session, msg: []const u8) bool {
     if (!s.hasKey()) return false;
-    const sig = crypto.cmacSigZeroed(&s.signing_key, msg);
+    const sig = signature(s.signKey(), msg);
     return std.crypto.timing_safe.eql([16]u8, sig, msg[48..64].*);
 }
 
@@ -1120,7 +1158,7 @@ fn handle(c: *Conn, cmd: Command, msg: []const u8, chain: *Chain, out: *Buf) !Re
     // Taken before the request runs: LOGOFF frees the session. The result
     // gets a copy, which `walkChain` wipes.
     var signer = s.signer();
-    defer if (signer) |*sg| std.crypto.secureZero(u8, &sg.key);
+    defer if (signer) |*sg| std.crypto.secureZero(u8, &sg.key.key);
     var r = try onSession(c, cmd, msg, related, s, chain, out);
     r.signer = signer;
     return r;
@@ -1460,7 +1498,7 @@ test "sessions, trees, logoff, and the signature check" {
     testHeader(&m, .tree_disconnect, 2, 0, 0);
     wire.put64(&m, 40, 7);
     wire.put32(&m, 36, 9);
-    signMessage(&m, @splat(0x5B));
+    signMessage(&m, .{ .key = @splat(0x5B), .alg = .cmac });
     _ = try processChain(t.conn, &m, &out);
     try testing.expectEqual(Status.access_denied, statusAt(&out, 0));
     // Correctly signed, it reaches the handler (tree 9 does not exist).
@@ -1468,7 +1506,7 @@ test "sessions, trees, logoff, and the signature check" {
     testHeader(&m, .tree_disconnect, 3, 0, 0);
     wire.put64(&m, 40, 7);
     wire.put32(&m, 36, 9);
-    signMessage(&m, s.signing_key);
+    signMessage(&m, s.signKey());
     _ = try processChain(t.conn, &m, &out);
     try testing.expectEqual(Status.network_name_deleted, statusAt(&out, 0));
     // A tampered byte breaks the signature.
@@ -1476,7 +1514,7 @@ test "sessions, trees, logoff, and the signature check" {
     testHeader(&m, .tree_disconnect, 4, 0, 0);
     wire.put64(&m, 40, 7);
     wire.put32(&m, 36, 9);
-    signMessage(&m, s.signing_key);
+    signMessage(&m, s.signKey());
     m[hdr] ^= 1;
     _ = try processChain(t.conn, &m, &out);
     try testing.expectEqual(Status.access_denied, statusAt(&out, 0));
@@ -1486,7 +1524,7 @@ test "sessions, trees, logoff, and the signature check" {
     testHeader(&m, .tree_disconnect, 5, 0, 0);
     wire.put64(&m, 40, 7);
     wire.put32(&m, 36, 9);
-    signMessage(&m, s.signing_key);
+    signMessage(&m, s.signKey());
     _ = try processChain(t.conn, &m, &out);
     try testing.expectEqual(Status.access_denied, statusAt(&out, 0));
     s.anonymous = false;
@@ -1735,7 +1773,7 @@ test "a CANCEL finds its notify by the kind of ID it names" {
     s.signing_key = @splat(0x5A);
     // Held for its interim, so a CANCEL only marks it. Its message ID is
     // another's async ID, and the other way round.
-    const async_id = try t.conn.queueNotify(.{ .async_id = 0, .msg_id = 9, .session_id = 7, .tree_id = 3, .volatile_id = 1, .dir_path = try gpa.dupeSentinel(u8, "/srv/data", 0), .watch_tree = false, .protection = .{ .sign = s.signing_key } });
+    const async_id = try t.conn.queueNotify(.{ .async_id = 0, .msg_id = 9, .session_id = 7, .tree_id = 3, .volatile_id = 1, .dir_path = try gpa.dupeSentinel(u8, "/srv/data", 0), .watch_tree = false, .protection = .{ .sign = s.signKey() } });
     var m: [hdr + 4]u8 = @splat(0);
     // An async CANCEL naming the message ID, and a synchronous one naming
     // the async ID, match nothing.
@@ -1749,7 +1787,7 @@ test "a CANCEL finds its notify by the kind of ID it names" {
     testHeader(&m, .cancel, 0, 0, proto.Flags.async_command);
     wire.put64(&m, 32, async_id);
     wire.put64(&m, 40, 7);
-    signMessage(&m, @splat(0x5B));
+    signMessage(&m, .{ .key = @splat(0x5B), .alg = .cmac });
     cancel(t.conn, &m, false);
     try testing.expectEqual(@as(?u32, null), t.conn.notifies.items[0].done);
     // Unsigned, by its async ID, it ends it, though the session signs
@@ -1785,7 +1823,7 @@ test "a signing session's early errors are signed" {
         wire.put64(req, 40, 7);
         wire.put16(req, 6, cs.charge);
         if (cs.charge != 0) wire.put32(req, hdr + 4, 1 << 20);
-        signMessage(req, s.signing_key);
+        signMessage(req, s.signKey());
         out.clear();
         _ = try processChain(t.conn, req, &out);
         const o = out.items();
@@ -1796,7 +1834,7 @@ test "a signing session's early errors are signed" {
     // One that doesn't verify gets no signature.
     testHeader(&m, .echo, 2, 0, proto.Flags.related_operations);
     wire.put64(&m, 40, 7);
-    signMessage(&m, @splat(0x5B));
+    signMessage(&m, .{ .key = @splat(0x5B), .alg = .cmac });
     out.clear();
     _ = try processChain(t.conn, &m, &out);
     try testing.expect(wire.get32(out.items(), 16) & proto.Flags.signed == 0);
@@ -2345,6 +2383,110 @@ test "another connection's change never waits on a watcher's socket" {
     // The sender task ends once the outbox is empty.
     try t.srv.group.await(io);
     try testing.expectEqual(@as(u32, 1), t.conn.refs.load(.acquire));
+}
+
+test "an AES-GMAC session signs by MS-SMB2 3.1.4.1, and leaves its interims unsigned" {
+    var t: TestConn = undefined;
+    try t.init();
+    defer t.deinit();
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try testShare(&t, &tmp);
+    const s = t.conn.sessions.get(7).?;
+    s.protect = .sign;
+    s.sign_alg = .gmac;
+    s.signing_key = @splat(0x5A);
+    t.conn.credits.high = 8;
+    var out = Buf.init(gpa);
+    defer out.deinit();
+
+    // The nonce, built here as the spec words it, and GCM's tag over the
+    // message with its Signature field zeroed.
+    const want = struct {
+        fn tag(key: [16]u8, msg: []const u8) ![16]u8 {
+            var n: [12]u8 = undefined;
+            @memcpy(n[0..8], msg[24..32]);
+            var role: u32 = 0;
+            if (wire.get32(msg, 16) & proto.Flags.server_to_redir != 0) role |= 1;
+            if (wire.get16(msg, 12) == @backingInt(Command.cancel)) role |= 2;
+            std.mem.writeInt(u32, n[8..12], role, .little);
+            const copy = try testing.allocator.dupe(u8, msg);
+            defer testing.allocator.free(copy);
+            @memset(copy[48..64], 0);
+            var t_: [16]u8 = undefined;
+            std.crypto.aead.aes_gcm.Aes128Gcm.encrypt(&.{}, &t_, &.{}, copy, n, key);
+            return t_;
+        }
+    };
+
+    // A request signed so; a CANCEL's nonce differs from its target's.
+    var echo: [hdr + 4]u8 = @splat(0);
+    testHeader(&echo, .echo, 0, 0, 0);
+    wire.put64(&echo, 40, 7);
+    wire.put16(&echo, hdr, 4);
+    signMessage(&echo, s.signKey());
+    try testing.expectEqualSlices(u8, &(try want.tag(s.signing_key, &echo)), echo[48..64]);
+    var cancel_req: [hdr + 4]u8 = @splat(0);
+    testHeader(&cancel_req, .cancel, 0, 0, 0);
+    try testing.expect(!std.mem.eql(u8, &(try want.tag(s.signing_key, &cancel_req)), &(try want.tag(s.signing_key, &echo))));
+    try testing.expectEqualSlices(u8, &(try want.tag(s.signing_key, &cancel_req)), &signature(s.signKey(), &cancel_req));
+
+    // An AES-CMAC signature doesn't verify on it.
+    var tree: [hdr + 4]u8 = @splat(0);
+    testHeader(&tree, .tree_disconnect, 1, 0, 0);
+    wire.put64(&tree, 40, 7);
+    wire.put32(&tree, 36, 3);
+    wire.put16(&tree, hdr, 4);
+    signMessage(&tree, .{ .key = s.signing_key, .alg = .cmac });
+    out.clear();
+    _ = try processChain(t.conn, &tree, &out);
+    try testing.expectEqual(Status.access_denied, statusAt(&out, 0));
+
+    // A CHANGE_NOTIFY's interim goes unsigned; its completion will be
+    // signed with AES-GMAC.
+    var create: Buf = .init(gpa);
+    defer create.deinit();
+    try create.zeros(hdr);
+    testHeader(create.items(), .create, 2, 0, 0);
+    wire.put64(create.items(), 40, 7);
+    wire.put32(create.items(), 36, 3);
+    try create.u16_(57);
+    try create.zeros(22);
+    try create.u32_(proto.Access.read_data);
+    try create.u32_(0);
+    try create.u32_(7);
+    try create.u32_(1); // open
+    try create.u32_(proto.CreateOptions.directory_file);
+    try create.u16_(hdr + 56);
+    try create.u16_(0);
+    try create.u32_(0);
+    try create.u32_(0);
+    try create.u8_(0);
+    signMessage(create.items(), s.signKey());
+    out.clear();
+    _ = try processChain(t.conn, create.items(), &out);
+    try testing.expectEqual(Status.success, statusAt(&out, 0));
+    // The response is signed the same way, as the server.
+    try testing.expect(wire.get32(out.items(), 16) & proto.Flags.signed != 0);
+    try testing.expectEqualSlices(u8, &(try want.tag(s.signing_key, out.items())), out.items()[48..64]);
+    const fid = out.items()[hdr + 64 ..][0..16].*;
+    var notify: [hdr + 32]u8 = @splat(0);
+    testHeader(&notify, .change_notify, 3, 0, 0);
+    wire.put64(&notify, 40, 7);
+    wire.put32(&notify, 36, 3);
+    wire.put16(&notify, hdr, 32);
+    wire.put32(&notify, hdr + 4, 4096);
+    @memcpy(notify[hdr + 8 ..][0..16], &fid);
+    wire.put32(&notify, hdr + 24, 0x17);
+    signMessage(&notify, s.signKey());
+    out.clear();
+    _ = try processChain(t.conn, &notify, &out);
+    try testing.expectEqual(Status.pending, statusAt(&out, 0));
+    try testing.expect(wire.get32(out.items(), 16) & proto.Flags.signed == 0);
+    try testing.expectEqual(@as(usize, 1), t.conn.notifies.items.len);
+    const k = t.conn.notifies.items[0].protection.sign;
+    try testing.expectEqual(SignAlg.gmac, k.alg);
 }
 
 test "a notify completed in its own compound waits for the interim" {

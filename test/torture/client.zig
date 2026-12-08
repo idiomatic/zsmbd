@@ -318,7 +318,7 @@ pub const Client = struct {
         errdefer r.deinit();
         if (raw.len >= hdr and r.signed()) {
             if (c.signing_key) |*k| {
-                if (!std.crypto.timing_safe.eql([16]u8, crypto.cmacSigZeroed(k, raw), raw[48..64].*))
+                if (!std.crypto.timing_safe.eql([16]u8, c.signatureOf(k, raw), raw[48..64].*))
                     return error.BadSignature;
             }
         }
@@ -372,8 +372,25 @@ pub const Client = struct {
 
     /// Signs `frame` in place with the session's signing key.
     pub fn sign(c: *Client, frame: []u8) void {
-        const sig = crypto.cmacSigZeroed(&c.signing_key.?, frame);
+        const sig = c.signatureOf(&c.signing_key.?, frame);
         @memcpy(frame[48..64], &sig);
+    }
+
+    /// The signature of `frame` under `key`, its Signature field taken as
+    /// zero, by the algorithm NEGOTIATE settled: AES-GMAC, or AES-CMAC.
+    pub fn signatureOf(c: *const Client, key: *const [16]u8, frame: []const u8) [16]u8 {
+        if (c.neg.signing_alg == proto.SigningAlg.aes_gmac) {
+            // MS-SMB2 3.1.4.1: the MessageId, then a little-endian field
+            // with bit 0 for the server's messages and bit 1 for CANCEL.
+            var nonce: [12]u8 = undefined;
+            @memcpy(nonce[0..8], frame[24..32]);
+            var role: u32 = 0;
+            if (get32(frame, 16) & proto.Flags.server_to_redir != 0) role |= 1;
+            if (get16(frame, 12) == @backingInt(proto.Command.cancel)) role |= 2;
+            std.mem.writeInt(u32, nonce[8..12], role, .little);
+            return crypto.gmacSigZeroed(key, &nonce, frame);
+        }
+        return crypto.cmacSigZeroed(key, frame);
     }
 
     /// Sends `req` and waits for its response (an interim one included);
@@ -616,7 +633,7 @@ pub const Client = struct {
             c.session_id = sid;
             c.session_key = session_key;
             c.signing_key = crypto.kdf(&session_key, "SMBSigningKey\x00", &c.preauth);
-            if (r2.signed() and !std.crypto.timing_safe.eql([16]u8, crypto.cmacSigZeroed(&c.signing_key.?, r2.raw), r2.raw[48..64].*))
+            if (r2.signed() and !std.crypto.timing_safe.eql([16]u8, c.signatureOf(&c.signing_key.?, r2.raw), r2.raw[48..64].*))
                 return error.BadSignature;
         } else {
             crypto.preauthExtend(&c.preauth, r2.raw);

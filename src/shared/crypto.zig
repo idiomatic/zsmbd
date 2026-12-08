@@ -1,10 +1,12 @@
 //! Cryptographic primitives needed by NTLM and SMB2/3 that are not in std:
-//! MD4, RC4, AES-CCM with SMB's 11-byte nonce, and the SP800-108 KDF.
+//! MD4, RC4, AES-CCM with SMB's 11-byte nonce, AES-GMAC over a message with
+//! its signature field as zeros, and the SP800-108 KDF.
 
 const std = @import("std");
 const HmacSha256 = std.crypto.auth.hmac.sha2.HmacSha256;
 const CmacAes128 = std.crypto.auth.cmac.CmacAes128;
 const Aes128 = std.crypto.core.aes.Aes128;
+const Ghash = std.crypto.onetimeauth.Ghash;
 
 // ---------------------------------------------------------------- MD4 (RFC 1320)
 
@@ -146,6 +148,37 @@ pub fn cmacSig(key: *const [16]u8, msg: []const u8) [16]u8 {
     var out: [16]u8 = undefined;
     CmacAes128.create(&out, msg, key);
     return out;
+}
+
+/// AES-GMAC (RFC 4543: GCM's tag, `msg` the additional data and nothing
+/// encrypted) of `msg` under `key` and 12-byte `nonce`, with bytes 48..64
+/// (the SMB2 header's Signature field) taken as zero, without copying the
+/// message. `msg` is at least 64 bytes.
+pub fn gmacSigZeroed(key: *const [16]u8, nonce: *const [12]u8, msg: []const u8) [16]u8 {
+    var aes = Aes128.initEnc(key.*);
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&aes));
+    var h: [16]u8 = undefined;
+    defer std.crypto.secureZero(u8, &h);
+    aes.encrypt(&h, &@as([16]u8, @splat(0)));
+    var j: [16]u8 = undefined;
+    j[0..12].* = nonce.*;
+    std.mem.writeInt(u32, j[12..16], 1, .big);
+    var t: [16]u8 = undefined;
+    defer std.crypto.secureZero(u8, &t);
+    aes.encrypt(&t, &j);
+    var mac = Ghash.initForBlockCount(&h, (msg.len + 15) / 16 + 1);
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&mac));
+    mac.update(msg[0..48]);
+    mac.update(&@as([16]u8, @splat(0)));
+    mac.update(msg[64..]);
+    mac.pad();
+    var lengths: [16]u8 = @splat(0);
+    std.mem.writeInt(u64, lengths[0..8], @as(u64, msg.len) * 8, .big);
+    mac.update(&lengths);
+    var tag: [16]u8 = undefined;
+    mac.final(&tag);
+    for (&tag, t) |*x, y| x.* ^= y;
+    return tag;
 }
 
 /// AES-CMAC of `msg` with bytes 48..64 (the SMB2 header's Signature field)
@@ -292,6 +325,28 @@ test "ntHash encodes the password in one allocation, leaving no stray copy" {
     const pw = "open the pod bay doors, hal: é ✓ 🙂; I am afraid I cannot do that, Dave: é ✓ 🙂";
     const h = try ntHash(fa.allocator(), pw);
     try std.testing.expectEqual(try ntHash(std.testing.allocator, pw), h);
+}
+
+test "gmac: GCM's tag over the message, with nothing encrypted, the signature field as zeros" {
+    const key = hex("feffe9928665731c6d6a8f9467308308");
+    const nonce = hex("cafebabefacedbaddecaf888");
+    // Lengths across block boundaries, the signature field set to junk.
+    for ([_]usize{ 64, 65, 79, 80, 100, 4096 + 7 }) |n| {
+        var msg: [4096 + 7]u8 = undefined;
+        for (msg[0..n], 0..) |*b, i| b.* = @truncate(i *% 31 +% 7);
+        const m = msg[0..n];
+        var zeroed: [4096 + 7]u8 = undefined;
+        @memcpy(zeroed[0..n], m);
+        @memset(zeroed[48..64], 0);
+        var tag: [16]u8 = undefined;
+        std.crypto.aead.aes_gcm.Aes128Gcm.encrypt(&.{}, &tag, &.{}, zeroed[0..n], nonce, key);
+        try std.testing.expectEqualSlices(u8, &tag, &gmacSigZeroed(&key, &nonce, m));
+    }
+    // The nonce counts: another gives another tag.
+    var other = nonce;
+    other[11] ^= 1;
+    const msg: [64]u8 = @splat(0x5a);
+    try std.testing.expect(!std.mem.eql(u8, &gmacSigZeroed(&key, &nonce, &msg), &gmacSigZeroed(&key, &other, &msg)));
 }
 
 test "cmac: RFC 4493 vector, and the zeroed-signature variant" {

@@ -3,6 +3,7 @@
 const std = @import("std");
 const proto = @import("proto");
 const cl = @import("../client.zig");
+const crypto = @import("crypto");
 const h = @import("../harness.zig");
 const T = h.T;
 const St = proto.Status;
@@ -16,6 +17,7 @@ pub const tests = [_]h.Test{
     .{ .name = "session.foreign-session-id", .spec = "MS-SMB2 3.3.5.2.9", .run = foreignSessionId },
     .{ .name = "session.unsigned-request", .spec = "MS-SMB2 3.3.5.2.4", .run = unsignedRequest },
     .{ .name = "session.bad-signature", .spec = "MS-SMB2 3.3.5.2.4", .run = badSignature },
+    .{ .name = "session.gmac-signing", .spec = "MS-SMB2 3.1.4.1, 3.3.5.4", .run = gmacSigning },
 };
 
 fn logon(t: *T) !void {
@@ -97,4 +99,34 @@ fn badSignature(t: *T) !void {
     const r = try c.recv();
     defer r.deinit();
     try t.expectStatus(St.access_denied, r.status());
+}
+
+/// A client offering AES-GMAC first signs with it: the server answers each
+/// request with a GMAC signature (checked as each response is read), and
+/// refuses one signed with AES-CMAC.
+fn gmacSigning(t: *T) !void {
+    const c = try t.dial();
+    const n = try c.negotiate(.{ .signing_algs = &.{ proto.SigningAlg.aes_gmac, proto.SigningAlg.aes_cmac } });
+    defer n.deinit();
+    try t.expectStatus(St.success, n.status());
+    try t.expectEq(@as(?u16, proto.SigningAlg.aes_gmac), c.neg.signing_alg, "signing algorithm");
+    const res = try c.login(t.env.user, t.env.password);
+    try t.expectStatus(St.success, res.status);
+    try t.expect(res.signed, "the final SESSION_SETUP response is not signed", .{});
+    const r = try c.treeConnect(t.env.host, "IPC$");
+    defer r.deinit();
+    try t.expectStatus(St.success, r.status());
+    try t.expect(r.signed(), "TREE_CONNECT response is not signed", .{});
+    // Signed with AES-CMAC instead: refused.
+    const body = try cl.treeConnectBody(t.gpa, "\\\\x\\IPC$");
+    defer t.gpa.free(body);
+    const frame = try c.build(.{ .command = @backingInt(proto.Command.tree_connect), .session_id = c.session_id, .body = body });
+    defer t.gpa.free(frame);
+    @memset(frame[48..64], 0);
+    const cmac = crypto.cmacSigZeroed(&c.signing_key.?, frame);
+    @memcpy(frame[48..64], &cmac);
+    try c.sendRaw(frame);
+    const bad = try c.recv();
+    defer bad.deinit();
+    try t.expectStatus(St.access_denied, bad.status());
 }
