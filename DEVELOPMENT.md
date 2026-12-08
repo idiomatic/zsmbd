@@ -74,12 +74,8 @@ check are done. Still open, all minor:
 ### Documentation audit findings
 
 From the 2026-12-07 documentation audit of `d8b36fb` (covering
-`12a4687..d8b36fb`); what was plainly wrong is fixed, and D1 to D4 since.
-
-* **D5. Changelog before 0.4.0**: Unreleased's Fixed section has lines
-  for bugs in features added since 0.3.0 (zsmbw, `serve --user`'s
-  warning and socket, the package's case-folding table), and a Changed
-  line for the `check` step's help text; fold or drop them at release.
+`12a4687..d8b36fb`): what was plainly wrong was fixed then, and D1 to D5
+since; none open.
 
 ### Performance baseline
 

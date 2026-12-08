@@ -15,7 +15,6 @@ the version lives in [build.zig.zon](build.zig.zon), and each release is tagged 
 - Interim (`STATUS_PENDING`) responses are no longer signed, as MS-SMB2 advises; clients don't verify them.
 - Each share's root is opened once, at connect, and held, so a request no longer walks the root's path: in a benchmark, `stat` latency fell by about a fifth and small-file creation and listing ran about twice as fast.
 - CI pins its Fedora and Alpine images by digest in every job.
-- `zig build check` is described as building without running.
 - libsmbd's header says which calls run host callbacks on the caller's thread, and states the Linux limit on writes of up to 2 KiB under TCP memory pressure.
 - Console change responses (shares, users, and settings) give `disconnected` for every change and add a `warning` when `serve` didn't apply it.
 - Case-insensitive name matching folds Unicode case (simple case folding), not just ASCII, and `?` in a pattern matches one character, not one byte.
@@ -43,15 +42,8 @@ the version lives in [build.zig.zon](build.zig.zon), and each release is tagged 
 ### Fixed
 - The package embedders fetch (`build.zig.zon`'s `.paths`) now carries LICENSE.
 - A share changed under a name spelled in another case, Unicode included, now reconnects the clients using it, as connecting matches names.
-- The web console's kick answers 502, as its other calls do, when `serve` runs but can't be asked.
-- CI checks the downloaded Zig's SHA-256 itself and refuses a malformed pin, rather than relying on `sha256sum -c`, which on macOS passes a malformed line.
 - Releases publish and attest only the 16 expected archives, and a tag that isn't on `main`, doesn't match the version, or has no changelog section now stops before anything is built or attested.
-- `zsmbw client` on Windows passes a host, user name, or password with non-ASCII characters intact.
-- `zsmbw`'s `readonly-attr` step clears the read-only attribute when it fails, so its file can be removed.
-- `zsmbw` reports a copy tool it can't start as a failed step and still prints its summary, and on Windows requires a connection for both shares.
-- `zsmbw` prints `ENOTSUP` (not `EENOTSUP`) and says which option is missing its value.
-- The interoperability tests time out every `smbclient` and console request, and a stop that hangs, instead of stalling, check that `serve --user` keeps no permitted capabilities, and write the kernel client's big file with direct I/O, as buffered writes through a loopback mount could stall the server past the client's send limit.
-- The layering test decodes escaped import paths and refuses unknown named modules.
+- The interoperability tests time out every `smbclient` and console request, and a stop that hangs, instead of stalling, and write the kernel client's big file with direct I/O, as buffered writes through a loopback mount could stall the server past the client's send limit.
 - A file swapped for a FIFO or a device just as a client opens it is refused at once, instead of stalling that client's connection.
 - Deleting a file when its last handle closes, renaming, and cleaning up after a failed create no longer hold the server-wide lock while walking long paths, so one deep or slow path doesn't stall other clients.
 - Share names that differ only in Unicode case (such as `É` and `é`) can no longer both be configured, and a client always reaches the share spelled exactly as it asked.
@@ -70,23 +62,17 @@ the version lives in [build.zig.zon](build.zig.zon), and each release is tagged 
 - A change to the config or users file fails if it can't be synced to disk, and the directory is synced after the rename, so a crash leaves the old file or the new one.
 - A web console settings change with several keys is written all at once, or not at all.
 - After saving a share, the console keeps the error if the list can't be reloaded, and the share's switches work again.
-- The console shows when a running `serve` didn't apply a saved change, or wasn't told of it.
 - When `serve` can't read its files, the CLI and console now give its reason, and say that `serve` couldn't list its users or shares instead of that it wasn't asked.
-- `serve --user root`, started as root, no longer warns to give `--user`.
-- The console returns to its sign-in form when its session has ended.
 - Rewriting the users file leaves no unwiped copies of its hashes in memory.
 - On macOS, a file named in another Unicode normalization (or case) is tracked under its one stored name, so renaming a directory through one spelling sees opens made through another, and a pending delete removes only the file it was asked for.
 - Run as root, the server refuses to open a file with more than one hard link, which a local user could have linked into a share from elsewhere on its volume; `serve --user` serves such files.
-- libsmbd builds when fetched as a Zig package: its Unicode case-folding table, which the package left out, now sits beside the code that embeds it ([src/shared/CaseFolding.txt](src/shared/CaseFolding.txt)), and CI builds a host against the fetched package.
-- The release job's check that a tag is on `main` names the branch in full, so a tag can't stand in for it.
 - A local user who could write inside a share could swap a directory for a symlink between zsmbd's check and its use, reaching outside the share when `serve` ran as root; every operation now walks its path one component at a time through descriptors, and the kernel never follows a symlink.
 - A client that sent a frame a few bytes at a time, or stopped reading a large reply, could hold its connection indefinitely; each frame now has a deadline (60 s plus 16 KiB/s), and every write over 2 KiB, console and control-socket replies included, is cut off at its timeout.
 - `zsmbd set` and the console now report the connections a tightened setting dropped (`settings` replied `ok 0`).
 - Many sessions and trees no longer slow every connection's teardown, or the activity view: each connection's rows are kept apart, so dropping or listing them costs only its own.
 - A share's path follows a symbolic link only where root or the server's own user put it, so another user who can write beside a share's root can't redirect the share; a share reached through anyone else's link, or through a link inside another share (which that share's clients could have moved there), is unavailable until given its real path.
 - Reads and edits by root's CLI and console follow a symbolic link to the users or config file only where root put it, read only a regular file (in a directory another user owns, not a hard-linked one), refuse an edit when the file was replaced or changed since it was read, and a file in a directory another user owns goes to that user (so `serve --user NAME`'s users file stays readable by NAME).
-- `serve --user` hands its control socket to NAME without a window in which NAME could redirect the change of owner, or where root makes the socket.
-- A change `serve` can't apply (it can't read its files, say) is no longer counted as applied: the control socket answers `err`, the CLI warns that the change is saved but not applied, and the console logs it.
+- A change `serve` can't apply (it can't read its files, say) is no longer counted as applied: the control socket answers `err`, the CLI warns that the change is saved but not applied, and the console shows a warning.
 - Interrupted system calls are retried in every file operation, not just opens, reads, and writes.
 - A failed SMB listen blamed missing root for any error; the hint now fits the error.
 - Resource limits: a connection must sign in, or reach a guest share, within 60 s of connecting; connections count per IPv4 address or IPv6 /64 (256 each); file opens are capped per connection (a quarter of the descriptor limit, 16 to 16,384) and server-wide (keeping a descriptor for every allowed connection), pipe opens at 16 per connection, and byte-range locks at 64 per request, 1,024 per open, and 4,096 per file; closing many opens takes linear time. Past a limit, clients get `STATUS_INSUFFICIENT_RESOURCES`. `serve` raises its soft descriptor limit to the hard one at start.
@@ -99,11 +85,11 @@ the version lives in [build.zig.zon](build.zig.zon), and each release is tagged 
 - Failed logons are paced per host (an IPv4 address or IPv6 /64), one answer per 500 ms across its connections, instead of per connection.
 - A frame's copy-chunk requests may move at most 16 MiB; large reply buffers are freed after use; the activity view is capped (new `truncated`, `sessions_omitted`, and `trees_omitted` fields); error replies on a signing session are signed; and more key material is wiped.
 - File handling: a failed CREATE leaves nothing behind and deletes nothing; a replacing rename checks its target under the lock it renames in, and a rename whose destination's directory another client moved meanwhile walks again; a case-only rename's temporary name is random and replaces nothing; MAXIMUM_ALLOWED on a read-only file keeps DELETE; DELETE no longer needs the host to open the file; a directory listing error is reported, not a shortened list; lock ranges past 2^64 − 1 get `STATUS_INVALID_LOCK_RANGE`; CREATE's overwrite notifies watchers; far-future timestamps no longer crash. Lookups on case-insensitive macOS volumes no longer list the directory.
-- The console fails closed: when `serve` can't be asked for its lists or activity, it answers 502 rather than acting as if no `serve` ran. Each request must arrive within 30 s, at most 16 console connections per host, and the page's CSP admits only its own script, by hash. `[::ffff:127.0.0.1]` counts as loopback. Stopping `zsmbd web` no longer waits on a blocked request, and accept errors no longer spin or stop a listener.
+- Console limits: each request must arrive within 30 s, at most 16 console connections per host, and the page's CSP admits only its own script, by hash. `[::ffff:127.0.0.1]` counts as loopback. Stopping `zsmbd web` no longer waits on a blocked request, and accept errors no longer spin or stop a listener.
 - Each edit of the configuration or users file keeps a trusted symlink, the file's owner, and its mode (the users file at most 0600); read-only commands no longer create directories.
 - An unknown `share` or `user` verb, and a listen address whose host isn't an IP address, are usage errors (exit 2).
 - Secrets are wiped in more places: stdin buffers, NT hash lists, an overlong password line, and `ntHash`'s buffer. A password prompt restores echo on SIGQUIT and SIGHUP too.
-- CI: documentation-only pushes skip the builds (tags never do), Zig is pinned by SHA-256 on macOS too, and checkouts keep no credentials; a test enforces the layering rule.
+- CI: documentation-only pushes skip the builds (tags never do), Zig is pinned by SHA-256 on macOS too (checked by CI itself, refusing a malformed pin), checkouts keep no credentials, and CI builds a host against libsmbd fetched as a package; a test enforces the layering rule.
 - Turning `signing_required` on now drops every connection that negotiated without it, and refuses guests on shares even on connections opened before the change. Turning `encrypt` on now refuses a session whose sign-in straddled the change.
 - The control socket no longer crashes a Debug build when a peer goes silent: its 2 s timeouts go through `std.Io`.
 - Web console sessions travel in an `Authorization: Bearer` header the page keeps in `sessionStorage` (per tab), not a cookie, which browsers would also send to other servers on `localhost`.
