@@ -73,12 +73,8 @@ check are done. Still open, all minor:
 ### Documentation audit findings
 
 From the 2026-12-07 documentation audit of `d8b36fb` (covering
-`12a4687..d8b36fb`); what was plainly wrong is fixed, and D2 to D4 since.
+`12a4687..d8b36fb`); what was plainly wrong is fixed, and D1 to D4 since.
 
-* **D1. Long spec bullets** (style): Control socket and Plain-text files
-  run about 1,800 characters each, and CI, Resource limits, Confinement,
-  and Web console 1,300 to 1,500 ([AGENTS.md](AGENTS.md)). Split each
-  into a short section of bullets.
 * **D5. Changelog before 0.4.0**: Unreleased's Fixed section has lines
   for bugs in features added since 0.3.0 (zsmbw, `serve --user`'s
   warning and socket, the package's case-folding table), and a Changed
