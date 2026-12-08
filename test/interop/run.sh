@@ -325,8 +325,13 @@ kernel_git_clone() {
         git -C "$M/gitc" fsck
 }
 
+# The big write bypasses the client's page cache (oflag=direct): with
+# client and server on one host, the client's dirty pages throttle the
+# server's own writes (balance_dirty_pages) while only the server can
+# clean them, and a stall past CIFS's 15 s send limit made the client
+# reconnect (EAGAIN at close).
 kernel_dd() {
-    dd if=/dev/urandom of="$M/big" bs=1M count=200 &&
+    dd if=/dev/urandom of="$M/big" bs=1M count=200 oflag=direct &&
         dd if=/dev/urandom of="$M/small" bs=512 count=4000 &&
         dd if="$M/big" of=/dev/null bs=1M && dd if="$M/small" of=/dev/null bs=100
 }

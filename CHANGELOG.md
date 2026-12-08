@@ -50,7 +50,7 @@ the version lives in [build.zig.zon](build.zig.zon), and each release is tagged 
 - `zsmbw`'s `readonly-attr` step clears the read-only attribute when it fails, so its file can be removed.
 - `zsmbw` reports a copy tool it can't start as a failed step and still prints its summary, and on Windows requires a connection for both shares.
 - `zsmbw` prints `ENOTSUP` (not `EENOTSUP`) and says which option is missing its value.
-- The interoperability tests time out every `smbclient` and console request, and a stop that hangs, instead of stalling, and check that `serve --user` keeps no permitted capabilities.
+- The interoperability tests time out every `smbclient` and console request, and a stop that hangs, instead of stalling, check that `serve --user` keeps no permitted capabilities, and write the kernel client's big file with direct I/O, as buffered writes through a loopback mount could stall the server past the client's send limit.
 - The layering test decodes escaped import paths and refuses unknown named modules.
 - A file swapped for a FIFO or a device just as a client opens it is refused at once, instead of stalling that client's connection.
 - Deleting a file when its last handle closes, renaming, and cleaning up after a failed create no longer hold the server-wide lock while walking long paths, so one deep or slow path doesn't stall other clients.

@@ -39,6 +39,11 @@ stuck in the kernel can't be killed anyway.
 "No capability is left" means `CapEff` and `CapPrm` are both 0 in every
 thread.
 
+`dd`'s 200 MB write uses direct I/O (`oflag=direct`): with the kernel
+client and the server on one host, the client's dirty pages throttle the
+server's own writes while only the server can clean them, and a stall
+past CIFS's 15 s send limit made the client reconnect.
+
 Kernel tests need root, the host's `cifs` module, and a privileged
 container (`--privileged`, or `--cap-add ALL` for Apple's `container`).
 Without them the group is skipped, or fails if `INTEROP_REQUIRE_KERNEL=1`

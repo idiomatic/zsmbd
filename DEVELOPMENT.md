@@ -19,7 +19,7 @@ accepted as a limit (noted where it applies, with why).
 | Security review | Untrusted SMB clients (before and after signing in), share confinement and symlink races, authentication and crypto, resource limits, the web console, the control socket, secrets at rest, and the CI and release supply chain | 2026-12-08 | `831ddef` |
 | Code review | libsmbd and zsmbd: correctness, clarity, and conformance to [AGENTS.md](AGENTS.md) and the [specifications](docs/specifications/README.md) | 2026-12-08 | `831ddef` |
 | Documentation audit | Every document against current behavior and [AGENTS.md](AGENTS.md) | 2026-12-07 | `d8b36fb` |
-| Interoperability | Current macOS (`mount_smbfs`) and Windows (mapped drives) clients in VMs, running `zsmbw client` ([test/clients](test/clients/README.md)), and Finder and Explorer by hand, with captures; [test/interop](test/interop/README.md) covers Linux in CI; `zsmbt` under `--profile samba` and `--profile windows` against those servers | 2026-12-07 (macOS 27.2, Windows 11; `zsmbw` only) | `59cdd76` |
+| Interoperability | Current macOS (`mount_smbfs`) and Windows (mapped drives) clients in VMs, running `zsmbw client` ([test/clients](test/clients/README.md)), and Finder and Explorer by hand, with captures; [test/interop](test/interop/README.md) covers Linux in CI; `zsmbt` under `--profile samba` and `--profile windows` against those servers | 2026-12-08 (macOS 27.2, Windows 11; `zsmbw`, and `serve --user` as root on macOS) | `67de542` |
 | Performance baseline | Sequential read and write throughput (signed and encrypted), metadata-heavy work (Finder listings, `git status`, `rsync`), server-side copies, and latency by connection count, from Linux and macOS clients; profile the hot paths; record the numbers here ([Performance baseline](#performance-baseline)) | 2026-12-07 (Linux and macOS clients; no Finder) | `d8b36fb` |
 | Crash consistency | Kill `serve` at many points (mid-write, mid-rename, during a store or users-file rewrite, with delete-on-close pending); check the store, the text files, and the shares afterward, and that clients reconnect | Never | |
 | Fuzzing campaign | Long ReleaseSafe `--fuzz` runs of every target ([SECURITY.md](SECURITY.md#fuzzing)), on macOS and Linux, beyond CI's weekly 5 hours; triage and fix what's found | Never | |
@@ -64,11 +64,12 @@ check are done. Still open, all minor:
   view's skipping of duplicate session rows are untested; the
   activity-cost test counts calls to its hook, not work; zsmbt runs its
   notify, CANCEL, and compound suites only with AES-CMAC.
-* **Unexplained:** at `ac5cf6e` plus the Low fixes, Linux interop's
-  `kernel-dd` failed once in three runs (a Debug build, software AES, in
-  Alpine): `dd` reported "Resource temporarily unavailable" closing its
-  200 MB file. The server's log wasn't kept, and the next two runs passed
-  47 of 47; keep `serve`'s log when it recurs.
+* **Explained:** interop's intermittent `kernel-dd` failure (EAGAIN at
+  close) was the loopback mount, not zsmbd: the kernel client's dirty
+  pages throttled the server's `pwrite` (`balance_dirty_pages`, seen in
+  its thread's wait channel) while only the server could clean them,
+  until CIFS's 15 s send limit reconnected. The big write is now direct
+  I/O; eight runs in a row passed.
 
 ### Documentation audit findings
 
