@@ -157,14 +157,22 @@ Findings:
   cold `ls -l` of them 1.11 to 1.32 s before and 0.61 to 0.66 after;
   `git status`, `find`, and per-file `stat` processes unchanged. The
   remaining `openat` calls are the opens of the files themselves.
-* **P2. macOS creates cost about 50 ms each**: creating or overwriting a
-  file through `mount_smbfs` (shell redirection, `cp -R`, `ditto`) takes
-  50 to 70 ms a file, while `rsync`'s exclusive create and rename takes
-  about 6 ms, and Linux 0.5 ms; `TCP_NODELAY` on the server didn't change
-  it. Unknown: capture the guest's traffic to see which request waits.
+* **P2. macOS creates cost about 50 ms each, from any server**: creating
+  or overwriting a file through `mount_smbfs` (shell redirection,
+  `cp -R`, `ditto`) takes 50 to 70 ms a file, while `rsync`'s exclusive
+  create and rename takes about 6 ms, and Linux 0.5 ms. A capture in the
+  guest (2026-12-07, at `87b15c7`) shows the file's own requests done in
+  about 3 ms, each answered in 0.1 to 0.6 ms, then the client idle for
+  about 11 and 29 ms, each followed by a lookup of the share's root by
+  listing it, with nothing outstanding. macOS's own SMB server, in the
+  same guest, takes 45.8 ms a create against `zsmbd`'s 51.6: the client
+  sleeps, whatever the server. Nothing to fix here; `TCP_NODELAY` didn't
+  change it either.
 * **P3. Signing is slower than encryption**: from macOS, signed transfers
-  run at about 60% of encrypted ones (AES-CMAC against AES-GCM). SMB
-  3.1.1 can negotiate AES-GMAC signing (`SMB2_SIGNING_CAPABILITIES`,
+  run at about 60% of encrypted ones (AES-CMAC against AES-GCM). macOS
+  27.2's client offers AES-128-GMAC (`smbutil statshares`:
+  `SMB_SIGN_ALGORITHMS AES_128_GMAC_ENABLED`), and SMB 3.1.1 can
+  negotiate AES-GMAC signing (`SMB2_SIGNING_CAPABILITIES`,
   MS-SMB2 2.2.3.1.7), or the CMAC could be made faster.
 * **P4. Encrypted small requests cost more than they should**: from
   Linux, creating 1,000 files takes 1.7 to 2.3 s encrypted against 0.5
