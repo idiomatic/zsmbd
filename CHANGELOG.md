@@ -12,6 +12,7 @@ the version lives in [build.zig.zon](build.zig.zon), and each release is tagged 
 - `zsmbw`, the client workload ([test/clients](test/clients/README.md)): `zig build clients` cross-compiles it for macOS and Windows guests, where it checks the OS's own SMB client step by step through file APIs; `zsmbw client` also mounts the shares, checks the connection, and runs the OS's copy tools.
 
 ### Changed
+- Building needs Zig 0.17.1 or later, and CI and release builds use it: 0.17.0's IPv6 parser refuses valid addresses, so its console refused the loopback `Host` `[::ffff:7f00:1]`.
 - Interim (`STATUS_PENDING`) responses are no longer signed, as MS-SMB2 advises; clients don't verify them.
 - Each share's root is opened once, at connect, and held, so a request no longer walks the root's path: in a benchmark, `stat` latency fell by about a fifth and small-file creation and listing ran about twice as fast.
 - CI pins its Fedora and Alpine images by digest in every job.

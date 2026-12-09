@@ -5,7 +5,7 @@
 * **Platforms:** hosts: recent Linux and macOS; clients: recent Linux, Windows, and macOS.
 * **Admin console:** an admin web server in the same binary (`zsmbd web`): settings, shares, user credentials, and live activity.
 * **libsmbd:** the SMB server is also an embeddable Zig module (`smbd`, root [src/smbd.zig](src/smbd.zig); guide [src/smb/README.md](src/smb/README.md)), and zsmbd is its host.
-* **Language:** all code in Zig 0.17+; this is non-negotiable.
+* **Language:** all code in Zig 0.17+; this is non-negotiable. Builds need 0.17.1 or later (`minimum_zig_version`, CI's pin): 0.17.0's IPv6 parser refuses valid addresses (`::ffff:7f00:1`), so its console would refuse a loopback `Host`.
 * **Release floors:** release archives run on glibc 2.34 or later, musl, and macOS 13 or later.
 * **No external library:** zsmbd links only libc, so a musl build is fully static.
 * **Code blocks:** Markdown code blocks are at most 60 columns wide (a Claude desktop app bug).

@@ -1270,7 +1270,9 @@ test "a nested share's root follows no link inside another share" {
     defer t.deinit();
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.setPermissions(testing.io, .fromMode(0o755));
+    // By name: on Linux the test directory is an O_PATH descriptor,
+    // which glibc's fchmod refuses (EBADF).
+    try tmp.dir.setFilePermissions(testing.io, ".", .fromMode(0o755), .{});
     try tmp.dir.createDirPath(testing.io, "data/real");
     try tmp.dir.createDir(testing.io, "out", .default_dir);
     var buf: [std.fs.max_path_bytes]u8 = undefined;

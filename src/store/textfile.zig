@@ -571,7 +571,9 @@ test "a read takes only the file a write would replace, and a write only the fil
     testing.log_level = .err;
     defer testing.log_level = saved;
     var buf: [std.fs.max_path_bytes]u8 = undefined;
-    try tmp.dir.setPermissions(testing.io, .fromMode(0o755));
+    // By name: on Linux the test directory is an O_PATH descriptor,
+    // which glibc's fchmod refuses (EBADF).
+    try tmp.dir.setFilePermissions(testing.io, ".", .fromMode(0o755), .{});
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "secret", .data = "hal:0123\n" });
     // A store directory others can write (as NAME's is to root).
     try tmp.dir.createDir(testing.io, "open", .default_dir);
@@ -620,7 +622,9 @@ test "a rewrite follows no symbolic link another user could have put there" {
     defer testing.log_level = saved;
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     // Whatever the umask.
-    try tmp.dir.setPermissions(testing.io, .fromMode(0o755));
+    // By name: on Linux the test directory is an O_PATH descriptor,
+    // which glibc's fchmod refuses (EBADF).
+    try tmp.dir.setFilePermissions(testing.io, ".", .fromMode(0o755), .{});
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "victim", .data = "keep\n" });
     // A store directory others can write (as NAME's is to root): a link
     // swapped in for the file is refused, and what it names is kept.
@@ -664,14 +668,16 @@ test "as root, a file in a directory another user owns goes to that user" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var buf: [std.fs.max_path_bytes]u8 = undefined;
-    try tmp.dir.setPermissions(testing.io, .fromMode(0o755));
+    // By name: on Linux the test directory is an O_PATH descriptor,
+    // which glibc's fchmod refuses (EBADF).
+    try tmp.dir.setFilePermissions(testing.io, ".", .fromMode(0o755), .{});
     const nobody = 65534;
     // NAME's store directory, as `serve --user NAME` needs it.
     try tmp.dir.createDir(testing.io, "name", .default_dir);
-    var nd = try tmp.dir.openDir(testing.io, "name", .{});
-    try nd.setOwner(testing.io, nobody, nobody);
-    try nd.setPermissions(testing.io, .fromMode(0o700));
-    nd.close(testing.io);
+    // By name, as the directory's own descriptor would be O_PATH on Linux
+    // (glibc's fchown refuses it), and `Dir.setFileOwner` isn't written yet.
+    try testing.expectEqual(@as(c_int, 0), std.c.fchownat(tmp.dir.handle, "name", nobody, nobody, 0));
+    try tmp.dir.setFilePermissions(testing.io, "name", .fromMode(0o700), .{});
     // A new file, and one root owns (as NAME could swap in).
     var f = try File.open(testing.allocator, testing.io, try tmpPath(&tmp, &buf, "name/users"), null);
     defer f.close();

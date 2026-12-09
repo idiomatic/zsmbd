@@ -2,7 +2,7 @@
     .name = .smbd_package_test,
     .version = "0.0.0",
     .fingerprint = 0x871e603bc0beebb4,
-    .minimum_zig_version = "0.17.0",
+    .minimum_zig_version = "0.17.1",
     .dependencies = .{},
     .paths = .{""},
 }

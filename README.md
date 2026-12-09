@@ -70,7 +70,7 @@ was built.
 
 ## Build
 
-Requires [Zig](https://ziglang.org/) 0.17.0 or later; zsmbd uses no
+Requires [Zig](https://ziglang.org/) 0.17.1 or later; zsmbd uses no
 library beyond libc.
 
 ```bash
