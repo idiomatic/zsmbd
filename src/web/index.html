@@ -237,7 +237,7 @@ function drawShares(shares) {
   if (!shares.length) {
     const none = document.createElement("p");
     none.className = "note";
-    none.textContent = "No shares yet. Add one with `zsmbd share add SHARE PATH`.";
+    none.textContent = "No shares yet. Add one with `zsmbd share NAME PATH`.";
     list.append(none);
     return;
   }

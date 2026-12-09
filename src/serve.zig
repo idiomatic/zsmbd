@@ -36,14 +36,7 @@ pub fn run(c: *Cli) !void {
     var name_buf: [256]u8 = undefined;
     // The account to become once root's work is done; null to stay.
     const drop_to: ?runas.Account = if (user_arg) |n| try dropTarget(n, &name_buf) else null;
-    if (c.db.users == null) {
-        const buf = try c.gpa.alloc(u8, max_stdin + 1);
-        defer cli.freeSecret(c, buf);
-        const text = try readStdin(c, buf);
-        spec.addText("stdin", text) catch |e| return badSpec("--users -", e);
-    }
     for (spec.shares.items) |x| c.db.addEphemeralShare(x) catch |e| return refused("--share", x.name, e);
-    for (spec.logins.items) |l| c.db.addEphemeralUser(l.name, l.nt_hash) catch |e| return refused("--users -", l.name, e);
 
     const saddr = try cli.parseAddr(smb_addr, "0.0.0.0");
     raiseDescriptorLimit();
@@ -104,7 +97,7 @@ fn dropTarget(name: []const u8, buf: []u8) !?runas.Account {
         switch (e) {
             error.Empty => std.debug.print("zsmbd: --user: give a user name\n", .{}),
             // 0.3's `--user LOGIN:PASSWORD` was a sign-in, not who to run as.
-            error.Login => std.debug.print("zsmbd: --user NAME names the account serve runs as; SMB logins go in --users FILE (since 0.4)\n", .{}),
+            error.Login => std.debug.print("zsmbd: --user NAME names the account serve runs as; SMB logins are `user` lines in the --config file\n", .{}),
         }
         return error.Usage;
     };
@@ -141,19 +134,15 @@ fn dropPrivileges(a: runas.Account) error{Reported}!void {
     std.log.info("zsmbd: running as {s} (user ID {d}, group ID {d})", .{ a.name, a.uid, a.gid });
 }
 
-/// Checks, as `a`, that the store's files can still be read (and named,
-/// for `list sources`), now and at each re-read; exit 1 if not, rather
-/// than failing at the first sign-in or edit.
+/// Checks, as `a`, that the config file can still be read (and named, for
+/// `list sources`), now and at each re-read; exit 1 if not, rather than
+/// failing at the first sign-in or edit.
 fn checkStoreReadable(c: *Cli, a: runas.Account) error{Reported}!void {
-    if (c.db.conf.file) |*f| try checkReadable(c, f, .config, a);
-    if (c.db.users) |u| if (u.file) |*f| try checkReadable(c, f, .users, a);
+    if (c.db.conf.file) |*f| try checkReadable(c, f, a);
 }
 
-fn checkReadable(c: *Cli, f: *const TextFile, part: store.Part, a: runas.Account) error{Reported}!void {
-    const what = switch (part) {
-        .config => "the config file",
-        .users => "the users file (typically owned by it, mode 0600)",
-    };
+fn checkReadable(c: *Cli, f: *const TextFile, a: runas.Account) error{Reported}!void {
+    const what = "the config file (typically owned by it, mode 0600)";
     // Through the directory the store opened, as its re-reads go; a file
     // not there yet is read as empty, and is fine.
     if (f.dir) |d| {
@@ -165,7 +154,7 @@ fn checkReadable(c: *Cli, f: *const TextFile, part: store.Part, a: runas.Account
             },
         }
     }
-    const src = c.db.source(c.gpa, part) catch {
+    const src = c.db.source(c.gpa) catch {
         var buf: [512]u8 = undefined;
         std.log.err("--user {s}: {s}; {s} must be able to read {s}", .{ a.name, c.db.problem(&buf), a.name, what });
         return error.Reported;
@@ -233,29 +222,10 @@ fn refused(opt: []const u8, name: []const u8, e: anyerror) error{Reported} {
     return error.Reported;
 }
 
-/// Reports a bad `--share` or `--users -`; a usage error.
+/// Reports a bad `--share`; a usage error.
 fn badSpec(opt: []const u8, e: anyerror) error{Usage} {
     std.debug.print("zsmbd: {s}: {s}\n", .{ opt, auth.describe(e) });
     return error.Usage;
-}
-
-/// The most `--users -` reads: about 15,000 users-file lines.
-const max_stdin = 1024 * 1024;
-
-/// All of stdin (the users file of `--users -`), read into `buf` (at least
-/// `max_stdin + 1` bytes, allocated whole so no growth leaves a copy of
-/// the hashes behind); the reader's own buffer is wiped after.
-fn readStdin(c: *Cli, buf: []u8) ![]u8 {
-    defer c.wipeStdin();
-    const n = c.stdinReader().readSliceShort(buf) catch |e| {
-        std.debug.print("zsmbd: --users -: cannot read stdin: {s}\n", .{@errorName(e)});
-        return error.Reported;
-    };
-    if (n > max_stdin) {
-        std.debug.print("zsmbd: --users -: more than {d} bytes on stdin\n", .{max_stdin});
-        return error.Reported;
-    }
-    return buf[0..n];
 }
 
 // ---------------------------------------------------------------- control hooks
@@ -323,8 +293,8 @@ const Serving = struct {
 
     /// Resolved at each request, as the CLI and console resolve theirs, so
     /// a file created or moved since the start compares alike.
-    fn source(ctx: ?*anyopaque, gpa: Allocator, part: store.Part) anyerror!store.Source {
-        return from(ctx).c.db.source(gpa, part);
+    fn source(ctx: ?*anyopaque, gpa: Allocator) anyerror!store.Source {
+        return from(ctx).c.db.source(gpa);
     }
 
     /// Why the store last failed, for the control socket's `err` replies.

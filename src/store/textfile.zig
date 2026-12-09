@@ -1,6 +1,6 @@
-//! A plain-text file that zsmbd keeps and that may also be edited by hand:
-//! change detection, reading, and atomic replacement. Shared by
-//! textconf.zig and textusers.zig.
+//! A plain-text file that zsmbd keeps and that may also be edited by hand
+//! (the config file, textconf.zig): change detection, reading, and atomic
+//! replacement.
 
 const std = @import("std");
 const Io = std.Io;
@@ -163,13 +163,15 @@ pub const File = struct {
         if (st.kind != .file) return fail(f.report, "cannot read {s}: it isn't a regular file", .{f.path});
         if (st.nlink > 1 and !trust.linksTrusted(t.dir_owner.uid, t.dir_owner.mode, std.c.geteuid()))
             return fail(f.report, "cannot read {s}: it has another hard link, and another user can write its directory", .{f.path});
-        var rbuf: [4096]u8 = undefined;
-        var r = file.reader(f.io, &rbuf);
-        const text = r.interface.allocRemaining(f.gpa, .limited(max_file)) catch |e| switch (e) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.StreamTooLong => return fail(f.report, "cannot read {s}: it is over {d} bytes", .{ f.path, max_file }),
-            error.ReadFailed => return f.ioFail(r.err orelse error.ReadFailed, "cannot read", f.path),
-        };
+        if (st.size > max_file) return fail(f.report, "cannot read {s}: it is over {d} bytes", .{ f.path, max_file });
+        // In one buffer of the file's size, read straight into: it holds
+        // hashes, and a buffer that grew would leave copies behind.
+        const text = try f.gpa.alloc(u8, @intCast(st.size));
+        errdefer wipeFree(f.gpa, text);
+        const n = file.readPositionalAll(f.io, text, 0) catch |e| return f.ioFail(e, "cannot read", f.path);
+        // Cut short since the stat: changed while read, as a later
+        // look will see.
+        if (n != text.len) return fail(f.report, "cannot read {s}: it changed while being read; try again", .{f.path});
         // The file read, which a write must still find there.
         f.stamp = .{ .inode = @intCast(st.inode), .size = st.size, .mtime = st.mtime.nanoseconds, .exists = true };
         return text;
@@ -475,6 +477,12 @@ pub fn fail(p: ?*Problem, comptime fmt: []const u8, args: anytype) error{Store} 
         x.len = w.end;
     }
     return error.Store;
+}
+
+/// Frees `b`, wiped first: a store file's text holds hashes.
+pub fn wipeFree(gpa: Allocator, b: []u8) void {
+    std.crypto.secureZero(u8, b);
+    gpa.free(b);
 }
 
 pub fn trim(s: []const u8) []const u8 {

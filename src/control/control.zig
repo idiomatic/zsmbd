@@ -9,11 +9,11 @@
 //!     user NAME      a user changed or was deleted
 //!     settings       reload the settings
 //!     kick ID        drop connection ID
-//!     list users     the users `serve` sees, ephemeral ones included
-//!     list shares    the shares likewise
+//!     list users     the users `serve` sees
+//!     list shares    the shares, ephemeral ones included
 //!     list activity  one line of JSON: connections, events, counters
-//!     list sources   where `serve` reads each part of the store: one
-//!                    `config` and one `users` line (`sourceLine`)
+//!     list sources   where `serve` reads its store: one line
+//!                    (`sourceLine`)
 //!
 //!     ok N           done; N connections were dropped
 //!     err TEXT       refused
@@ -35,7 +35,6 @@ const accept = @import("../shared/accept.zig");
 const Share = store.Share;
 const User = store.User;
 const Source = store.Source;
-const Part = store.Part;
 
 pub const max_line = 256;
 pub const suffix = ".sock";
@@ -126,8 +125,8 @@ pub const Hooks = struct {
     users: *const fn (ctx: ?*anyopaque, gpa: Allocator) anyerror![]User,
     shares: *const fn (ctx: ?*anyopaque, gpa: Allocator) anyerror![]Share,
     activity: *const fn (ctx: ?*anyopaque, gpa: Allocator) anyerror![]u8,
-    /// Where `serve` reads `part`, freed with `store.freeSource`.
-    source: *const fn (ctx: ?*anyopaque, gpa: Allocator, part: Part) anyerror!Source,
+    /// Where `serve` reads its store, freed with `store.freeSource`.
+    source: *const fn (ctx: ?*anyopaque, gpa: Allocator) anyerror!Source,
     /// Why the store last failed (`Db.problem`), in `buf`; empty if it
     /// can't say.
     problem: ?*const fn (ctx: ?*anyopaque, buf: []u8) []const u8 = null,
@@ -153,7 +152,7 @@ fn failure(h: Hooks, e: anyerror, buf: *Text) []const u8 {
             return buf[0 .. lead.len + store.names.escapeInto(buf[lead.len..], why).len];
         },
         error.OutOfMemory => "out of memory",
-        error.UnreportablePath => "a store file's path has control characters",
+        error.UnreportablePath => "the config file's path has control characters",
         else => @errorName(e),
     };
 }
@@ -195,10 +194,10 @@ fn listLines(h: Hooks, gpa: Allocator, what: List) ![]u8 {
             for (shares) |s| try shareLine(&out.writer, s);
         },
         .activity => return h.activity(h.ctx, gpa),
-        .sources => for (std.enums.values(Part)) |part| {
-            const s = try h.source(h.ctx, gpa, part);
+        .sources => {
+            const s = try h.source(h.ctx, gpa);
             defer store.freeSource(gpa, s);
-            try sourceLine(&out.writer, part, s);
+            try sourceLine(&out.writer, s);
         },
     }
     return out.toOwnedSlice();
@@ -206,7 +205,8 @@ fn listLines(h: Hooks, gpa: Allocator, what: List) ![]u8 {
 
 // ---------------------------------------------------------------- list lines
 
-/// One share as `list shares` sends it and `share list` prints it: name,
+/// One share as `list shares` sends it (the CLI prints it as a config-file
+/// line, `cli.printShareRecords`): name,
 /// path, `read-only`, `guest`, and `ephemeral` when they hold, then
 /// `# COMMENT` if any, separated by tabs. Names, paths, and comments hold
 /// no control characters (policy validates them), so a tab separates.
@@ -216,10 +216,11 @@ pub fn shareLine(w: *Io.Writer, s: Share) Io.Writer.Error!void {
     try w.writeAll("\n");
 }
 
-/// One user as `list users` sends it and `user list` prints it: name, then
-/// `password` or `no password`, then `ephemeral` if it holds.
+/// One user as `list users` sends it (the CLI prints `user NAME passwd`
+/// or `nopasswd`): name, then
+/// `password` or `no password`.
 pub fn userLine(w: *Io.Writer, u: User) Io.Writer.Error!void {
-    try w.print("{s}\t{s}{s}\n", .{ u.name, if (u.has_password) "password" else "no password", if (u.ephemeral) "\tephemeral" else "" });
+    try w.print("{s}\t{s}\n", .{ u.name, if (u.has_password) "password" else "no password" });
 }
 
 /// A `shareLine` (without its newline) read back; its strings point into
@@ -253,47 +254,34 @@ pub fn parseUserLine(line: []const u8) ?User {
     var it = std.mem.splitScalar(u8, line, '\t');
     const name = it.first();
     const pw = it.next() orelse return null;
-    var u: User = .{ .name = name, .has_password = std.mem.eql(u8, pw, "password") };
+    const u: User = .{ .name = name, .has_password = std.mem.eql(u8, pw, "password") };
     if (name.len == 0 or !(u.has_password or std.mem.eql(u8, pw, "no password"))) return null;
-    if (it.next()) |f| {
-        if (!std.mem.eql(u8, f, "ephemeral") or it.next() != null) return null;
-        u.ephemeral = true;
-    }
+    if (it.next() != null) return null;
     return u;
 }
 
-/// One part's source as `list sources` sends it: the part, a tab, then
-/// `memory`, `stdin`, or the file's canonical absolute path. A path with a
-/// control character (which would split the reply) is refused, and the
-/// request with it.
-pub fn sourceLine(w: *Io.Writer, part: Part, s: Source) (Io.Writer.Error || error{UnreportablePath})!void {
+/// The store's source as `list sources` sends it: `memory`, `stdin`, or
+/// the config file's canonical absolute path. A path with a control
+/// character (which would split the reply) is refused, and the request
+/// with it.
+pub fn sourceLine(w: *Io.Writer, s: Source) (Io.Writer.Error || error{UnreportablePath})!void {
     switch (s) {
-        .memory, .stdin => try w.print("{t}\t{t}\n", .{ part, s }),
+        .memory, .stdin => try w.print("{t}\n", .{s}),
         .file => |path| {
             if (store.names.hasControl(path)) return error.UnreportablePath;
-            try w.print("{t}\t{s}\n", .{ part, path });
+            try w.print("{s}\n", .{path});
         },
     }
 }
 
-pub const SourceLine = struct { part: Part, source: Source };
-
 /// A `sourceLine` (without its newline) read back; a path points into
-/// `line`. Null when it isn't one: settings and shares never come from
-/// stdin, and a path is absolute, without control characters.
-pub fn parseSourceLine(line: []const u8) ?SourceLine {
-    const tab = std.mem.indexOfScalar(u8, line, '\t') orelse return null;
-    const part = std.meta.stringToEnum(Part, line[0..tab]) orelse return null;
-    const v = line[tab + 1 ..];
-    const source: Source = if (std.mem.eql(u8, v, "memory"))
-        .memory
-    else if (std.mem.eql(u8, v, "stdin") and part == .users)
-        .stdin
-    else if (v.len > 0 and v[0] == '/' and !store.names.hasControl(v))
-        .{ .file = v }
-    else
-        return null;
-    return .{ .part = part, .source = source };
+/// `line`. Null when it isn't one: a path is absolute, without control
+/// characters.
+pub fn parseSourceLine(line: []const u8) ?Source {
+    if (std.mem.eql(u8, line, "memory")) return .memory;
+    if (std.mem.eql(u8, line, "stdin")) return .stdin;
+    if (line.len > 0 and line[0] == '/' and !store.names.hasControl(line)) return .{ .file = line };
+    return null;
 }
 
 // ---------------------------------------------------------------- location
@@ -302,25 +290,20 @@ pub fn parseSourceLine(line: []const u8) ?SourceLine {
 pub const Where = struct {
     /// `--socket`: a path, or "none".
     arg: ?[]const u8 = null,
+    /// `--config FILE`'s file.
     config: ?[]const u8 = null,
-    users: ?[]const u8 = null,
 };
 
 /// The socket path, or null for none: `--socket` wins ("none" disables);
-/// otherwise beside the first file of the store (`--config`, then
-/// `--users`); an in-memory store has nothing to notify about. The caller
-/// frees the result.
+/// otherwise beside the config file; an in-memory store has nothing to
+/// notify about. The caller frees the result.
 pub fn pathFor(gpa: Allocator, w: Where) error{ NameTooLong, OutOfMemory }!?[]u8 {
     if (w.arg) |a| {
         if (std.mem.eql(u8, a, "none")) return null;
         if (a.len > max_path) return error.NameTooLong;
         return try gpa.dupe(u8, a);
     }
-    const base = blk: {
-        if (w.config) |c| break :blk c;
-        if (w.users) |u| break :blk u;
-        return null;
-    };
+    const base = w.config orelse return null;
     if (base.len + suffix.len > max_path) return error.NameTooLong;
     return try std.fmt.allocPrint(gpa, "{s}{s}", .{ base, suffix });
 }
@@ -751,8 +734,7 @@ pub fn fetchList(io: Io, gpa: Allocator, path: []const u8, what: List, buf: []u8
     return .{ .lines = lines };
 }
 
-/// Whether a change to `part`, written to `mine`, reaches the `serve` at
-/// `path`.
+/// Whether a change written to `mine` reaches the `serve` at `path`.
 pub const Reach = union(enum) {
     /// That `serve` reads the same file.
     same,
@@ -761,8 +743,8 @@ pub const Reach = union(enum) {
     /// This user may not ask; the change goes to the file, as it would
     /// without a socket.
     denied,
-    /// That `serve` reads `part` elsewhere (a path in the caller's buffer,
-    /// escaped for display), so the change wouldn't reach it.
+    /// That `serve` reads its store elsewhere (a path in the caller's
+    /// buffer, escaped for display), so the change wouldn't reach it.
     elsewhere: Source,
     /// It answered with an error, this one (in the caller's buffer).
     refused: []const u8,
@@ -770,12 +752,12 @@ pub const Reach = union(enum) {
     failed: []const u8,
 };
 
-/// Asks the `serve` at `path` where it reads `part`, and compares that with
-/// `mine`, this process's own source of it (canonical, as `Db.source` gives
-/// it). Text in the result lives in `buf`, which should hold a path
+/// Asks the `serve` at `path` where it reads its store, and compares that
+/// with `mine`, this process's own (canonical, as `Db.source` gives it).
+/// Text in the result lives in `buf`, which should hold a path
 /// (`std.fs.max_path_bytes`). Only a cancel of the calling task is an
 /// error.
-pub fn reach(io: Io, gpa: Allocator, path: []const u8, part: Part, mine: Source, buf: []u8) error{Canceled}!Reach {
+pub fn reach(io: Io, gpa: Allocator, path: []const u8, mine: Source, buf: []u8) error{Canceled}!Reach {
     const lines = switch (try fetchList(io, gpa, path, .sources, buf)) {
         .lines => |l| l,
         .no_server => return .no_server,
@@ -784,35 +766,27 @@ pub fn reach(io: Io, gpa: Allocator, path: []const u8, part: Part, mine: Source,
         .failed => |why| return .{ .failed = why },
     };
     defer gpa.free(lines);
-    var it = std.mem.splitScalar(u8, lines, '\n');
-    while (it.next()) |l| {
-        if (l.len == 0) continue;
-        const sl = parseSourceLine(l) orelse return .{ .failed = "unreadable reply" };
-        if (sl.part != part) continue;
-        if (sl.source.eql(mine)) return .same;
-        return .{ .elsewhere = switch (sl.source) {
-            .file => |p| .{ .file = keep(buf, p) },
-            else => sl.source,
-        } };
-    }
-    return .{ .failed = "unreadable reply" };
+    // One line.
+    if (std.mem.count(u8, lines, "\n") != 1) return .{ .failed = "unreadable reply" };
+    const theirs = parseSourceLine(lines[0 .. lines.len - 1]) orelse return .{ .failed = "unreadable reply" };
+    if (theirs.eql(mine)) return .same;
+    return .{ .elsewhere = switch (theirs) {
+        .file => |p| .{ .file = keep(buf, p) },
+        else => theirs,
+    } };
 }
 
-/// Why a change to `part` wouldn't reach a `serve` that reads it from
+/// Why a change wouldn't reach a `serve` that reads its store from
 /// `theirs` while this process writes `mine`, in `buf`.
-pub fn elsewhereMessage(buf: []u8, part: Part, theirs: Source, mine: Source) []const u8 {
-    const what = switch (part) {
-        .config => "settings and shares",
-        .users => "users",
-    };
+pub fn elsewhereMessage(buf: []u8, theirs: Source, mine: Source) []const u8 {
     var w: Io.Writer = .fixed(buf);
     switch (theirs) {
-        .memory => w.print("the running serve keeps its {s} in memory (it was given no --{t})", .{ what, part }) catch {},
-        .stdin => w.print("the running serve took its {s} from stdin (--users -)", .{what}) catch {},
-        .file => |p| w.print("the running serve reads its {s} from {s}", .{ what, p }) catch {},
+        .memory => w.writeAll("the running serve keeps its settings, users, and shares in memory (it was given no --config)") catch {},
+        .stdin => w.writeAll("the running serve took its settings, users, and shares from stdin (--config -)") catch {},
+        .file => |p| w.print("the running serve reads its config from {s}", .{p}) catch {},
     }
     switch (mine) {
-        .file => |p| w.print(", not {s}, so this change wouldn't reach it; use the --{t} file it was given, or stop it first", .{ p, part }) catch {},
+        .file => |p| w.print(", not {s}, so this change wouldn't reach it; use the --config file it was given, or stop it first", .{p}) catch {},
         else => w.writeAll(", so this change wouldn't reach it") catch {},
     }
     return w.buffered();
@@ -937,22 +911,19 @@ const Count = struct {
         const hal = try gpa.dupe(u8, "hal");
         errdefer gpa.free(hal);
         users[0] = .{ .name = hal, .has_password = true };
-        users[1] = .{ .name = try gpa.dupe(u8, "art"), .has_password = false, .ephemeral = true };
+        users[1] = .{ .name = try gpa.dupe(u8, "art"), .has_password = false };
         return users;
     }
     fn listShares(_: ?*anyopaque, gpa: Allocator) anyerror![]Share {
         return gpa.alloc(Share, 0);
     }
-    /// Settings and shares from /etc/zsmbd.conf; users from stdin.
-    fn source(_: ?*anyopaque, gpa: Allocator, part: Part) anyerror!Source {
-        return switch (part) {
-            .config => .{ .file = try gpa.dupe(u8, "/etc/zsmbd.conf") },
-            .users => .stdin,
-        };
+    /// Its store is /etc/zsmbd.conf.
+    fn source(_: ?*anyopaque, gpa: Allocator) anyerror!Source {
+        return .{ .file = try gpa.dupe(u8, "/etc/zsmbd.conf") };
     }
     /// Its store's last problem names a file with an escape sequence.
     fn problem(_: ?*anyopaque, buf: []u8) []const u8 {
-        const t = "cannot read /var/lib/\x1b[2Jzsmbd/users: AccessDenied";
+        const t = "cannot read /var/lib/\x1b[2Jzsmbd/zsmbd.conf: AccessDenied";
         @memcpy(buf[0..t.len], t);
         return buf[0..t.len];
     }
@@ -1031,14 +1002,11 @@ test "a socket's place: its owner, and each directory up to the root" {
     try testing.expect(placeOf(testing.io, path, dirs[0..1]) == null);
 }
 
-test "the socket sits beside the first persistent store" {
+test "the socket sits beside the config file" {
     const g = testing.allocator;
-    const a = (try pathFor(g, .{ .config = "var/zsmbd.conf", .users = "var/users" })).?;
+    const a = (try pathFor(g, .{ .config = "var/zsmbd.conf" })).?;
     defer g.free(a);
     try testing.expectEqualStrings("var/zsmbd.conf.sock", a);
-    const b = (try pathFor(g, .{ .users = "etc/users" })).?;
-    defer g.free(b);
-    try testing.expectEqualStrings("etc/users.sock", b);
     const c = (try pathFor(g, .{ .arg = "/run/zsmbd.sock", .config = "z.conf" })).?;
     defer g.free(c);
     try testing.expectEqualStrings("/run/zsmbd.sock", c);
@@ -1078,7 +1046,7 @@ test "a client reaches a listening server; stale sockets are replaced" {
     try testing.expectEqual(@as(usize, 1), (try notify(testing.io, path, "kick 7", &nb)).done);
     const users = (try fetchList(testing.io, testing.allocator, path, .users, &nb)).lines;
     defer testing.allocator.free(users);
-    try testing.expectEqualStrings("hal\tpassword\nart\tno password\tephemeral\n", users);
+    try testing.expectEqualStrings("hal\tpassword\nart\tno password\n", users);
     const shares = (try fetchList(testing.io, testing.allocator, path, .shares, &nb)).lines;
     defer testing.allocator.free(shares);
     try testing.expectEqualStrings("", shares);
@@ -1087,17 +1055,17 @@ test "a client reaches a listening server; stale sockets are replaced" {
     try testing.expect(activity.len > 4000 and std.mem.startsWith(u8, activity, "{\"connections\""));
     try testing.expectEqual(@as(usize, 1), c.reloads);
 
-    // Where it reads each part, compared with this process's own.
+    // Where it reads its store, compared with this process's own.
     const sources = (try fetchList(testing.io, testing.allocator, path, .sources, &nb)).lines;
     defer testing.allocator.free(sources);
-    try testing.expectEqualStrings("config\t/etc/zsmbd.conf\nusers\tstdin\n", sources);
+    try testing.expectEqualStrings("/etc/zsmbd.conf\n", sources);
     var pb: [std.fs.max_path_bytes]u8 = undefined;
-    try testing.expect((try reach(testing.io, testing.allocator, path, .config, .{ .file = "/etc/zsmbd.conf" }, &pb)) == .same);
-    try testing.expectEqualStrings("/etc/zsmbd.conf", (try reach(testing.io, testing.allocator, path, .config, .{ .file = "/home/hal/zsmbd.conf" }, &pb)).elsewhere.file);
-    const theirs = (try reach(testing.io, testing.allocator, path, .users, .{ .file = "/home/hal/users" }, &pb)).elsewhere;
-    try testing.expect(theirs == .stdin);
+    try testing.expect((try reach(testing.io, testing.allocator, path, .{ .file = "/etc/zsmbd.conf" }, &pb)) == .same);
+    const theirs = (try reach(testing.io, testing.allocator, path, .{ .file = "/home/hal/zsmbd.conf" }, &pb)).elsewhere;
+    try testing.expectEqualStrings("/etc/zsmbd.conf", theirs.file);
     var mb: [512]u8 = undefined;
-    try testing.expectEqualStrings("the running serve took its users from stdin (--users -), not /home/hal/users, so this change wouldn't reach it; use the --users file it was given, or stop it first", elsewhereMessage(&mb, .users, theirs, .{ .file = "/home/hal/users" }));
+    try testing.expectEqualStrings("the running serve reads its config from /etc/zsmbd.conf, not /home/hal/zsmbd.conf, so this change wouldn't reach it; use the --config file it was given, or stop it first", elsewhereMessage(&mb, theirs, .{ .file = "/home/hal/zsmbd.conf" }));
+    try testing.expectEqualStrings("the running serve took its settings, users, and shares from stdin (--config -), not /home/hal/zsmbd.conf, so this change wouldn't reach it; use the --config file it was given, or stop it first", elsewhereMessage(&mb, .stdin, .{ .file = "/home/hal/zsmbd.conf" }));
 
     // A second server on a live socket refuses to start.
     try testing.expectError(error.AddressInUse, Listener.start(testing.allocator, testing.io, path, c.hooks(), null));
@@ -1143,7 +1111,7 @@ test "a change serve can't apply is reported, not counted as applied" {
     defer l.stop();
     var nb: [reply_max]u8 = undefined;
     // Why, from the store, escaped: it names a file, which may hold anything.
-    const why = "it can't read its files: cannot read /var/lib/\\x1b[2Jzsmbd/users: AccessDenied";
+    const why = "it can't read its files: cannot read /var/lib/\\x1b[2Jzsmbd/zsmbd.conf: AccessDenied";
     const r = try notify(testing.io, path, "user hal", &nb);
     try testing.expectEqualStrings(why, r.refused);
     // A list it can't make is an answer too, not a failure to ask.
@@ -1305,7 +1273,7 @@ test "a canceled client stops at once rather than report a failure" {
     try testing.expectError(error.Canceled, asked.cancel(testing.io));
 
     var pb: [std.fs.max_path_bytes]u8 = undefined;
-    var reached = try testing.io.concurrent(reach, .{ testing.io, testing.allocator, path, Part.users, Source.stdin, &pb });
+    var reached = try testing.io.concurrent(reach, .{ testing.io, testing.allocator, path, Source.stdin, &pb });
     const held3 = try server.accept(testing.io);
     defer held3.close(testing.io);
     try testing.expectError(error.Canceled, reached.cancel(testing.io));
@@ -1356,38 +1324,31 @@ test "share and user lines round trip" {
         try testing.expectEqualStrings(want.comment, got.comment);
         try testing.expect(got.read_only == want.read_only and got.guest_ok == want.guest_ok and got.ephemeral == want.ephemeral);
     }
-    for ([_]User{ .{ .name = "hal", .has_password = true }, .{ .name = "art", .has_password = false, .ephemeral = true } }) |want| {
+    for ([_]User{ .{ .name = "hal", .has_password = true }, .{ .name = "art", .has_password = false } }) |want| {
         var w: Io.Writer = .fixed(&buf);
         try userLine(&w, want);
         const line = w.buffered();
         const got = parseUserLine(line[0 .. line.len - 1]).?;
         try testing.expectEqualStrings(want.name, got.name);
-        try testing.expect(got.has_password == want.has_password and got.ephemeral == want.ephemeral);
+        try testing.expect(got.has_password == want.has_password);
     }
     try testing.expect(parseShareLine("docs") == null);
     try testing.expect(parseShareLine("docs\t/srv\twritable") == null);
     try testing.expect(parseShareLine("docs\t/srv\t# c\tguest") == null);
     try testing.expect(parseUserLine("hal\tmaybe") == null);
-    try testing.expect(parseUserLine("hal\tpassword\tephemeral\tx") == null);
-    for ([_]SourceLine{
-        .{ .part = .config, .source = .{ .file = "/etc/zsmbd.conf" } },
-        .{ .part = .config, .source = .memory },
-        .{ .part = .users, .source = .stdin },
-        .{ .part = .users, .source = .{ .file = "/srv/a b/users" } },
-    }) |want| {
+    try testing.expect(parseUserLine("hal\tpassword\tephemeral") == null);
+    for ([_]Source{ .{ .file = "/etc/zsmbd.conf" }, .memory, .stdin, .{ .file = "/srv/a b/zsmbd.conf" } }) |want| {
         var w: Io.Writer = .fixed(&buf);
-        try sourceLine(&w, want.part, want.source);
+        try sourceLine(&w, want);
         const line = w.buffered();
-        const got = parseSourceLine(line[0 .. line.len - 1]).?;
-        try testing.expect(got.part == want.part and got.source.eql(want.source));
+        try testing.expect(parseSourceLine(line[0 .. line.len - 1]).?.eql(want));
     }
     var w: Io.Writer = .fixed(&buf);
-    try testing.expectError(error.UnreportablePath, sourceLine(&w, .users, .{ .file = "/srv/a\nconfig\t/x" }));
-    try testing.expect(parseSourceLine("config\tstdin") == null);
-    try testing.expect(parseSourceLine("users\tetc/users") == null);
-    try testing.expect(parseSourceLine("users\t/etc/\x1busers") == null);
-    try testing.expect(parseSourceLine("shares\tmemory") == null);
-    try testing.expect(parseSourceLine("users memory") == null);
+    try testing.expectError(error.UnreportablePath, sourceLine(&w, .{ .file = "/srv/a\n/x" }));
+    try testing.expect(parseSourceLine("etc/zsmbd.conf") == null);
+    try testing.expect(parseSourceLine("/etc/\x1bzsmbd.conf") == null);
+    try testing.expect(parseSourceLine("config\tmemory") == null);
+    try testing.expect(parseSourceLine("") == null);
 }
 
 test "a regular file is never replaced" {
@@ -1421,9 +1382,9 @@ test "fuzz: control requests and replies" {
             var eb: [reply_max]u8 = undefined;
             const shown = keep(&eb, in);
             try testing.expect(!store.names.hasControl(shown) and std.unicode.utf8ValidateSlice(shown));
-            if (parseSourceLine(in)) |sl| if (sl.source == .file) {
-                try testing.expect(sl.source.file[0] == '/' and !store.names.hasControl(sl.source.file));
+            if (parseSourceLine(in)) |s| if (s == .file) {
+                try testing.expect(s.file[0] == '/' and !store.names.hasControl(s.file));
             };
         }
-    }.one, &.{ "share docs", "share Team files", "user hal\r", "settings", "list users", "list sources", "kick 12", "ok 12\n", "err nope", "list 3\n", "docs\t/srv\tread-only\t# Team", "hal\tno password\tephemeral", "config\t/etc/zsmbd.conf", "users\tstdin" });
+    }.one, &.{ "share docs", "share Team files", "user hal\r", "settings", "list users", "list sources", "kick 12", "ok 12\n", "err nope", "list 3\n", "docs\t/srv\tread-only\t# Team", "hal\tno password", "/etc/zsmbd.conf", "stdin" });
 }

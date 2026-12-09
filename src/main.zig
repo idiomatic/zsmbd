@@ -19,17 +19,14 @@ pub fn main(init: std.process.Init) !void {
     const out = &out_w.interface;
     defer out.flush() catch {};
 
-    var loc: Db.Location = .{};
+    // `--config FILE`, `--config -` (stdin, serve only), or none: memory.
+    var config: Config = .memory;
     var socket_arg: ?[]const u8 = null;
     var i: usize = 1;
     while (i < args.len and std.mem.startsWith(u8, args[i], "--")) : (i += 1) {
         if (std.mem.eql(u8, args[i], "--config") and i + 1 < args.len) {
             i += 1;
-            loc.config = args[i];
-        } else if (std.mem.eql(u8, args[i], "--users") and i + 1 < args.len) {
-            i += 1;
-            // Later `--users` wins: a file, or `-` for stdin (serve only).
-            loc.users = if (std.mem.eql(u8, args[i], "-")) .stdin else .{ .file = args[i] };
+            config = if (std.mem.eql(u8, args[i], "-")) .stdin else .{ .file = args[i] };
         } else if (std.mem.eql(u8, args[i], "--socket") and i + 1 < args.len) {
             i += 1;
             socket_arg = args[i];
@@ -48,15 +45,14 @@ pub fn main(init: std.process.Init) !void {
 
     const cmd = cli.Command.parse(args[i]) orelse unknownExit();
     if (cmd == .help) return out.writeAll(usage);
-    checkStore(cmd, loc);
-    // `hash` makes users-file lines for another machine, so it opens no store.
+    checkStore(cmd, config);
+    // `hash` makes config-file lines for another machine, so it opens no store.
     const no_store = cmd == .hash;
-    // The control socket sits beside the store's first file (see
-    // control.zig); a path too long for a socket just turns it off.
+    // The control socket sits beside the config file (see control.zig); a
+    // path too long for a socket just turns it off.
     const control_path: ?[]const u8 = if (no_store) null else control.pathFor(init.arena.allocator(), .{
         .arg = socket_arg,
-        .config = loc.config,
-        .users = loc.users.path(),
+        .config = if (config == .file) config.file else null,
     }) catch |e| blk: {
         // Only `serve` says so; for the CLI no socket just means no notice.
         if (e == error.NameTooLong and cmd == .serve)
@@ -64,9 +60,9 @@ pub fn main(init: std.process.Init) !void {
         break :blk null;
     };
     var db: Db = undefined;
-    if (!no_store) db = Db.openAt(gpa, io, loc) catch |e| {
+    if (!no_store) db = openStore(gpa, io, config) catch |e| {
         // The store logged what it was (a file's line, for one that doesn't parse).
-        std.log.err("cannot open the store: {s}", .{auth.describe(e)});
+        if (e != error.Reported) std.log.err("cannot open the store: {s}", .{auth.describe(e)});
         std.process.exit(1);
     };
     defer if (!no_store) db.close();
@@ -81,34 +77,65 @@ pub fn main(init: std.process.Init) !void {
     };
 }
 
-/// Refuses, as a usage error, a command without the files it changes. Only
-/// `serve` keeps a part in memory (and says so); the CLI changes files.
-fn checkStore(cmd: cli.Command, loc: Db.Location) void {
-    if (loc.users == .stdin and cmd != .serve) {
-        std.debug.print("zsmbd: --users - works only with serve\n", .{});
+/// Where the store is, as the command line gave it.
+const Config = union(enum) {
+    memory,
+    file: []const u8,
+    /// `--config -`: records on stdin, kept in memory (serve only).
+    stdin,
+};
+
+/// Refuses, as a usage error, a command without the file it changes. Only
+/// `serve` keeps the store in memory (and says so); the CLI and the console
+/// change the file, and only through it reach `serve`.
+fn checkStore(cmd: cli.Command, config: Config) void {
+    if (config == .stdin and cmd != .serve) {
+        std.debug.print("zsmbd: --config - works only with serve\n", .{});
         usageExit(cmd);
     }
-    const has_users = loc.users == .file;
     switch (cmd) {
-        .user => if (!has_users) {
-            std.debug.print("zsmbd: give --users FILE\n", .{});
-            usageExit(cmd);
-        },
-        .share, .get, .set => if (loc.config == null) {
+        .user, .share, .set, .web => if (config != .file) {
             std.debug.print("zsmbd: give --config FILE\n", .{});
             usageExit(cmd);
         },
-        // The console changes both files, and only through them reaches `serve`.
-        .web => if (loc.config == null or !has_users) {
-            std.debug.print("zsmbd: give --config FILE and --users FILE\n", .{});
-            usageExit(cmd);
-        },
-        .serve => {
-            if (loc.config == null) std.log.info("no --config: settings and shares are in memory, so they end with this run", .{});
-            if (loc.users == .memory) std.log.info("no --users: users are in memory, so they end with this run", .{});
+        .serve => switch (config) {
+            .memory => std.log.info("no --config: settings, users, and shares are in memory, so they end with this run", .{}),
+            .stdin => std.log.info("--config -: settings, users, and shares are from stdin, in memory, so nothing can change them until serve exits", .{}),
+            .file => {},
         },
         .hash, .help => {},
     }
+}
+
+/// The most `--config -` reads.
+const max_stdin = 1024 * 1024;
+
+fn openStore(gpa: std.mem.Allocator, io: Io, config: Config) !Db {
+    return switch (config) {
+        .memory => Db.memory(gpa, io),
+        .file => |p| Db.openAt(gpa, io, .{ .file = p }),
+        .stdin => {
+            // Allocated whole, so no growth leaves a copy of the hashes
+            // behind; it and the reader's buffer are wiped after.
+            const buf = try gpa.alloc(u8, max_stdin + 1);
+            defer {
+                std.crypto.secureZero(u8, buf);
+                gpa.free(buf);
+            }
+            var rbuf: [4096]u8 = undefined;
+            defer std.crypto.secureZero(u8, &rbuf);
+            var r = Io.File.stdin().reader(io, &rbuf);
+            const n = r.interface.readSliceShort(buf) catch |e| {
+                std.debug.print("zsmbd: --config -: cannot read stdin: {s}\n", .{@errorName(r.err orelse e)});
+                return error.Reported;
+            };
+            if (n > max_stdin) {
+                std.debug.print("zsmbd: --config -: more than {d} bytes on stdin\n", .{max_stdin});
+                return error.Reported;
+            }
+            return Db.openAt(gpa, io, .{ .stdin = buf[0..n] });
+        },
+    };
 }
 
 /// Prints the usage of `cmd` to stderr and exits with status 2.
@@ -134,7 +161,6 @@ test {
     _ = @import("policy/ephemeral.zig");
     _ = @import("store/ephemeral.zig");
     _ = @import("store/textconf.zig");
-    _ = @import("store/textusers.zig");
     _ = @import("web/server.zig");
     _ = @import("control/control.zig");
     _ = @import("store/store.zig");

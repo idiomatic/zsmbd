@@ -9,7 +9,54 @@ the version lives in [build.zig.zon](build.zig.zon), and each release is tagged 
 - README examples for running `serve` under OpenRC (Alpine) and launchd (macOS) beside systemd's, and a note that macOS asks before zsmbd may serve a privacy-protected folder (Documents, say).
 
 ### Changed
+- **Breaking:** one config file holds settings, users, and shares, a record per line (`set KEY VALUE`, `user NAME [NT_HASH]`, `share NAME PATH [ro] [guest] [comment=TEXT]`), replacing 0.4's INI config file and its users file; see [Converting from 0.4](#converting-from-04). `--users` is gone, `serve --config -` reads the records from stdin in place of `--users -`, and `zsmbd hash LOGIN` prints a `user` line. The file is written mode 0600, since it holds NT hashes, and zsmbd warns when others can read it.
+- **Breaking:** commands read as config-file lines, `zsmbd KIND NAME [FIELD...]`: `zsmbd share docs /srv/docs ro`, `zsmbd share docs guest` (a change sets only what it gives), `zsmbd share docs del`, `zsmbd user hal passwd` (adds a missing user), `zsmbd user hal nopasswd`, `zsmbd user hal del`, and `zsmbd set [KEY [VALUE]]`, which replaces `get`. `zsmbd user`, `zsmbd share`, and `zsmbd set` list as config-file lines (users with `passwd` or `nopasswd`, never a hash; ephemeral shares commented out). `serve --share` takes a share line without its `share` (`'docs /srv/docs ro comment="Team"'`). Share options are `ro` or `rw`, `guest` or `noguest`, and `comment=TEXT` everywhere, the file included. See [Converting from 0.4](#converting-from-04).
+- `zsmbd set` shows the default server name upper-cased, as clients see it.
+- The control socket's `list sources` answers one line: the config file's path, `memory`, or `stdin`.
+- The web console changes a user without asking `serve` for its users, since none is ephemeral now; it still checks that `serve` reads the same file.
 - README rewritten for readers: install, quick start, files, live changes, the web console, and running as a service, each in its own section; protocol and storage internals are left to [AGENTS.md](AGENTS.md).
+
+### Fixed
+- Reading a file that holds NT hashes no longer leaves unwiped copies behind: it is read into one buffer of its size, not one that grew.
+- A change whose write failed no longer stays in memory when the file was missing: changes are made to a copy, installed only once written.
+
+### Converting from 0.4
+0.5 refuses 0.4's files, naming the first line it can't read. Write one file in their place, mode 0600, line for line:
+
+| 0.4 | 0.5 |
+|---|---|
+| `workgroup = HOME` | `set workgroup HOME` |
+| `[data]` with `path = /srv/data` | `share data /srv/data` |
+| `read_only = yes` (or `true`, `on`, `1`) | `ro` on the share's line |
+| `guest_ok = yes` (or `true`, `on`, `1`) | `guest` on the share's line |
+| `comment = Team files` | `comment="Team files"` on the share's line (a `"` in it as `\"`) |
+| `; note` or `# note` | `# note` |
+| users file: `hal:HASH` (or `hal:`) | `user hal HASH` (or `user hal`) |
+
+Quote a name or path with a space (`share "My Share" "/srv/My Share"`). The users file's lines convert with `sed` (a name with a space needs quotes added by hand):
+
+```sh
+sed -n \
+  -e 's/[[:blank:]]*:[[:blank:]]*/:/g' \
+  -e 's/^[[:blank:]]*//' \
+  -e 's/^\([^#;:][^:]*\):\([0-9a-fA-F]*\).*/user \1 \2/p' \
+  users >> zsmbd.conf
+```
+
+Then pass `--config zsmbd.conf` alone, without `--users`. Commands change likewise:
+
+| 0.4 | 0.5 |
+|---|---|
+| `share list`, `user list`, `get [KEY]` | `share`, `user`, `set [KEY]` |
+| `share add NAME PATH` | `share NAME PATH` |
+| `share readonly NAME`, `readwrite` | `share NAME ro`, `rw` |
+| `share guest NAME`, `noguest` | `share NAME guest`, `noguest` |
+| `share comment NAME TEXT` | `share NAME comment=TEXT` |
+| `share del NAME` | `share NAME del` |
+| `user add NAME` | `user NAME` |
+| `user passwd NAME`, `nopasswd` | `user NAME passwd`, `nopasswd` |
+| `user del NAME` | `user NAME del` |
+| `serve --share NAME:PATH:ro,guest:TEXT` | `serve --share 'NAME PATH ro guest comment="TEXT"'` |
 
 ## 0.4.0 (2026-12-08)
 

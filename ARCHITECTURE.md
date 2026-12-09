@@ -87,7 +87,7 @@ socket (section 8) to drop connections and reload settings at once.
 ```
 build.zig            build, test, check, lib steps
 include/smbd.h       libsmbd's C header
-examples/            example --config and --users
+examples/            example --config file
 src/
   main.zig           global flags, store, dispatch
   cli.zig            commands; Command, printUsage
@@ -114,12 +114,11 @@ src/
     types.zig        User, Share, Change, Source, errors
     names.zig        name, path, and comment rules
     textfile.zig     change check, atomic write
-    textconf.zig     settings and shares
-    textusers.zig    users
-    ephemeral.zig    serve's in-memory entries
+    textconf.zig     the config file
+    ephemeral.zig    serve's --share shares
   policy/
     auth.zig         validation, hashing, settings
-    ephemeral.zig    parses --share and --users -
+    ephemeral.zig    parses --share
   smb/
     README.md        libsmbd embedding guide
     host.zig         Host: shares, NT hashes, log
@@ -203,15 +202,15 @@ what it reaches.
 
 ## 4. Persistent data: `store/`
 
-`store.Db` ([store.zig](src/store/store.zig)) has three parts: settings and
-shares (`textconf.Conf`), users (`textusers.Users`), and `serve`'s
-ephemeral entries; the first two are files or, for `serve` only, in memory
-(`Conf.memory`, `Users.memory`).
+`store.Db` ([store.zig](src/store/store.zig)) has two parts: settings,
+users, and shares (`textconf.Conf`), a file or, for `serve` only, in
+memory (`Conf.memory`, or `Conf.fromText` for `--config -`); and
+`serve`'s ephemeral shares.
 
-- **Sources:** `Db.Location` records each part's origin; `Db.source`
-  reports it for `list sources` (section 8): `memory`, `stdin`, or a
-  canonical path (`realpath`, or for a missing file its nearest existing
-  directory's plus the rest).
+- **Sources:** `Db.Location` records the origin; `Db.source` reports it
+  for `list sources` (section 8): `memory`, `stdin`, or a canonical path
+  (`realpath`, or for a missing file its nearest existing directory's
+  plus the rest).
 - **Locking:** one `Io.Mutex` per call; returned strings are copied to
   caller memory before unlocking.
 - **Names:** users match case-insensitively (ASCII); shares by Unicode
@@ -222,7 +221,7 @@ ephemeral entries; the first two are files or, for `serve` only, in memory
 - **Model:** a password or none, no role. `auth.addUser`,
   `auth.setPassword`, and `auth.clearPassword` back the CLI and
   `PUT /api/users`; `putUser` takes a `Change` (`keep`, `clear`, `set`);
-  `User` carries `has_password` and `ephemeral`.
+  `User` carries `has_password`.
 - **NT hash:** the server recomputes the NTLMv2 proof from it, hence
   password-equivalent. `db.ntHash` returns nothing for a user without a
   password, so SMB fails as for an unknown user.
@@ -233,36 +232,51 @@ ephemeral entries; the first two are files or, for `serve` only, in memory
   ([types.zig](src/store/types.zig)) wipe NT hashes as lists grow and when
   freed; an overlong password line is wiped too.
 
-### Ephemeral entries
+### Ephemeral shares
 
 [policy/ephemeral.zig](src/policy/ephemeral.zig) parses `serve --share`
-and `--users -` with `share add`'s and `user add`'s validators (relative
-paths made absolute; repeats are `DuplicateShare`, `DuplicateLogin`).
-`Db.addEphemeralShare` and `addEphemeralUser` keep them in
+with the config file's tokenizer and share options and `zsmbd share`'s
+validators (relative paths made absolute; repeats are `DuplicateShare`). `Db.addEphemeralShare` keeps them in
 [store/ephemeral.zig](src/store/ephemeral.zig):
 
 - **Stored name:** `NameTaken`; `serve` prints
   `zsmbd: --share NAME: a stored entry has that name`, exits 1.
 - **Lookups and lists:** include them, marked `ephemeral`.
-- **Changes:** `putShare`, `deleteShare`, `putUser`, and `deleteUser`
-  refuse them with `Ephemeral`.
-- **`--users -`:** `Db.users` is null, so user changes are `NoUserStore`;
-  stdin is read into one buffer, wiped after parsing, as is the reader's.
+- **Changes:** `putShare` and `deleteShare` refuse them with `Ephemeral`.
 
-The console learns of them from `serve` (section 8).
+The console learns of them from `serve` (section 8). `--config -` isn't
+ephemeral in this sense: `main` reads stdin into one buffer (wiped, as
+is the reader's), and the store holds its records in memory, where
+nothing reaches them, since the CLI and console change only files.
 
-### Plain-text files: [`textconf.zig`](src/store/textconf.zig), [`textusers.zig`](src/store/textusers.zig)
+### The config file: [`textconf.zig`](src/store/textconf.zig)
 
-Users are kept apart so hashes can get stricter permissions and backups
-than a versioned configuration. A missing file starts empty; only a write
-creates its directory. Examples: [examples/zsmbd.conf](examples/zsmbd.conf),
-[examples/users](examples/users).
+One record per line (`set`, `user`, `share`), as [AGENTS.md](AGENTS.md)
+Store specifies; until 0.5, users lived in a file of their own, and
+settings and shares in an INI file, whose lines the parser recognizes
+to point to the conversion. A missing file starts empty; only a write
+creates its directory. Example: [examples/zsmbd.conf](examples/zsmbd.conf).
 
-- **Configuration:** settings may also sit in an optional `[global]`
-  section; `guest_ok` defaults to no; `textconf.parseBool` is the only
-  boolean reader. Edits go line by line, keeping comments and layout.
-- **Users:** rewritten whole, keeping comments and order; `zsmbd hash`
-  shares `textusers.formatLine` with the writer.
+- **Shared grammar:** `split`, `shareOptions`, `writeShare`, `writeSet`,
+  and `writeField` also serve the CLI ([cli.zig](src/cli.zig)) and
+  `serve --share`, so a command, a list, and `--share` read as the
+  file's lines.
+- **Fields:** `split` decodes each line's fields (shell-like quotes,
+  `\"` and `\\`) into a scratch buffer as long as the longest line,
+  wiped after; `parseLine` checks a record by [store/names.zig](src/store/names.zig)'s
+  rules, and `parse` refuses a setting, user, or share given twice.
+- **Edits:** `Conf.begin` re-reads the file and clones its records;
+  the change goes to the clone; `commit` renders the file around it
+  (`render`), parses the result back, writes it, then installs the
+  parsed records, so a failure anywhere changes nothing. `render` keeps
+  comments, blank lines, and unchanged records as written, rewrites a
+  changed one in place, drops a removed one, and puts a new one after
+  the last of its kind, else before the first of a later kind (and the
+  comments right above it), else at the end; a new file gets a header.
+- **Secrets:** the text holds hashes, so it is read into one buffer of
+  the file's size (`File.changed`), rendered into one buffer sized up
+  front from each record's exact length (`recordLen`), and wiped when
+  replaced; `zsmbd hash` shares `formatUserLine` with the writer.
 - **Reads:** each lookup compares inode, size, and modification time and
   rereads a changed file. `File.changed` walks as a write does, opens
   `O_NOFOLLOW | O_NONBLOCK`, takes only a regular file, and in an
@@ -278,7 +292,7 @@ creates its directory. Examples: [examples/zsmbd.conf](examples/zsmbd.conf),
   So NAME under `serve --user NAME` can't redirect root's writes; a link
   to a missing file and a 41st link are refused too.
 - **Modes and owners:** per [AGENTS.md](AGENTS.md) Store: an existing file's mode is
-  masked (users to 0600), and in an untrusted directory group and others'
+  masked to 0600, and in an untrusted directory group and others'
   write are cleared. As root, a file in a trusted root-owned directory
   keeps its owner; elsewhere it takes the directory's owner and group,
   since that owner could swap in any file, which keeps
@@ -289,11 +303,10 @@ creates its directory. Examples: [examples/zsmbd.conf](examples/zsmbd.conf),
   changes"); fatal at startup. Two processes saving at once can lose a
   change.
 - **Validators:** [store/names.zig](src/store/names.zig) holds the
-  character rules (names, share paths, comments), applied by `parseConf`
-  and `parseUsers` and called by [policy/auth.zig](src/policy/auth.zig),
-  so hand edits and changes agree; it sits in `store/` because `store/`
-  can't import `policy/`. Only adds and changes check a share's directory
-  exists. A bad `--users -` name warns with its line.
+  character rules (names, share paths, comments), applied by `parseLine`
+  and called by [policy/auth.zig](src/policy/auth.zig), so hand edits
+  and changes agree; it sits in `store/` because `store/` can't import
+  `policy/`. Only adds and changes check a share's directory exists.
 
 **Limit:** the store keeps one problem message (`Db.problem`, which the
 console reports); another failed request in between can replace it.
@@ -1055,11 +1068,11 @@ console).
 | `GET /api/activity` | `serve`'s activity view (below). |
 | `POST /api/kick` | Drop connection `{"id"}`; 502 if `serve` can't be asked, permission denied included. |
 | `GET`, `PUT`, `DELETE /api/shares` | List, create or replace, delete. |
-| `GET`, `PUT`, `DELETE /api/users` | List (`name`, `has_password`, `ephemeral`); create if missing and set `password` (hashed on the server) or clear (`no_password`); delete. An empty password changes nothing; both at once, or unknown fields, are refused. |
+| `GET`, `PUT`, `DELETE /api/users` | List (`name`, `has_password`); create if missing and set `password` (hashed on the server) or clear (`no_password`); delete. An empty password changes nothing; both at once, or unknown fields, are refused. |
 | `GET`, `PUT /api/settings` | All settings with defaults and help text; update any subset in one rewrite. |
 
 Failures carry the CLI's messages: 400 for validation, else the codes in
-AGENTS.md Web console (409 also for users from stdin; 500's text from
+AGENTS.md Web console (500's text from
 `Db.problem`). A catch-all in `handle` answers unknown routes. The Set
 SMB password form prefixes errors with "Password not set: ".
 
@@ -1075,12 +1088,13 @@ The console works as the CLI does: it changes the files through its own
   told, the saved change's response adds `"warning":"The change is saved,
   but …"`, shown beside the share or password form.
 - **Lists.** Shares and users come from `list shares` and `list users`
-  (`control.parseShareLine`, `parseUserLine`), so ephemeral entries show;
-  with no `serve`, or permission denied, from the files; when `serve`
+  (`control.parseShareLine`, `parseUserLine`), so ephemeral shares show;
+  with no `serve`, or permission denied, from the file; when `serve`
   answers without a list, 502.
-- **Before a change.** A name `serve` marks ephemeral gets 409; with a
-  control path set and the lists unavailable from a running `serve`,
-  502 ("nothing was changed: …"). `control.reach` asks `list sources`
+- **Before a change.** A share `serve` marks ephemeral gets 409; with a
+  control path set and its shares unavailable from a running `serve`, a
+  share change gets 502 ("nothing was changed: …"); users are never
+  ephemeral, so a user change needs only the source. `control.reach` asks `list sources`
   and refuses a change `serve` wouldn't read with 409 and
   `control.elsewhereMessage` (naming what it reads, suggesting that file
   or stopping it); a garbled reply or another user's socket gets 502.
@@ -1201,7 +1215,7 @@ only it knows.
   list users     -> list N, then N lines
   list shares    -> list N, then N lines
   list activity  -> list 1, then one line of JSON
-  list sources   -> list 2, then config and users
+  list sources   -> list 1, then the source
   ```
 
   - **Failures.** Failing hooks answer `err`, not `ok 0`
@@ -1214,12 +1228,13 @@ only it knows.
   - **Requests** name only what changed, so `serve` at most re-checks.
   - **Lists.** The hooks return `User` and `Share` records, serialized
     only on the socket (`control.userLine`, `shareLine`: tab-separated,
-    `ephemeral` on `serve`'s own). The parsers refuse control characters
-    but the tabs; the CLI reprints fields escaped (`cli.printShares`,
-    `printUsers`), or warns and prints the files' list.
-  - **Sources.** `config\tPATH|memory` and `users\tPATH|memory|stdin`,
-    paths canonical (section 4); a path with control characters is
-    `err`; `parseSourceLine` accepts only those forms.
+    `ephemeral` on `serve`'s own shares). The parsers refuse control
+    characters but the tabs; the CLI reprints fields escaped
+    (`cli.printShares`, `printUsers`), or warns and prints the file's
+    list.
+  - **Sources.** One line: the config file's canonical path, `memory`,
+    or `stdin` (section 4); a path with control characters is `err`;
+    `parseSourceLine` accepts only those forms.
   - **Size.** Lines of any length, up to `max_list` (1 MiB) in all. New
     verbs go in `parse` and `Hooks`.
 - **Lifetime.** One request at a time in an `std.Io` task;

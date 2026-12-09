@@ -6,10 +6,8 @@ const Allocator = std.mem.Allocator;
 pub const Error = error{
     /// A file couldn't be read, parsed, or written (logged where it happened).
     Store,
-    /// The entry was given to `serve` (command line or stdin) and can't change.
+    /// The entry was given to `serve` on its command line and can't change.
     Ephemeral,
-    /// Users come from stdin (`--users -`), so none can be added or changed.
-    NoUserStore,
     /// An ephemeral entry would hide a stored one of the same name.
     NameTaken,
     OutOfMemory,
@@ -82,14 +80,12 @@ pub const Share = struct {
     }
 };
 
-/// The store's two parts: settings with shares, and users.
-pub const Part = enum { config, users };
-
-/// Where a part of the store comes from.
+/// Where the store comes from.
 pub const Source = union(enum) {
     /// No file: in memory, ending with the process.
     memory,
-    /// Users-file lines read from stdin at start (`--users -`).
+    /// Config-file records read from stdin at start (`--config -`), then
+    /// kept in memory.
     stdin,
     /// A file, by its canonical absolute path.
     file: []const u8,
@@ -112,8 +108,6 @@ pub fn Change(comptime T: type) type {
 pub const User = struct {
     name: []const u8,
     has_password: bool,
-    /// Given to `serve` on stdin; in memory only, and unchangeable.
-    ephemeral: bool = false,
 };
 
 pub fn freeShares(gpa: Allocator, shares: []Share) void {

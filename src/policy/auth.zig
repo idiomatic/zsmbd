@@ -23,17 +23,13 @@ pub fn describe(err: anyerror) []const u8 {
         error.InvalidSetting => "unknown setting or invalid value",
         error.InvalidNtHash => "an NT hash is 32 hexadecimal digits",
         error.NotFound => "not found",
-        error.Store => "a configuration or users file has errors (see above)",
-        error.Ephemeral => "it was given to serve (--share or --users -), so it can't change until serve restarts",
-        error.NoUserStore => "users come from stdin (--users -), so none can be added or changed",
+        error.Store => "the config file has errors (see above)",
+        error.Ephemeral => "it was given to serve (--share), so it can't change until serve restarts",
         error.NameTaken => "a stored entry has that name",
-        error.InvalidShareSpec => "expected NAME:PATH[:OPTIONS[:TEXT]]",
-        error.InvalidOption => "share options are ro, rw, guest, and noguest, separated by commas",
-        error.InvalidLogin => "expected users-file lines, name:nt_hash",
-        error.DuplicateLogin => "a login may be given once",
+        error.InvalidShareSpec => "expected 'NAME PATH [ro|rw] [guest|noguest] [comment=TEXT]', fields quoted as in the config file",
+        error.InvalidOption => "share options are ro or rw, guest or noguest, and comment=TEXT, each at most once",
         error.DuplicateShare => "a share name may be given once",
-        error.UserExists => "user exists; set its password with `user passwd`",
-        error.ShareExists => "share exists; change it with `share comment`, `readonly`, `readwrite`, `guest`, or `noguest`, or `share del` it first",
+        error.NoSuchShare => "no such share; give its PATH to add it",
         else => @errorName(err),
     };
 }
@@ -172,12 +168,15 @@ fn boolSetting(gpa: Allocator, db: *Db, key: []const u8, default: bool) !bool {
     };
 }
 
-/// The host name up to its first dot, at most 15 characters.
-fn defaultServerName(gpa: Allocator) ![]u8 {
+/// The host name up to its first dot, at most 15 characters, upper-cased
+/// (as libsmbd shows any name).
+pub fn defaultServerName(gpa: Allocator) ![]u8 {
     var buf: [std.posix.HOST_NAME_MAX]u8 = undefined;
     const h = std.posix.gethostname(&buf) catch return gpa.dupe(u8, "ZSMBD");
     const short = h[0 .. std.mem.indexOfScalar(u8, h, '.') orelse h.len];
-    return gpa.dupe(u8, short[0..@min(short.len, 15)]);
+    const name = try gpa.dupe(u8, short[0..@min(short.len, 15)]);
+    for (name) |*ch| ch.* = std.ascii.toUpper(ch.*);
+    return name;
 }
 
 // ---------------------------------------------------------------- users
@@ -188,19 +187,28 @@ pub fn addUser(db: *Db, name: []const u8) !void {
     try db.putUser(name, .keep);
 }
 
-/// Set a user's SMB password, stored as the NT hash NTLM needs.
-pub fn setPassword(gpa: Allocator, db: *Db, name: []const u8, password: []const u8) !void {
+/// Set user `name`'s SMB password, stored as the NT hash NTLM needs,
+/// adding the user if missing, in one write; true if added. An existing
+/// user keeps the name as stored.
+pub fn putPassword(gpa: Allocator, db: *Db, name: []const u8, password: []const u8) !bool {
     try validatePassword(password);
-    const u = (try db.findUser(gpa, name)) orelse return error.NotFound;
-    defer gpa.free(u.name);
-    try db.putUser(u.name, .{ .set = try crypto.ntHash(gpa, password) });
+    var h = try crypto.ntHash(gpa, password);
+    defer std.crypto.secureZero(u8, &h);
+    return putUser(gpa, db, name, .{ .set = h });
 }
 
-/// Clear a user's password, so they can't sign in.
-pub fn clearPassword(gpa: Allocator, db: *Db, name: []const u8) !void {
-    const u = (try db.findUser(gpa, name)) orelse return error.NotFound;
-    defer gpa.free(u.name);
-    try db.putUser(u.name, .clear);
+/// Clear user `name`'s password, so they can't sign in, adding the user
+/// if missing; true if added.
+pub fn putNoPassword(gpa: Allocator, db: *Db, name: []const u8) !bool {
+    return putUser(gpa, db, name, .clear);
+}
+
+fn putUser(gpa: Allocator, db: *Db, name: []const u8, change: db_mod.Change([16]u8)) !bool {
+    const u = try db.findUser(gpa, name);
+    defer if (u) |x| gpa.free(x.name);
+    if (u == null) try validateUserName(name);
+    try db.putUser(if (u) |x| x.name else name, change);
+    return u == null;
 }
 
 /// Delete a user.
@@ -215,7 +223,7 @@ test "validation" {
     try validateShareName("Public Files");
     try std.testing.expectError(error.ReservedShareName, validateShareName("ipc$"));
     try std.testing.expectError(error.InvalidShareName, validateShareName("a/b"));
-    // Names the text files would read back differently.
+    // Names the config file would read back differently.
     try std.testing.expectError(error.ReservedShareName, validateShareName("Global"));
     try std.testing.expectError(error.InvalidShareName, validateShareName(" docs"));
     try std.testing.expectError(error.InvalidShareName, validateShareName("docs "));
@@ -237,7 +245,7 @@ fn testDb() !Db {
     return Db.memory(std.testing.allocator, std.testing.io);
 }
 
-test "settings read yes and no as hand-edited text files write them" {
+test "settings read yes and no as a hand-edited config file writes them" {
     var db = try testDb();
     defer db.close();
     const gpa = std.testing.allocator;
@@ -258,12 +266,16 @@ test "a user's password is set and cleared" {
     defer db.close();
     try addUser(&db, "hal");
     try std.testing.expectEqual(null, try db.ntHash("hal"));
-    try std.testing.expectError(error.EmptyPassword, setPassword(gpa, &db, "hal", ""));
-    try setPassword(gpa, &db, "HAL", "open-the-pod-bay-doors");
+    try std.testing.expectError(error.EmptyPassword, putPassword(gpa, &db, "hal", ""));
+    try std.testing.expect(!try putPassword(gpa, &db, "HAL", "open-the-pod-bay-doors"));
     try std.testing.expectEqual(try crypto.ntHash(gpa, "open-the-pod-bay-doors"), (try db.ntHash("hal")).?);
-    try clearPassword(gpa, &db, "hal");
+    try std.testing.expect(!try putNoPassword(gpa, &db, "hal"));
     try std.testing.expectEqual(null, try db.ntHash("hal"));
-    try std.testing.expectError(error.NotFound, setPassword(gpa, &db, "skynet", "x"));
+    // A missing user is added, with its name checked.
+    try std.testing.expect(try putPassword(gpa, &db, "art", "murderbot"));
+    try std.testing.expect((try db.ntHash("art")) != null);
+    try std.testing.expect(try putNoPassword(gpa, &db, "perihelion"));
+    try std.testing.expectError(error.InvalidUserName, putPassword(gpa, &db, "a/b", "x"));
     try deleteUser(&db, "hal");
     try std.testing.expectError(error.NotFound, deleteUser(&db, "hal"));
     try std.testing.expectError(error.InvalidUserName, addUser(&db, "a/b"));

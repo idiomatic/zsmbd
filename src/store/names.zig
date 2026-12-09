@@ -2,9 +2,10 @@
 //! character-level rules, checked by policy (auth.zig) on every change and
 //! by the store on every load of a hand-edited file, so the two can't
 //! disagree. They live in the store, not policy, because the store's own
-//! formats need them: its files trim spaces around fields, `#` and `;`
-//! start comments, `:` separates a users-file line's fields, and the
-//! control socket's list lines are separated by tabs. Whether a share's
+//! formats need them: the control socket's list lines are separated by
+//! tabs, and user names keep the rules of 0.4's users file (no `:`, no
+//! leading `#` or `;`, no space at either end), so its names convert to
+//! the config file unchanged. Whether a share's
 //! directory exists is policy's question, asked only when a share is
 //! added or changed. Text that comes from elsewhere (a control socket's
 //! reply) is shown escaped (`writeEscaped`).
@@ -106,7 +107,7 @@ pub fn escapeAlloc(gpa: std.mem.Allocator, s: []const u8) std.mem.Allocator.Erro
 pub fn userName(name: []const u8) Error!void {
     if (name.len == 0 or name.len > max_user_name or hasBadChar(name, "\\/:@\"") or !std.unicode.utf8ValidateSlice(name))
         return error.InvalidUserName;
-    // A users-file line starting with # or ; is a comment.
+    // As 0.4's users file, where such a line was a comment, required.
     if (spaceAtEdge(name) or name[0] == '#' or name[0] == ';') return error.InvalidUserName;
 }
 

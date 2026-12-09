@@ -19,7 +19,7 @@ npass=0
 nfail=0
 nskip=0
 
-Z() { "$BIN" --config "$W/zsmbd.conf" --users "$W/users" "$@"; }
+Z() { "$BIN" --config "$W/zsmbd.conf" "$@"; }
 
 cleanup() {
     umount "$W/mnt" 2>/dev/null
@@ -92,7 +92,7 @@ stop_pid() {
 
 start_server() {
     # Not through Z: $! must be zsmbd itself, to be killed and inspected.
-    "$BIN" --config "$W/zsmbd.conf" --users "$W/users" serve \
+    "$BIN" --config "$W/zsmbd.conf" serve \
         --smb "127.0.0.1:$PORT" >"$W/server.log" 2>&1 &
     SP=$!
     n=0
@@ -112,7 +112,7 @@ start_server() {
 # The web console, a process of its own beside serve.
 start_web() {
     # Not through Z, as for serve: $! must be zsmbd itself.
-    "$BIN" --config "$W/zsmbd.conf" --users "$W/users" web 127.0.0.1:8445 \
+    "$BIN" --config "$W/zsmbd.conf" web 127.0.0.1:8445 \
         >"$W/web.log" 2>&1 &
     WP=$!
     n=0
@@ -267,7 +267,7 @@ web_lists_serve_shares() {
 }
 
 ephemeral_share_cannot_take_stored_name() {
-    out=$(timeout -k 5 $LIMIT "$BIN" --config "$W/zsmbd.conf" --users "$W/users" serve --smb 127.0.0.1:0 --share "data:$W/pub" 2>&1 </dev/null)
+    out=$(timeout -k 5 $LIMIT "$BIN" --config "$W/zsmbd.conf" serve --smb 127.0.0.1:0 --share "data $W/pub" 2>&1 </dev/null)
     echo "$out"
     echo "$out" | grep -q 'a stored entry has that name'
 }
@@ -393,11 +393,11 @@ PY
 # Control socket, with a client mounted: tightening drops it; relaxing
 # leaves it on the old rules until it reconnects.
 control_readonly_denies() {
-    Z share readonly data >/dev/null && sleep 1 && refused touch "$M/ro1"
+    Z share data ro >/dev/null && sleep 1 && refused touch "$M/ro1"
 }
 
 control_relax_keeps_old_view() {
-    Z share readwrite data >/dev/null && sleep 1 && refused touch "$M/ro2"
+    Z share data rw >/dev/null && sleep 1 && refused touch "$M/ro2"
 }
 
 control_remount_picks_up_change() {
@@ -405,7 +405,7 @@ control_remount_picks_up_change() {
 }
 
 control_nopasswd_drops_client() {
-    printf '\n' | Z user nopasswd hal >/dev/null 2>&1 && sleep 1 && refused ls "$M" >/dev/null 2>&1
+    printf '\n' | Z user hal nopasswd >/dev/null 2>&1 && sleep 1 && refused ls "$M" >/dev/null 2>&1
 }
 
 web_activity_shows_mount() {
@@ -437,8 +437,8 @@ root_serve_warns() {
 start_as_user() {
     # Port 445, which only root may bind; then $AS. An ephemeral share,
     # which only serve knows, shows whether the CLI reached it.
-    "$BIN" --config "$U/zsmbd.conf" --users "$U/users" serve \
-        --smb 127.0.0.1:445 --user "$AS" --share "eph:$U/data" \
+    "$BIN" --config "$U/zsmbd.conf" serve \
+        --smb 127.0.0.1:445 --user "$AS" --share "eph $U/data" \
         >"$W/as.log" 2>&1 &
     SP=$!
     n=0
@@ -490,9 +490,9 @@ as_user_serves_hard_links() {
 
 as_user_cli_reaches_socket() {
     ls -ln "$U/zsmbd.conf.sock"
-    out=$(as_user "$BIN" --config "$U/zsmbd.conf" --users "$U/users" share list 2>&1)
+    out=$(as_user "$BIN" --config "$U/zsmbd.conf" share 2>&1)
     echo "$out"
-    echo "$out" | grep -q '^eph' && [ "$(stat -c %u "$U/zsmbd.conf.sock")" = "$(id -u "$AS")" ]
+    echo "$out" | grep -q '^# share eph ' && [ "$(stat -c %u "$U/zsmbd.conf.sock")" = "$(id -u "$AS")" ]
 }
 
 as_user_stops() {
@@ -502,14 +502,14 @@ as_user_stops() {
     [ "$st" -eq 0 ]
 }
 
-# A users file $AS can't read fails at startup, with exit status 1.
-as_user_unreadable_users_fails() {
-    chown root "$U/users"
-    timeout -k 5 $LIMIT "$BIN" --config "$U/zsmbd.conf" --users "$U/users" --socket none serve --smb 127.0.0.1:0 --user "$AS" </dev/null >"$W/as2.log" 2>&1
+# A config file $AS can't read fails at startup, with exit status 1.
+as_user_unreadable_config_fails() {
+    chown root "$U/zsmbd.conf"
+    timeout -k 5 $LIMIT "$BIN" --config "$U/zsmbd.conf" --socket none serve --smb 127.0.0.1:0 --user "$AS" </dev/null >"$W/as2.log" 2>&1
     st=$?
-    chown "$AS" "$U/users"
+    chown "$AS" "$U/zsmbd.conf"
     cat "$W/as2.log"
-    [ "$st" -eq 1 ] && grep -q "cannot read $U/users" "$W/as2.log"
+    [ "$st" -eq 1 ] && grep -q "cannot read $U/zsmbd.conf" "$W/as2.log"
 }
 
 as_user_needs_root() {
@@ -524,7 +524,7 @@ as_user_login_refused() {
     out=$(timeout -k 5 $LIMIT "$BIN" serve --user hal:secret </dev/null 2>&1)
     st=$?
     echo "$out"
-    [ "$st" -eq 2 ] && echo "$out" | grep -q -- "SMB logins go in --users FILE"
+    [ "$st" -eq 2 ] && echo "$out" | grep -q -- "SMB logins are \`user\` lines in the --config file"
 }
 
 # ---------------------------------------------------------------- run
@@ -533,13 +533,10 @@ mkdir -p "$W/data" "$W/ro" "$W/pub" "$W/mnt" "$W/local"
 echo hello >"$W/ro/r.txt"
 echo hi >"$W/pub/g.txt"
 
-Z share add data "$W/data" >/dev/null
-Z share add rodata "$W/ro" >/dev/null
-Z share readonly rodata >/dev/null
-Z share add pub "$W/pub" >/dev/null
-Z share guest pub >/dev/null
-Z user add hal >/dev/null 2>&1
-printf '%s\n' "$PW" | Z user passwd hal >/dev/null 2>&1
+Z share data "$W/data" >/dev/null 2>&1
+Z share rodata "$W/ro" ro >/dev/null 2>&1
+Z share pub "$W/pub" guest >/dev/null 2>&1
+printf '%s\n' "$PW" | Z user hal passwd >/dev/null 2>&1
 start_server
 start_web
 
@@ -604,14 +601,14 @@ else
     t control-remount-picks-up-change control_remount_picks_up_change
     t web-activity-shows-mount web_activity_shows_mount
     t web-readonly-drops-mount web_readonly_drops_mount
-    Z share readwrite data >/dev/null
+    Z share data rw >/dev/null
     t control-nopasswd-drops-client control_nopasswd_drops_client
     umount "$M" 2>/dev/null
 fi
 
 echo "== smbclient (encryption required)"
 stop_server
-printf '%s\n' "$PW" | Z user passwd hal >/dev/null 2>&1
+printf '%s\n' "$PW" | Z user hal passwd >/dev/null 2>&1
 Z set encrypt yes >/dev/null
 start_server
 t encryption-in-use encryption_in_use
@@ -635,13 +632,14 @@ echo "== serve --user $AS"
 chmod 711 "$W"
 mkdir -p "$U/data"
 chown "$AS" "$U/data"
-printf '[data]\npath = %s\n' "$U/data" >"$U/zsmbd.conf"
-cp "$W/users" "$U/users"
-chown "$AS" "$U/users"
-chmod 600 "$U/users"
+# $AS's config: a share, and the users of the one above.
+printf 'share data "%s"\n' "$U/data" >"$U/zsmbd.conf"
+grep '^user ' "$W/zsmbd.conf" >>"$U/zsmbd.conf"
+chown "$AS" "$U/zsmbd.conf"
+chmod 600 "$U/zsmbd.conf"
 t as-user-login-refused as_user_login_refused
 t as-user-needs-root as_user_needs_root
-t as-user-unreadable-users-fails as_user_unreadable_users_fails
+t as-user-unreadable-config-fails as_user_unreadable_config_fails
 start_as_user
 t as-user-ids as_user_ids
 t as-user-owns-new-files as_user_owns_new_files

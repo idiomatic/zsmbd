@@ -20,7 +20,7 @@ pub const NameError = error{
     /// An empty NAME.
     Empty,
     /// NAME has a colon: 0.3's `serve --user LOGIN:PASSWORD`, an SMB
-    /// login, which 0.4 moved to `--users FILE`.
+    /// login, which 0.4 moved to a users file and 0.5 to the config file.
     Login,
 };
 

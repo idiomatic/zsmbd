@@ -11,49 +11,49 @@ const web = @import("web/server.zig");
 const shutdown = @import("shutdown.zig");
 const control = @import("control/control.zig");
 const crypto = @import("shared/crypto.zig");
+const textconf = @import("store/textconf.zig");
 
 pub const usage =
-    \\usage: zsmbd [--config FILE] [--users FILE|-] [--socket PATH] <command>
+    \\usage: zsmbd [--config FILE|-] [--socket PATH] <command>
     \\       zsmbd --version
     \\
     \\  serve [--smb [ADDR:]PORT]    default: 0.0.0.0:445 (0.0.0.0:4450 as user)
-    \\        [--share NAME:PATH[:OPTIONS[:TEXT]]]    ephemeral
+    \\        [--share 'NAME PATH [OPTION...]']    ephemeral
     \\        [--user NAME]          as root: run as NAME once its ports are bound
-    \\  user list
-    \\  user add LOGIN                 no password: can't sign in until one is set
-    \\  user passwd LOGIN              prompts for the SMB password
-    \\  user nopasswd LOGIN            clears it
-    \\  user del LOGIN
-    \\  share list
-    \\  share add SHARE PATH           new shares only
-    \\  share comment SHARE TEXT
-    \\  share readonly SHARE
-    \\  share readwrite SHARE
-    \\  share guest SHARE              allow guests (no sign-in)
-    \\  share noguest SHARE
-    \\  share del SHARE
+    \\  set [KEY [VALUE]]              show the settings, or one; or set one
+    \\  user [NAME]                    list the users; show one, or add it
+    \\  user NAME passwd|nopasswd      set its SMB password (prompted), or
+    \\                                 clear it; adds a missing user
+    \\  user NAME del                  delete it
+    \\  share [NAME]                   list the shares, or show one
+    \\  share NAME [PATH] [OPTION...]  add it (PATH needed), or change it
+    \\  share NAME del                 delete it
     \\  web [ADDR:]PORT                run the admin web console (ADDR: 127.0.0.1)
     \\                                 until stopped; prints its sign-in link
-    \\  get [KEY]                      show settings
-    \\  set KEY VALUE
     \\  hash [LOGIN]                   hash an SMB password; with LOGIN, print
-    \\                                 a users-file line
+    \\                                 a config-file user line
     \\  help
     \\
-    \\--config FILE keeps settings and shares in a plain-text file, and --users FILE
-    \\keeps users in another; both may be edited by hand. user commands need
-    \\--users, share, get, and set need --config, and web needs both. serve keeps
-    \\a part it has no file for in memory, so it ends with the run.
-    \\--users - (serve only) reads users-file lines (name:nt_hash) from stdin:
-    \\the only users, in memory, unchangeable until serve exits.
-    \\Ephemeral shares (--share, repeatable; OPTIONS are ro, rw, guest, and
-    \\noguest) live in memory, can't change, and can't take a stored share's name.
+    \\Commands read as config-file lines, which hold settings (set KEY VALUE),
+    \\users (user NAME [NT_HASH]), and shares (share NAME PATH [OPTION...]).
+    \\Share OPTIONs, each at most once: ro or rw, guest or noguest, and
+    \\comment=TEXT; a change sets only those given. Lists print config-file
+    \\lines; a user's password shows as passwd or nopasswd, never its hash.
+    \\--config FILE keeps the settings, users, and shares in a plain-text file,
+    \\which may be edited by hand. It holds password hashes, so it is mode 0600.
+    \\user, share, set, and web need it; without it, serve keeps the store in
+    \\memory, so it ends with the run.
+    \\--config - (serve only) reads the file's lines from stdin: in memory, and
+    \\unchangeable until serve exits.
+    \\Ephemeral shares (--share, repeatable, a share line without its "share";
+    \\PATH may be relative) live in memory, can't change, and can't take a
+    \\stored share's name.
     \\serve --user NAME, started as root, binds its ports, then runs as NAME (with
     \\NAME's groups) before handling any request, so NAME must be able to read the
-    \\--config and --users files; without --user, a root serve warns at start.
+    \\--config file; without --user, a root serve warns at start.
     \\Passwords are read from stdin, one per line, without echo at a terminal.
     \\A running serve is told of share, user, and setting changes, by the CLI and
-    \\the web console, through a control socket beside its first file (FILE.sock);
+    \\the web console, through a control socket beside its config file (FILE.sock);
     \\--socket PATH moves it, none disables it. The web console signs in with a
     \\token, new each run, printed in a link when it starts.
     \\
@@ -65,7 +65,6 @@ pub const Command = enum {
     user,
     share,
     web,
-    get,
     set,
     hash,
     help,
@@ -137,21 +136,37 @@ pub fn run(c: *Cli, cmd: Command) !void {
         .user => userCmd(c),
         .share => shareCmd(c),
         .web => webCmd(c),
-        .get => getCmd(c),
         .set => setCmd(c),
         .hash => hashCmd(c),
         .help => c.out.writeAll(usage),
     };
 }
 
+/// `set [KEY [VALUE]]`: lists the settings, shows one, or sets one.
 fn setCmd(c: *Cli) !void {
-    const key = try c.need();
-    const raw = try c.need();
+    const key = c.next() orelse return printSettings(c);
+    const raw = c.next() orelse return printSetting(c, auth.findSetting(key) orelse return error.InvalidSetting);
     if (c.next() != null) return error.Usage;
     const value = try auth.normalizeSetting(key, raw);
-    try reaches(c, .config);
+    try reaches(c);
     try c.db.setSetting(key, value);
     tell(c, "settings", "");
+}
+
+/// Every setting as a config-file line, its value in effect (a default
+/// when none is stored).
+fn printSettings(c: *Cli) !void {
+    for (auth.settings) |s| try printSetting(c, s);
+}
+
+fn printSetting(c: *Cli, s: auth.Setting) !void {
+    const stored = try c.db.getSetting(c.gpa, s.key);
+    defer if (stored) |v| c.gpa.free(v);
+    const auto = if (stored == null or stored.?.len == 0) (if (std.mem.eql(u8, s.key, "server_name")) try auth.defaultServerName(c.gpa) else null) else null;
+    defer if (auto) |v| c.gpa.free(v);
+    const value = auto orelse if (stored != null and stored.?.len > 0) stored.? else s.default;
+    try textconf.writeSet(c.out, s.key, value);
+    try c.out.writeByte('\n');
 }
 
 /// Prompts for an SMB password.
@@ -221,44 +236,97 @@ pub fn freeSecret(c: *Cli, p: []const u8) void {
     c.gpa.free(p);
 }
 
+/// What may follow `user NAME`.
+const UserField = enum { passwd, nopasswd, del };
+
+/// `user [NAME [passwd|nopasswd|del]]`.
 fn userCmd(c: *Cli) !void {
-    const sub = try parseVerb(UserVerb, c);
-    if (sub == .list) {
-        if (c.next() != null) return error.Usage;
-        if (try listFromServe(c, .users)) return;
-        const users = try c.db.listUsers(c.gpa);
-        defer db_mod.freeUsers(c.gpa, users);
-        for (users) |u| try control.userLine(c.out, u);
-        return;
-    }
-    const login = try c.need();
+    const name = c.next() orelse return listUsers(c);
+    const field: ?UserField = if (c.next()) |w| std.meta.stringToEnum(UserField, w) orelse return error.Usage else null;
     if (c.next() != null) return error.Usage;
-    try reaches(c, .users);
-    switch (sub) {
-        .list => unreachable,
-        .add => {
-            if (try c.db.findUser(c.gpa, login)) |u| {
-                c.gpa.free(u.name);
-                return error.UserExists;
-            }
-            try auth.addUser(c.db, login);
+    const existing = try c.db.findUser(c.gpa, name);
+    defer if (existing) |u| c.gpa.free(u.name);
+    const added = switch (field orelse {
+        // Show it, or add it with no password.
+        if (existing) |u| return printUserRecords(c.out, &.{u});
+        try reaches(c);
+        try auth.addUser(c.db, name);
+        noteAdded("user", name);
+        return tell(c, "user", name);
+    }) {
+        .del => {
+            if (existing == null) return error.NotFound;
+            try reaches(c);
+            try auth.deleteUser(c.db, name);
+            return tell(c, "user", name);
         },
-        .nopasswd => try auth.clearPassword(c.gpa, c.db, login),
-        .passwd => {
-            c.gpa.free((try c.db.findUser(c.gpa, login) orelse return error.NotFound).name);
+        .passwd => blk: {
+            if (existing == null) try auth.validateUserName(name);
             const pw = try readPassword(c);
             defer freeSecret(c, pw);
-            try auth.setPassword(c.gpa, c.db, login, pw);
+            try auth.validatePassword(pw);
+            try reaches(c);
+            break :blk try auth.putPassword(c.gpa, c.db, name, pw);
         },
-        .del => try auth.deleteUser(c.db, login),
-    }
+        .nopasswd => blk: {
+            try reaches(c);
+            break :blk try auth.putNoPassword(c.gpa, c.db, name);
+        },
+    };
+    if (added) noteAdded("user", name);
     // Every change, a new password included: `serve` drops the user's
     // connections that the change shuts out.
-    tell(c, "user", login);
+    tell(c, "user", name);
 }
 
-/// Prints a users-file line, or the NT hash alone, for a users file on
-/// another machine. Uses no store: `c.db` is unset.
+/// Says a name that may have been mistyped added a user or share.
+fn noteAdded(kind: []const u8, name: []const u8) void {
+    std.debug.print("zsmbd: added {s} {s}\n", .{ kind, name });
+}
+
+fn listUsers(c: *Cli) !void {
+    if (try listFromServe(c, .users)) return;
+    const users = try c.db.listUsers(c.gpa);
+    defer db_mod.freeUsers(c.gpa, users);
+    try printUserRecords(c.out, users);
+}
+
+fn listShares(c: *Cli) !void {
+    if (try listFromServe(c, .shares)) return;
+    const shares = try c.db.listShares(c.gpa);
+    defer db_mod.freeShares(c.gpa, shares);
+    try printShareRecords(c.out, shares);
+}
+
+/// Users as config-file lines, each with `passwd` or `nopasswd` for
+/// whether it has a password; a hash is never shown.
+pub fn printUserRecords(out: *Io.Writer, users: []const db_mod.User) !void {
+    for (users) |u| {
+        try out.writeAll("user ");
+        try textconf.writeField(out, u.name);
+        try out.writeAll(if (u.has_password) " passwd\n" else " nopasswd\n");
+    }
+}
+
+/// Shares as config-file lines; ephemeral ones, which aren't in the
+/// file, commented out after a note.
+pub fn printShareRecords(out: *Io.Writer, shares: []const db_mod.Share) !void {
+    for (shares) |s| if (!s.ephemeral) {
+        try textconf.writeShare(out, s);
+        try out.writeByte('\n');
+    };
+    var noted = false;
+    for (shares) |s| if (s.ephemeral) {
+        if (!noted) try out.writeAll("# ephemeral (serve --share), so not in the file:\n");
+        noted = true;
+        try out.writeAll("# ");
+        try textconf.writeShare(out, s);
+        try out.writeByte('\n');
+    };
+}
+
+/// Prints a config-file user line, or the NT hash alone, for a config
+/// file on another machine. Uses no store: `c.db` is unset.
 fn hashCmd(c: *Cli) !void {
     const name = c.next();
     if (c.next() != null) return error.Usage;
@@ -275,77 +343,65 @@ fn hashCmd(c: *Cli) !void {
     try c.out.print("{s}\n", .{std.fmt.bytesToHex(nt, .lower)});
 }
 
-/// `share`'s subcommands, parsed before anything is looked up, so an
-/// unknown one is a usage error whatever its arguments.
-const ShareVerb = enum { list, add, comment, readonly, readwrite, guest, noguest, del };
-
-/// `user`'s subcommands, likewise.
-const UserVerb = enum { list, add, passwd, nopasswd, del };
-
-fn parseVerb(comptime V: type, c: *Cli) !V {
-    return std.meta.stringToEnum(V, try c.need()) orelse error.Usage;
-}
-
+/// `share [NAME [PATH] [OPTION...]]`, or `share NAME del`.
 fn shareCmd(c: *Cli) !void {
-    const sub = try parseVerb(ShareVerb, c);
-    if (sub == .list) {
-        if (c.next() != null) return error.Usage;
-        if (try listFromServe(c, .shares)) return;
-        const shares = try c.db.listShares(c.gpa);
-        defer db_mod.freeShares(c.gpa, shares);
-        for (shares) |x| try control.shareLine(c.out, x);
-        return;
+    const name = c.next() orelse return listShares(c);
+    const rest = c.args[c.pos..];
+    c.pos = c.args.len;
+    const shares = try c.db.listShares(c.gpa);
+    defer db_mod.freeShares(c.gpa, shares);
+    const existing: ?db_mod.Share = for (shares) |s| {
+        if (db_mod.names.sameShare(s.name, name)) break s;
+    } else null;
+    if (rest.len == 1 and std.mem.eql(u8, rest[0], "del")) {
+        if (existing == null) return error.NotFound;
+        try reaches(c);
+        if (!try c.db.deleteShare(name)) return error.NotFound;
+        return tell(c, "share", name);
     }
-    const name = try c.need();
-    switch (sub) {
-        .list => unreachable,
-        .add => {
-            const path = try c.need();
-            if (c.next() != null) return error.Usage;
-            try auth.validateShareName(name);
-            try auth.validateSharePath(c.gpa, path);
-            // Adding over an existing share would quietly reset its options.
-            const shares = try c.db.listShares(c.gpa);
-            defer db_mod.freeShares(c.gpa, shares);
-            for (shares) |s| if (db_mod.names.sameShare(s.name, name)) return error.ShareExists;
-            try reaches(c, .config);
-            try c.db.putShare(.{ .name = name, .path = path });
+    // PATH comes first, and is the one field starting with `/`.
+    const path: ?[]const u8 = if (rest.len > 0 and std.mem.startsWith(u8, rest[0], "/")) rest[0] else null;
+    const words = rest[@intFromBool(path != null)..];
+    var bad: []const u8 = "";
+    const opts = textconf.shareOptions(words, &bad) catch |e| switch (e) {
+        error.UnknownOption, error.RepeatedOption => {
+            // A path that isn't absolute reads as an unknown option.
+            const why = if (std.mem.indexOfScalar(u8, bad, '/') != null) db_mod.names.describe(error.PathNotAbsolute) else textconf.describeOption(e);
+            std.debug.print("zsmbd: `{s}`: {s}\n", .{ textconf.optionWord(bad), why });
+            return error.Usage;
         },
-        .del => {
-            if (c.next() != null) return error.Usage;
-            try reaches(c, .config);
-            if (!try c.db.deleteShare(name)) return error.NotFound;
-        },
-        .comment, .readonly, .readwrite, .guest, .noguest => {
-            // Changes to one option of an existing share.
-            const comment = if (sub == .comment) try c.need() else null;
-            if (c.next() != null) return error.Usage;
-            if (comment) |t| try auth.validateComment(t);
-            const shares = try c.db.listShares(c.gpa);
-            defer db_mod.freeShares(c.gpa, shares);
-            var share = for (shares) |s| {
-                if (db_mod.names.sameShare(s.name, name)) break s;
-            } else return error.NotFound;
-            switch (sub) {
-                .comment => share.comment = comment.?,
-                .readonly => share.read_only = true,
-                .readwrite => share.read_only = false,
-                .guest => share.guest_ok = true,
-                .noguest => share.guest_ok = false,
-                .list, .add, .del => unreachable,
-            }
-            try reaches(c, .config);
-            try c.db.putShare(share);
-        },
+        else => |x| return x,
+    };
+    if (path == null and words.len == 0) {
+        // Show it.
+        const s = existing orelse return error.NotFound;
+        return printShareRecords(c.out, &.{s});
     }
+    if (path) |p| try auth.validateSharePath(c.gpa, p);
+    const share = if (existing) |s| opts.apply(.{
+        .name = s.name,
+        .path = path orelse s.path,
+        .comment = s.comment,
+        .read_only = s.read_only,
+        .guest_ok = s.guest_ok,
+        .ephemeral = s.ephemeral,
+    }) else blk: {
+        try auth.validateShareName(name);
+        break :blk opts.apply(.{ .name = name, .path = path orelse return error.NoSuchShare });
+    };
+    try reaches(c);
+    try c.db.putShare(share);
+    if (existing == null) noteAdded("share", name);
     tell(c, "share", name);
 }
 
 /// Prints the list of a running `serve` on this store, which includes its
-/// ephemeral entries, and returns true; false when none answers, and the
+/// ephemeral shares, and returns true; false when none answers, and the
 /// store's own list will do.
 fn listFromServe(c: *Cli, what: control.List) !bool {
     const path = c.control orelse return false;
+    // What the file's own list, printed instead, lacks.
+    const missing = if (what == .shares) "; its ephemeral shares aren't shown" else "";
     var buf: [control.reply_max]u8 = undefined;
     switch (try control.fetchList(c.io, c.gpa, path, what, &buf)) {
         .lines => |l| {
@@ -356,18 +412,18 @@ fn listFromServe(c: *Cli, what: control.List) !bool {
                 .activity, .sources => unreachable,
             };
             if (printed) return true;
-            std.debug.print("zsmbd: warning: the running serve sent a list that can't be read; its ephemeral entries aren't shown\n", .{});
+            std.debug.print("zsmbd: warning: the running serve sent a list that can't be read{s}\n", .{missing});
         },
         .no_server => return false,
-        .denied => std.debug.print("zsmbd: warning: a running serve couldn't be asked (permission denied on {s}); its ephemeral entries aren't shown\n", .{path}),
-        .refused => |why| std.debug.print("zsmbd: warning: the running serve couldn't list its {t}: {s}; its ephemeral entries aren't shown\n", .{ what, why }),
-        .failed => |why| std.debug.print("zsmbd: warning: a running serve couldn't be asked ({s}); its ephemeral entries aren't shown\n", .{why}),
+        .denied => std.debug.print("zsmbd: warning: a running serve couldn't be asked (permission denied on {s}){s}\n", .{ path, missing }),
+        .refused => |why| std.debug.print("zsmbd: warning: the running serve couldn't list its {t}: {s}{s}\n", .{ what, why, missing }),
+        .failed => |why| std.debug.print("zsmbd: warning: a running serve couldn't be asked ({s}){s}\n", .{ why, missing }),
     }
     return false;
 }
 
-/// Prints `serve`'s `list shares` reply `lines` as `share list` prints the
-/// store's, each field escaped, since whoever answers on the socket chose
+/// Prints `serve`'s `list shares` reply `lines` as `zsmbd share` prints
+/// the store's, each field escaped, since whoever answers on the socket chose
 /// them; false, printing nothing, when a line isn't one.
 pub fn printShares(gpa: Allocator, out: *Io.Writer, lines: []const u8) !bool {
     var arena: std.heap.ArenaAllocator = .init(gpa);
@@ -383,7 +439,7 @@ pub fn printShares(gpa: Allocator, out: *Io.Writer, lines: []const u8) !bool {
         s.comment = try db_mod.names.escapeAlloc(a, s.comment);
         try shares.append(a, s);
     }
-    for (shares.items) |s| try control.shareLine(out, s);
+    try printShareRecords(out, shares.items);
     return true;
 }
 
@@ -400,19 +456,19 @@ pub fn printUsers(gpa: Allocator, out: *Io.Writer, lines: []const u8) !bool {
         u.name = try db_mod.names.escapeAlloc(a, u.name);
         try users.append(a, u);
     }
-    for (users.items) |u| try control.userLine(out, u);
+    try printUserRecords(out, users.items);
     return true;
 }
 
-test "serve's lists print as the store's, escaped, or not at all" {
+test "serve's lists print as config-file lines, escaped, or not at all" {
     const gpa = std.testing.allocator;
     var buf: [256]u8 = undefined;
     var w: Io.Writer = .fixed(&buf);
-    try std.testing.expect(try printShares(gpa, &w, "docs\t/srv/d\xc2\x9b2J\tread-only\t# team\nhome\t/srv/h\tephemeral\n"));
-    try std.testing.expectEqualStrings("docs\t/srv/d\\x9b2J\tread-only\t# team\nhome\t/srv/h\tephemeral\n", w.buffered());
+    try std.testing.expect(try printShares(gpa, &w, "docs\t/srv/d\xc2\x9b2J\tread-only\t# my team\nhome\t/srv/h\tephemeral\n"));
+    try std.testing.expectEqualStrings("share docs /srv/d\\x9b2J ro comment=\"my team\"\n# ephemeral (serve --share), so not in the file:\n# share home /srv/h\n", w.buffered());
     w = .fixed(&buf);
-    try std.testing.expect(try printUsers(gpa, &w, "hal\tpassword\nart\tno password\tephemeral\n"));
-    try std.testing.expectEqualStrings("hal\tpassword\nart\tno password\tephemeral\n", w.buffered());
+    try std.testing.expect(try printUsers(gpa, &w, "hal\tpassword\nart 2\tno password\n"));
+    try std.testing.expectEqualStrings("user hal passwd\nuser \"art 2\" nopasswd\n", w.buffered());
     // A terminal escape, or anything else that isn't a list line: nothing.
     w = .fixed(&buf);
     try std.testing.expect(!try printUsers(gpa, &w, "hal\tpassword\n\x1b]52;c;b3duZWQ=\x07\tpassword\n"));
@@ -420,28 +476,28 @@ test "serve's lists print as the store's, escaped, or not at all" {
     try std.testing.expectEqualStrings("", w.buffered());
 }
 
-/// Refuses (exit 1) a change to `part` that a running `serve` on this
-/// socket wouldn't see: it reads that part from another file, stdin, or
-/// memory, while this command writes its own file. Without a `serve`, the
-/// change goes to the file, for the next one to read.
-fn reaches(c: *Cli, part: db_mod.Part) !void {
+/// Refuses (exit 1) a change that a running `serve` on this socket
+/// wouldn't see: it reads another file, stdin, or memory, while this
+/// command writes its own file. Without a `serve`, the change goes to the
+/// file, for the next one to read.
+fn reaches(c: *Cli) !void {
     const path = c.control orelse return;
-    const mine = try c.db.source(c.gpa, part);
+    const mine = try c.db.source(c.gpa);
     defer db_mod.freeSource(c.gpa, mine);
     var buf: [std.fs.max_path_bytes]u8 = undefined;
-    switch (try control.reach(c.io, c.gpa, path, part, mine, &buf)) {
+    switch (try control.reach(c.io, c.gpa, path, mine, &buf)) {
         .same, .no_server, .denied => {},
         .elsewhere => |theirs| {
             var msg: [2 * std.fs.max_path_bytes + 256]u8 = undefined;
-            std.debug.print("zsmbd: {s}\n", .{control.elsewhereMessage(&msg, part, theirs, mine)});
+            std.debug.print("zsmbd: {s}\n", .{control.elsewhereMessage(&msg, theirs, mine)});
             return error.Reported;
         },
         .refused => |why| {
-            std.debug.print("zsmbd: nothing was changed: the running serve couldn't say which files it reads: {s}; --socket none skips asking\n", .{why});
+            std.debug.print("zsmbd: nothing was changed: the running serve couldn't say which file it reads: {s}; --socket none skips asking\n", .{why});
             return error.Reported;
         },
         .failed => |why| {
-            std.debug.print("zsmbd: nothing was changed: the running serve couldn't be asked which files it reads ({s}); --socket none skips asking\n", .{why});
+            std.debug.print("zsmbd: nothing was changed: the running serve couldn't be asked which file it reads ({s}); --socket none skips asking\n", .{why});
             return error.Reported;
         },
     }
@@ -482,18 +538,6 @@ fn webCmd(c: *Cli) !void {
     std.debug.print("\n  Web console: sign in at {s}\n\n", .{admin.signInLink(&link) orelse "?"});
     try shutdown.install();
     shutdown.wait(c.io);
-}
-
-fn getCmd(c: *Cli) !void {
-    const only = c.next();
-    if (c.next() != null) return error.Usage;
-    if (only) |k| _ = auth.findSetting(k) orelse return error.InvalidSetting;
-    for (auth.settings) |s| {
-        if (only) |k| if (!std.mem.eql(u8, k, s.key)) continue;
-        const v = try c.db.getSetting(c.gpa, s.key);
-        defer if (v) |x| c.gpa.free(x);
-        try c.out.print("{s} = {s}\n", .{ s.key, v orelse if (s.default.len > 0) s.default else "(automatic)" });
-    }
 }
 
 /// Only root can listen on 445, so everyone else gets a high port.
@@ -546,19 +590,36 @@ test "listen addresses default their host" {
     try t.expectError(error.Usage, parseAddr("[::1:8445", "0.0.0.0"));
 }
 
-test "an unknown share or user verb is a usage error before any lookup" {
+test "unknown fields and extra arguments are usage errors" {
     const testing = std.testing;
     var db = try Db.memory(testing.allocator, testing.io);
     defer db.close();
     var buf: [256]u8 = undefined;
     var w: Io.Writer = .fixed(&buf);
-    var s: Cli = .{ .gpa = testing.allocator, .io = testing.io, .db = &db, .out = &w, .args = &.{ "bogus", "nosuch" } };
-    try testing.expectError(error.Usage, shareCmd(&s));
-    var u: Cli = .{ .gpa = testing.allocator, .io = testing.io, .db = &db, .out = &w, .args = &.{ "bogus", "nosuch" } };
-    try testing.expectError(error.Usage, userCmd(&u));
-    // A known verb on a missing share is still "not found".
-    var r: Cli = .{ .gpa = testing.allocator, .io = testing.io, .db = &db, .out = &w, .args = &.{ "readonly", "nosuch" } };
-    try testing.expectError(error.NotFound, shareCmd(&r));
+    // Each command's function, not `run`: a test that reaches `serve`
+    // pulls libsmbd's tests, fuzz targets included, into this binary too.
+    const Cmd = *const fn (*Cli) anyerror!void;
+    for ([_]struct { Cmd, []const [:0]const u8 }{
+        .{ userCmd, &.{ "add", "hal" } },
+        .{ shareCmd, &.{ "readonly", "docs" } },
+        .{ userCmd, &.{ "hal", "bogus" } },
+        .{ userCmd, &.{ "hal", "passwd", "extra" } },
+        .{ shareCmd, &.{ "docs", "/tmp", "readonly" } },
+        .{ shareCmd, &.{ "docs", "/tmp", "ro", "rw" } },
+        .{ shareCmd, &.{ "docs", "tmp" } },
+        .{ shareCmd, &.{ "docs", "del", "x" } },
+        .{ setCmd, &.{ "workgroup", "HOME", "extra" } },
+    }) |t| {
+        var c: Cli = .{ .gpa = testing.allocator, .io = testing.io, .db = &db, .out = &w, .args = t[1] };
+        try testing.expectError(error.Usage, t[0](&c));
+    }
+    // Nothing was made or set.
+    const users = try db.listUsers(testing.allocator);
+    defer db_mod.freeUsers(testing.allocator, users);
+    const shares = try db.listShares(testing.allocator);
+    defer db_mod.freeShares(testing.allocator, shares);
+    try testing.expect(users.len == 0 and shares.len == 0);
+    try testing.expectEqual(null, try db.getSetting(testing.allocator, "workgroup"));
 }
 
 test "the password prompt restores echo on every signal that ends it" {
@@ -584,7 +645,7 @@ test "usage for one command" {
     var w: Io.Writer = .fixed(&buf);
     try printUsage(&w, .hash);
     const s = w.buffered();
-    try std.testing.expect(std.mem.indexOf(u8, s, "a users-file line") != null);
+    try std.testing.expect(std.mem.indexOf(u8, s, "a config-file user line") != null);
     try std.testing.expect(std.mem.indexOf(u8, s, "hash [LOGIN]") != null);
     try std.testing.expect(std.mem.indexOf(u8, s, "share") == null);
     try std.testing.expect(Command.parse("share") == .share and Command.parse("shares") == null);
@@ -599,49 +660,83 @@ test "usage for one command" {
     try std.testing.expect(std.mem.indexOf(u8, uw.buffered(), "--user NAME") == null);
 }
 
-test "extra arguments are usage errors" {
+test "set lists, shows, and sets, as config-file lines" {
     const testing = std.testing;
     var db = try Db.memory(testing.allocator, testing.io);
     defer db.close();
-    var buf: [256]u8 = undefined;
+    var buf: [512]u8 = undefined;
     var w: Io.Writer = .fixed(&buf);
-    // Each command's function, not `run`: a test that reaches `serve`
-    // pulls libsmbd's tests, fuzz targets included, into this binary too.
-    const Cmd = *const fn (*Cli) anyerror!void;
-    for ([_]struct { Cmd, []const [:0]const u8 }{
-        .{ setCmd, &.{ "workgroup", "HOME", "extra" } },
-        .{ userCmd, &.{ "list", "extra" } },
-        .{ shareCmd, &.{ "list", "x" } },
-        .{ getCmd, &.{ "workgroup", "x" } },
-    }) |t| {
-        var c: Cli = .{ .gpa = testing.allocator, .io = testing.io, .db = &db, .out = &w, .args = t[1] };
-        try testing.expectError(error.Usage, t[0](&c));
-    }
-    // Nothing was set.
-    try testing.expectEqual(null, try db.getSetting(testing.allocator, "workgroup"));
+    var c: Cli = .{ .gpa = testing.allocator, .io = testing.io, .db = &db, .out = &w, .args = &.{ "workgroup", "MY GROUP" } };
+    try setCmd(&c);
+    c = .{ .gpa = testing.allocator, .io = testing.io, .db = &db, .out = &w, .args = &.{"workgroup"} };
+    try setCmd(&c);
+    try testing.expectEqualStrings("set workgroup \"MY GROUP\"\n", w.buffered());
+    w = .fixed(&buf);
+    c = .{ .gpa = testing.allocator, .io = testing.io, .db = &db, .out = &w, .args = &.{} };
+    try setCmd(&c);
+    // All four, defaults included (the server name is the host's).
+    try testing.expectStringStartsWith(w.buffered(), "set server_name ");
+    try testing.expect(std.mem.endsWith(u8, w.buffered(), "set workgroup \"MY GROUP\"\nset signing_required yes\nset encrypt no\n"));
+    c = .{ .gpa = testing.allocator, .io = testing.io, .db = &db, .out = &w, .args = &.{"bogus"} };
+    try testing.expectError(error.InvalidSetting, setCmd(&c));
 }
 
-test "share add refuses an existing share" {
+test "share adds with a path, changes only what's given, shows, and deletes" {
     const testing = std.testing;
     var db = try Db.memory(testing.allocator, testing.io);
     defer db.close();
     var buf: [256]u8 = undefined;
     var w: Io.Writer = .fixed(&buf);
-    // `shareCmd`, not `run` (see "extra arguments are usage errors").
+    // `shareCmd`, not `run` (see "unknown fields ... are usage errors").
     const run_ = struct {
         fn f(d: *Db, out: *Io.Writer, args: []const [:0]const u8) !void {
-            var c: Cli = .{ .gpa = testing.allocator, .io = testing.io, .db = d, .out = out, .args = args[1..] };
+            var c: Cli = .{ .gpa = testing.allocator, .io = testing.io, .db = d, .out = out, .args = args };
             return shareCmd(&c);
         }
     }.f;
-    try run_(&db, &w, &.{ "share", "add", "docs", "/tmp" });
-    try run_(&db, &w, &.{ "share", "readonly", "docs" });
-    try testing.expectError(error.ShareExists, run_(&db, &w, &.{ "share", "add", "DOCS", "/" }));
-    const shares = try db.listShares(testing.allocator);
-    defer db_mod.freeShares(testing.allocator, shares);
-    try testing.expectEqual(@as(usize, 1), shares.len);
-    try testing.expectEqualStrings("/tmp", shares[0].path);
-    try testing.expect(shares[0].read_only);
+    // Without a path, a missing share can't be added.
+    try testing.expectError(error.NoSuchShare, run_(&db, &w, &.{ "docs", "ro" }));
+    try testing.expectError(error.NotFound, run_(&db, &w, &.{"docs"}));
+    try run_(&db, &w, &.{ "docs", "/tmp", "ro", "comment=Team files" });
+    try run_(&db, &w, &.{ "DOCS", "guest" });
+    // A new path keeps the rest, and the stored spelling.
+    try run_(&db, &w, &.{ "Docs", "/" });
+    try run_(&db, &w, &.{"docs"});
+    try testing.expectEqualStrings("share docs / ro guest comment=\"Team files\"\n", w.buffered());
+    try run_(&db, &w, &.{ "docs", "rw", "noguest", "comment=" });
+    w = .fixed(&buf);
+    try run_(&db, &w, &.{"docs"});
+    try testing.expectEqualStrings("share docs /\n", w.buffered());
+    try run_(&db, &w, &.{ "docs", "del" });
+    try testing.expectError(error.NotFound, run_(&db, &w, &.{ "docs", "del" }));
+}
+
+test "user adds, shows, clears a password, and deletes" {
+    const testing = std.testing;
+    var db = try Db.memory(testing.allocator, testing.io);
+    defer db.close();
+    var buf: [256]u8 = undefined;
+    var w: Io.Writer = .fixed(&buf);
+    const run_ = struct {
+        fn f(d: *Db, out: *Io.Writer, args: []const [:0]const u8) !void {
+            var c: Cli = .{ .gpa = testing.allocator, .io = testing.io, .db = d, .out = out, .args = args };
+            return userCmd(&c);
+        }
+    }.f;
+    try run_(&db, &w, &.{"hal"});
+    try db.putUser("hal", .{ .set = @splat(1) });
+    try run_(&db, &w, &.{"HAL"});
+    try testing.expectEqualStrings("user hal passwd\n", w.buffered());
+    try run_(&db, &w, &.{ "hal", "nopasswd" });
+    // A missing user is added without a password.
+    try run_(&db, &w, &.{ "art", "nopasswd" });
+    w = .fixed(&buf);
+    var c: Cli = .{ .gpa = testing.allocator, .io = testing.io, .db = &db, .out = &w, .args = &.{} };
+    try userCmd(&c);
+    try testing.expectEqualStrings("user art nopasswd\nuser hal nopasswd\n", w.buffered());
+    try run_(&db, &w, &.{ "hal", "del" });
+    try testing.expectError(error.NotFound, run_(&db, &w, &.{ "hal", "del" }));
+    try testing.expectError(error.InvalidUserName, run_(&db, &w, &.{"a/b"}));
 }
 
 test "a change a running serve wouldn't read is refused; one it reads goes through" {
@@ -653,17 +748,17 @@ test "a change a running serve wouldn't read is refused; one it reads goes throu
     var dbuf: [std.fs.max_path_bytes]u8 = undefined;
     const dir = dbuf[0..try tmp.dir.realPath(io, &dbuf)];
     var ubuf: [std.fs.max_path_bytes]u8 = undefined;
-    const users = try std.fmt.bufPrint(&ubuf, "{s}/users", .{dir});
+    const conf = try std.fmt.bufPrint(&ubuf, "{s}/zsmbd.conf", .{dir});
     var sbuf: [std.fs.max_path_bytes]u8 = undefined;
-    const sock = try std.fmt.bufPrint(&sbuf, "{s}/users.sock", .{dir});
+    const sock = try std.fmt.bufPrint(&sbuf, "{s}/zsmbd.conf.sock", .{dir});
     if (sock.len > control.max_path) return error.SkipZigTest;
-    // The users file, named the long way round, as a CLI given `./users`
-    // in another directory would.
+    // The config file, named the long way round, as a CLI given
+    // `./zsmbd.conf` in another directory would.
     var rbuf: [std.fs.max_path_bytes]u8 = undefined;
-    var db = try Db.openAt(gpa, io, .{ .users = .{ .file = try std.fmt.bufPrint(&rbuf, "{s}/./users", .{dir}) } });
+    var db = try Db.openAt(gpa, io, .{ .file = try std.fmt.bufPrint(&rbuf, "{s}/./zsmbd.conf", .{dir}) });
     defer db.close();
 
-    // A stand-in serve reading users from `Serve.users`.
+    // A stand-in serve reading its store from `Serve.from`.
     const Serve = struct {
         var from: db_mod.Source = .stdin;
         fn n(_: ?*anyopaque, _: []const u8) anyerror!usize {
@@ -684,8 +779,7 @@ test "a change a running serve wouldn't read is refused; one it reads goes throu
         fn activity(_: ?*anyopaque, g: Allocator) anyerror![]u8 {
             return g.dupe(u8, "{}\n");
         }
-        fn source(_: ?*anyopaque, g: Allocator, part: db_mod.Part) anyerror!db_mod.Source {
-            if (part == .config) return .memory;
+        fn source(_: ?*anyopaque, g: Allocator) anyerror!db_mod.Source {
             return if (from == .file) .{ .file = try g.dupe(u8, from.file) } else from;
         }
     };
@@ -694,11 +788,11 @@ test "a change a running serve wouldn't read is refused; one it reads goes throu
 
     var buf: [256]u8 = undefined;
     var w: Io.Writer = .fixed(&buf);
-    var c: Cli = .{ .gpa = gpa, .io = io, .db = &db, .out = &w, .args = &.{ "add", "hal" }, .control = sock };
+    var c: Cli = .{ .gpa = gpa, .io = io, .db = &db, .out = &w, .args = &.{"hal"}, .control = sock };
     try testing.expectError(error.Reported, userCmd(&c));
     try testing.expectEqual(null, try db.findUser(gpa, "hal"));
 
-    Serve.from = .{ .file = users };
+    Serve.from = .{ .file = conf };
     c.pos = 0;
     try userCmd(&c);
     const hal = (try db.findUser(gpa, "hal")).?;

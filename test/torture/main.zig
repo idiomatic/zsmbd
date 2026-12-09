@@ -181,16 +181,17 @@ const Fixture = struct {
         // Port 0: the server picks a free one and logs it, so a server
         // already on some port can't be mistaken for this one.
         const listen = "127.0.0.1:0";
-        const share_arg = try std.fmt.allocPrint(gpa, "data:{s}", .{share_dir});
+        // A config file's share line without its `share`.
+        const share_arg = try std.fmt.allocPrint(gpa, "data \"{s}\"", .{share_dir});
         defer gpa.free(share_arg);
-        const share2_arg = try std.fmt.allocPrint(gpa, "data2:{s}", .{share2_dir});
+        const share2_arg = try std.fmt.allocPrint(gpa, "data2 \"{s}\"", .{share2_dir});
         defer gpa.free(share2_arg);
-        // The user goes in on stdin, as a users-file line, never in argv.
+        // The user goes in on stdin, as a config-file line, never in argv.
         const nt = std.fmt.bytesToHex(try crypto.ntHash(gpa, password), .lower);
         var line_buf: [64]u8 = undefined;
-        const line = try std.fmt.bufPrint(&line_buf, "hal:{s}\n", .{&nt});
+        const line = try std.fmt.bufPrint(&line_buf, "user hal {s}\n", .{&nt});
         var child = try std.process.spawn(io, .{
-            .argv = &.{ exe, "--users", "-", "serve", "--smb", listen, "--share", share_arg, "--share", share2_arg },
+            .argv = &.{ exe, "--config", "-", "serve", "--smb", listen, "--share", share_arg, "--share", share2_arg },
             .stdin = .pipe,
             .stdout = .ignore,
             .stderr = .{ .file = log_file },

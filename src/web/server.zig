@@ -1,8 +1,8 @@
 //! The admin web console, `zsmbd web`: a single-page UI plus a small JSON
 //! API for shares, users, settings, and live activity. It runs in a process
-//! of its own and works as the CLI does: it edits the configuration and
-//! users files, then tells a running `serve` through its control socket,
-//! which also gives it `serve`'s shares, users, and activity.
+//! of its own and works as the CLI does: it edits the config file, then
+//! tells a running `serve` through its control socket, which also gives it
+//! `serve`'s shares, users, and activity.
 //!
 //! Security model: each start of the console makes a random sign-in token,
 //! which `zsmbd web` prints in a sign-in link, as Jupyter does. The page
@@ -481,7 +481,7 @@ pub const Admin = struct {
         /// Its lines, in the arena.
         lines: []u8,
         /// No `serve` answers (or this user may not ask it, as `reaches`
-        /// treats that): the files are all there is.
+        /// treats that): the file is all there is.
         none,
         /// A `serve` runs but couldn't be asked, or couldn't list them,
         /// with why, a clause (in the arena).
@@ -510,9 +510,9 @@ pub const Admin = struct {
         };
     }
 
-    /// A list from the running `serve`, or from the files when none runs;
+    /// A list from the running `serve`, or from the file when none runs;
     /// `unavailable` (why) when one runs but couldn't be asked, so nobody
-    /// takes the files' list, which lacks its ephemeral entries, for it.
+    /// takes the file's list, which lacks its ephemeral shares, for it.
     fn Listed(comptime T: type) type {
         return union(enum) { listed: []T, unavailable: []const u8 };
     }
@@ -531,8 +531,7 @@ pub const Admin = struct {
         return .{ .listed = out.items };
     }
 
-    /// The running `serve`'s users, ephemeral ones included; else the
-    /// users file's.
+    /// The running `serve`'s users; else the config file's.
     fn users(a: *Admin, arena: Allocator) !Listed(db_mod.User) {
         const lines = switch (try a.fromServe(arena, .users)) {
             .lines => |l| l,
@@ -562,36 +561,21 @@ pub const Admin = struct {
         return true;
     }
 
-    /// As `shareChangeable`, for user `name`.
-    fn userChangeable(a: *Admin, req: *http.Server.Request, arena: Allocator, name: []const u8) !bool {
-        switch (try a.users(arena)) {
-            .listed => |list| for (list) |x| if (x.ephemeral and std.ascii.eqlIgnoreCase(x.name, name)) {
-                try a.respondStoreError(req, error.Ephemeral);
-                return false;
-            },
-            .unavailable => |why| {
-                try respondUnchanged(req, arena, why);
-                return false;
-            },
-        }
-        return true;
-    }
-
-    /// Whether a change to `part` reaches the running `serve` (or none
-    /// runs); if not, answers 409 (it reads that part elsewhere) or 502
-    /// (it couldn't be asked) and returns false, before anything changes.
-    fn reaches(a: *Admin, req: *http.Server.Request, arena: Allocator, part: db_mod.Part) !bool {
+    /// Whether a change reaches the running `serve` (or none runs); if
+    /// not, answers 409 (it reads another file) or 502 (it couldn't be
+    /// asked) and returns false, before anything changes.
+    fn reaches(a: *Admin, req: *http.Server.Request, arena: Allocator) !bool {
         const path = a.control orelse return true;
-        const mine = try a.db.source(arena, part);
+        const mine = try a.db.source(arena);
         var buf: [std.fs.max_path_bytes]u8 = undefined;
-        switch (try control.reach(a.io, arena, path, part, mine, &buf)) {
+        switch (try control.reach(a.io, arena, path, mine, &buf)) {
             .same, .no_server, .denied => return true,
             .elsewhere => |theirs| {
                 var msg: [2 * std.fs.max_path_bytes + 256]u8 = undefined;
-                try respondError(req, .conflict, control.elsewhereMessage(&msg, part, theirs, mine));
+                try respondError(req, .conflict, control.elsewhereMessage(&msg, theirs, mine));
             },
-            .refused => |why| try respondError(req, .bad_gateway, try std.fmt.allocPrint(arena, "nothing was changed: the running serve couldn't say which files it reads: {s}", .{why})),
-            .failed => |why| try respondError(req, .bad_gateway, try std.fmt.allocPrint(arena, "nothing was changed: the running serve couldn't be asked which files it reads ({s})", .{why})),
+            .refused => |why| try respondError(req, .bad_gateway, try std.fmt.allocPrint(arena, "nothing was changed: the running serve couldn't say which file it reads: {s}", .{why})),
+            .failed => |why| try respondError(req, .bad_gateway, try std.fmt.allocPrint(arena, "nothing was changed: the running serve couldn't be asked which file it reads ({s})", .{why})),
         }
         return false;
     }
@@ -601,7 +585,7 @@ pub const Admin = struct {
         switch (e) {
             error.BadReply => return respondError(req, .bad_gateway, "the running serve sent a list the console can't read"),
             error.OutOfMemory => return respondError(req, .internal_server_error, "the console ran out of memory"),
-            error.Store, error.Ephemeral, error.NoUserStore, error.NameTaken, error.NotFound => return a.respondStoreError(req, e),
+            error.Store, error.Ephemeral, error.NameTaken, error.NotFound => return a.respondStoreError(req, e),
             else => {
                 std.log.warn("admin request failed: {s}", .{@errorName(e)});
                 return respondError(req, .internal_server_error, @errorName(e));
@@ -616,7 +600,7 @@ pub const Admin = struct {
     fn respondStoreError(a: *Admin, req: *http.Server.Request, e: anyerror) !void {
         if (e == error.OutOfMemory) return e;
         const status: http.Status = switch (e) {
-            error.Ephemeral, error.NoUserStore => .conflict,
+            error.Ephemeral => .conflict,
             error.NotFound => .not_found,
             error.Store => .internal_server_error,
             else => .bad_request,
@@ -676,7 +660,7 @@ pub const Admin = struct {
         auth.validateSharePath(arena, in.path) catch |e| return respondError(req, .bad_request, auth.describe(e));
         auth.validateComment(in.comment) catch |e| return respondError(req, .bad_request, auth.describe(e));
         if (!try a.shareChangeable(req, arena, in.name)) return;
-        if (!try a.reaches(req, arena, .config)) return;
+        if (!try a.reaches(req, arena)) return;
         a.db.putShare(.{ .name = in.name, .path = in.path, .comment = in.comment, .read_only = in.read_only, .guest_ok = in.guest_ok }) catch |e|
             return a.respondStoreError(req, e);
         // Tightening revokes access clients already have, so they reconnect
@@ -687,7 +671,7 @@ pub const Admin = struct {
     fn deleteShare(a: *Admin, req: *http.Server.Request, arena: Allocator, query: []const u8) !void {
         const name = try queryParam(arena, query, "name") orelse return respondError(req, .bad_request, "missing name");
         if (!try a.shareChangeable(req, arena, name)) return;
-        if (!try a.reaches(req, arena, .config)) return;
+        if (!try a.reaches(req, arena)) return;
         if (!(a.db.deleteShare(name) catch |e| return a.respondStoreError(req, e))) return respondError(req, .not_found, "no such share");
         return respondTold(req, arena, try a.tell(arena, "share {s}", .{name}));
     }
@@ -712,10 +696,9 @@ pub const Admin = struct {
         // Everything that can be refused is, before the one write, so a
         // refused request changes nothing.
         if (pw) |p| auth.validatePassword(p) catch |e| return respondError(req, .bad_request, auth.describe(e));
-        if (!try a.userChangeable(req, arena, in.name)) return;
         const existing = a.db.findUser(arena, in.name) catch |e| return a.respondStoreError(req, e);
         if (existing == null) auth.validateUserName(in.name) catch |e| return respondError(req, .bad_request, auth.describe(e));
-        if (!try a.reaches(req, arena, .users)) return;
+        if (!try a.reaches(req, arena)) return;
         var change: db_mod.Change([16]u8) = if (in.no_password) .clear else if (pw) |p| .{ .set = try crypto.ntHash(a.gpa, p) } else .keep;
         // The hash is password-equivalent.
         defer if (change == .set) std.crypto.secureZero(u8, &change.set);
@@ -730,8 +713,7 @@ pub const Admin = struct {
 
     fn deleteUser(a: *Admin, req: *http.Server.Request, arena: Allocator, query: []const u8) !void {
         const name = try queryParam(arena, query, "name") orelse return respondError(req, .bad_request, "missing name");
-        if (!try a.userChangeable(req, arena, name)) return;
-        if (!try a.reaches(req, arena, .users)) return;
+        if (!try a.reaches(req, arena)) return;
         auth.deleteUser(a.db, name) catch |e| switch (e) {
             error.NotFound => return respondError(req, .not_found, "no such user"),
             else => return a.respondStoreError(req, e),
@@ -767,7 +749,7 @@ pub const Admin = struct {
                 return respondError(req, .bad_request, try std.fmt.allocPrint(arena, "{s}: {s}", .{ e.key_ptr.*, auth.describe(err) }));
             try values.append(arena, .{ .key = e.key_ptr.*, .value = v });
         }
-        if (!try a.reaches(req, arena, .config)) return;
+        if (!try a.reaches(req, arena)) return;
         a.db.setSettings(values.items) catch |e| return a.respondStoreError(req, e);
         return respondTold(req, arena, try a.tell(arena, "settings", .{}));
     }
@@ -1136,7 +1118,7 @@ fn readBody(r: *Io.Reader, head: []const u8) ![]const u8 {
     return r.take(len);
 }
 
-/// A console on files in a temporary directory, beside a stand-in `serve`
+/// A console on a file in a temporary directory, beside a stand-in `serve`
 /// on a real control socket, with one kept-alive connection to send
 /// requests on.
 const TestConsole = struct {
@@ -1160,7 +1142,7 @@ const TestConsole = struct {
     /// edit gave a tab.
     const Serve = struct {
         db: *Db,
-        /// It reads the console's own files.
+        /// It reads the console's own file.
         same_files: bool = false,
         /// Its lists of shares, users, and activity fail, as when it
         /// couldn't answer in time; `list sources` still answers.
@@ -1206,13 +1188,10 @@ const TestConsole = struct {
             if (from(ctx).lists_fail) return error.Unavailable;
             return gpa.dupe(u8, "{}\n");
         }
-        fn source(ctx: ?*anyopaque, gpa: Allocator, part: db_mod.Part) anyerror!db_mod.Source {
+        fn source(ctx: ?*anyopaque, gpa: Allocator) anyerror!db_mod.Source {
             const sv = from(ctx);
-            if (sv.same_files) return sv.db.source(gpa, part);
-            return switch (part) {
-                .config => .{ .file = try gpa.dupe(u8, "/etc/zsmbd.conf") },
-                .users => .stdin,
-            };
+            if (sv.same_files) return sv.db.source(gpa);
+            return .{ .file = try gpa.dupe(u8, "/etc/zsmbd.conf") };
         }
         fn hooks(sv: *Serve) control.Hooks {
             return .{ .ctx = sv, .share = share, .user = user, .settings = settings, .kick = kick, .users = users, .shares = shares, .activity = activity, .source = source };
@@ -1227,11 +1206,7 @@ const TestConsole = struct {
         var dbuf: [std.fs.max_path_bytes]u8 = undefined;
         const dir = dbuf[0..try t.tmp.dir.realPath(io, &dbuf)];
         var cbuf: [std.fs.max_path_bytes]u8 = undefined;
-        var ubuf: [std.fs.max_path_bytes]u8 = undefined;
-        t.db = try Db.openAt(gpa, io, .{
-            .config = try std.fmt.bufPrint(&cbuf, "{s}/c.conf", .{dir}),
-            .users = .{ .file = try std.fmt.bufPrint(&ubuf, "{s}/users", .{dir}) },
-        });
+        t.db = try Db.openAt(gpa, io, .{ .file = try std.fmt.bufPrint(&cbuf, "{s}/c.conf", .{dir}) });
         errdefer t.db.close();
         const sock = try std.fmt.bufPrint(&t.sock_buf, "{s}/c.sock", .{dir});
         if (sock.len > control.max_path) return error.SkipZigTest;
@@ -1286,13 +1261,13 @@ test "the console refuses a change that wouldn't reach serve, and answers every 
     try t.init();
     defer t.deinit();
 
-    // serve takes its users from stdin: a user written to the console's
-    // file would never sign in.
+    // serve reads another file: a user written to the console's would
+    // never sign in.
     const add = try t.request("PUT", "/api/users", "{\"name\":\"hal\"}");
     try std.testing.expectEqualStrings("HTTP/1.1 409", &add.status);
-    try std.testing.expect(std.mem.indexOf(u8, add.body, "from stdin (--users -)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, add.body, "from /etc/zsmbd.conf, not ") != null);
     try std.testing.expectEqual(null, try t.db.findUser(std.testing.allocator, "hal"));
-    // Its settings come from another file.
+    // Nor its settings.
     const set = try t.request("PUT", "/api/settings", "{\"workgroup\":\"HOME\"}");
     try std.testing.expectEqualStrings("HTTP/1.1 409", &set.status);
     try std.testing.expect(std.mem.indexOf(u8, set.body, "from /etc/zsmbd.conf, not ") != null);
@@ -1305,12 +1280,13 @@ test "the console refuses a change that wouldn't reach serve, and answers every 
 
     // Without a serve, a file with errors is a 500 naming its line.
     t.admin.control = null;
-    try t.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "c.conf", .data = "workgroup = HOME\nbogus\n" });
+    try t.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "c.conf", .data = "set workgroup HOME\nbogus\n" });
     const broken = try t.request("PUT", "/api/settings", "{\"workgroup\":\"PERIHELION\"}");
     try std.testing.expectEqualStrings("HTTP/1.1 500", &broken.status);
-    try std.testing.expect(std.mem.indexOf(u8, broken.body, "c.conf:2: expected `key = value`") != null);
+    try std.testing.expect(std.mem.indexOf(u8, broken.body, "c.conf:2: expected a set, user, or share line") != null);
     try std.testing.expect(std.mem.indexOf(u8, broken.body, "see above") == null);
-    // And with no serve to ask, changes go to the files.
+    // And, once it's fixed, with no serve to ask, changes go to the file.
+    try t.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "c.conf", .data = "set workgroup HOME\n" });
     const ok = try t.request("PUT", "/api/users", "{\"name\":\"hal\"}");
     try std.testing.expectEqualStrings("HTTP/1.1 200", &ok.status);
 }
@@ -1322,8 +1298,8 @@ test "the console refuses changes when serve can't be asked for its lists" {
     var t: TestConsole = undefined;
     try t.init();
     defer t.deinit();
-    // A serve reading the console's own files, whose lists fail: it could
-    // have ephemeral entries of any name.
+    // A serve reading the console's own file, whose lists fail: it could
+    // have ephemeral shares of any name.
     t.serve.same_files = true;
     t.serve.lists_fail = true;
     const gpa = std.testing.allocator;
@@ -1336,12 +1312,14 @@ test "the console refuses changes when serve can't be asked for its lists" {
     const stored = try t.db.listShares(gpa);
     defer db_mod.freeShares(gpa, stored);
     try std.testing.expectEqual(@as(usize, 0), stored.len);
-    const user = try t.request("PUT", "/api/users", "{\"name\":\"hal\",\"password\":\"perihelion\"}");
-    try std.testing.expectEqualStrings("HTTP/1.1 502", &user.status);
-    try std.testing.expectEqual(null, try t.db.findUser(gpa, "hal"));
-    try std.testing.expectEqualStrings("HTTP/1.1 502", &(try t.request("DELETE", "/api/users?name=hal", "")).status);
     try std.testing.expectEqualStrings("HTTP/1.1 502", &(try t.request("DELETE", "/api/shares?name=docs", "")).status);
-    // Nor are the files' lists passed off as serve's.
+    // Users are never ephemeral, so their changes need only its source.
+    const user = try t.request("PUT", "/api/users", "{\"name\":\"hal\",\"password\":\"perihelion\"}");
+    try std.testing.expectEqualStrings("HTTP/1.1 200", &user.status);
+    const hal = (try t.db.findUser(gpa, "hal")).?;
+    gpa.free(hal.name);
+    try std.testing.expectEqualStrings("HTTP/1.1 200", &(try t.request("DELETE", "/api/users?name=hal", "")).status);
+    // Nor is the file's list passed off as serve's.
     try std.testing.expectEqualStrings("HTTP/1.1 502", &(try t.request("GET", "/api/shares", "")).status);
     try std.testing.expectEqualStrings("HTTP/1.1 502", &(try t.request("GET", "/api/users", "")).status);
     // And activity it can't read is unavailable, not "serve isn't running".
@@ -1423,7 +1401,7 @@ test "a change serve didn't apply is saved, with a warning saying so" {
     const wg = (try t.db.getSetting(std.testing.allocator, "workgroup")).?;
     defer std.testing.allocator.free(wg);
     try std.testing.expectEqualStrings("HOME", wg);
-    // A serve that has gone: no warning, the next one reads the files.
+    // A serve that has gone: no warning, the next one reads the file.
     t.admin.control = null;
     try std.testing.expectEqualStrings("{\"ok\":true,\"disconnected\":0}", (try t.request("PUT", "/api/settings", "{\"encrypt\":false}")).body);
 }
