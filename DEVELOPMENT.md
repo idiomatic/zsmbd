@@ -204,6 +204,121 @@ console) or one for `serve`; its name; and whether it warns at start, as
 a root `serve` without `--user` does. libsmbd gets it through `Share` (or
 `Config`), replacing `Server.refuse_linked`'s fixed rule.
 
+### One-user mode: share access lists
+
+Each `serve` already does all file access as one OS user (`--user NAME`,
+or whoever started it), so every login with a password reaches every
+share with the same rights: a login is only another password for one
+identity. One-user mode makes that the model and gives logins meaning
+per share, with an optional list of the logins a share admits. It
+stands alone; [Unified config file](#unified-config-file) would change
+only where the list is written.
+
+* **Config:** a share's `[name]` section takes `users = hal, art`.
+  Without it, every user with a password may connect, as now, so 0.4
+  files keep working. With it, only those logins may; others get
+  `STATUS_ACCESS_DENIED` at TREE_CONNECT.
+* **Writing:** decided by the share's `read_only`, as now, for everyone
+  it admits; there is no per-login read or write. (Separate `writers`
+  and `readers` lists were weighed and declined: about twice the cost
+  for a distinction two shares of one directory can make.)
+* **Guests:** unchanged: `guest_ok` admits them whatever the list says,
+  and on a writable share they write.
+* **Names:** compared as sign-in compares them (ASCII case-insensitive,
+  `staleOnUser`); a name with no user is kept, and `serve` and
+  `share list` warn about it, as a share's missing directory is kept.
+* **Enforcement:** one check in TREE_CONNECT's share lookup
+  ([handshake.zig](src/smb/handshake.zig), `shareTarget`, which has the session), which already
+  decides `read_only`; file operations don't change.
+* **Tightening:** adding a list, or removing a login from one, drops
+  that login's connections to the share (`staleOnShare` compares each
+  tree's session login to the new list); adding a login applies when it
+  next connects.
+* **CLI:** `share users SHARE [LOGIN...]` sets the list, none clearing
+  it; `share list` shows it. Console: shown in the Shares panel,
+  editable with the [Browser UI](#browser-ui). Control socket: the
+  share list line gains a field.
+* **libsmbd:** `Share.users: []const []const u8` (empty: everyone);
+  [smbd.h](include/smbd.h)'s share struct gains a pointer and count of
+  strings, copied in. The C interface is unstable before 1.0.
+* **Kept as they are:** a root `serve` without `--user` (it warns);
+  merged identity, so files a login creates are the OS user's; no new
+  logging of which login changed what.
+* **Not in `serve --share`:** its OPTIONS are already split by colons
+  and commas; ephemeral shares admit every user.
+* **Limit (with two files):** `user del` changes only the users file,
+  so a deleted name stays in share lists, and a new user given that
+  name inherits its access (Samba behaves alike). The unified file
+  would remove it in the same write.
+* **Tests:** zsmbt (a refused login, an admitted one, a list added and
+  a login removed while connected, `read_only` with a list, guests);
+  interop (the kernel client refused, then dropped on removal); store
+  and control-socket round trips; the C smoke test.
+* **Cost (estimated):** about 300 lines of code and 300 of tests:
+  libsmbd 100, C 50, store and control 70, CLI 50, console 30.
+
+### Unified config file
+
+Settings, users, and shares in one line-oriented file, so a share's
+list names users defined beside it, and one flag names the whole store.
+It stands alone; [One-user mode](#one-user-mode-share-access-lists)
+adds the `users=` option.
+
+```
+# zsmbd
+set workgroup HOME
+set encrypt yes
+
+user hal 942ebbe1a8d15349adc17914761007a3
+user art
+
+share data /srv/data
+share docs "/srv/Team Docs" ro users=hal,art
+share pub /srv/pub guest comment="Drop box"
+```
+
+* **Records:** one per line, named by its first word, each read as the
+  CLI command that makes it: `set KEY VALUE` (the four settings, same
+  defaults); `user NAME [HASH]` (an NT hash as 32 hex digits; none,
+  no sign-in); `share NAME PATH [OPTION...]`, OPTIONs in any order, each
+  at most once: `ro` (else writable), `guest`, `comment=TEXT`.
+* **Syntax:** fields split on spaces and tabs; `"…"` quotes a field,
+  with `\"` and `\\` its only escapes; whole lines starting with `#`
+  are comments. An unknown record or option, or one given twice, is an
+  error at `FILE:LINE`; names, paths, and comments keep today's rules
+  ([names.zig](src/store/names.zig)).
+* **Why lines, not INI:** a share is one line, so a change to it is a
+  one-line diff, an edit replaces one line in place (new users after
+  the last `user` line, new shares after the last `share`), and one
+  tokenizer replaces section and key parsing.
+* **Flags:** `--config FILE|-` only; `--users` goes. `-` (serve only)
+  reads the whole file from stdin, at most 1 MiB, into memory; no
+  `--config`, all in memory. `serve --share` stays.
+* **Secrets:** the whole file holds NT hashes, so the users file's
+  rules apply to it: 0600, a warning when group or others can read it,
+  and every write built in one buffer sized up front and wiped.
+* **Around it:** the control socket is `FILE.sock`, `list sources` has
+  one line, and `web` needs only `--config`. `user del` removes the
+  name from every share list in the same write.
+* **Given up:** keeping the config in version control without the
+  hashes; shares from a file with users from stdin (use `serve --share`
+  with `--config -`); reading 0.4's pair, which fails naming the
+  changelog's conversion (an `import` verb was weighed and declined:
+  0.4 is new, and conversion is a few lines a share).
+* **Release:** breaking, so a minor version of its own, with a
+  changelog conversion section.
+* **Tests:** the parser and line editor (quoting, every error, edits
+  that keep comments and order), a fuzz target replacing the two store
+  targets, and the CLI, serve, console, control, interop, and zsmbt
+  changes from two flags to one.
+* **Cost (estimated):** about 1,100 lines of code and 650 of tests; one
+  parser of about 650 lines replaces
+  [textconf.zig](src/store/textconf.zig) and
+  [textusers.zig](src/store/textusers.zig) (1,178 with their tests),
+  [textfile.zig](src/store/textfile.zig) is unchanged, and the rest
+  is the store interface (150), the commands, socket, and console
+  (200), and the tests, examples, and docs (100).
+
 ### Browser UI
 
 The web console has sign-in, the SMB password form, and the Shares
