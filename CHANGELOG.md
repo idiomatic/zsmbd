@@ -3,6 +3,11 @@
 All notable changes to zsmbd. Versions follow [Semantic Versioning](https://semver.org/);
 the version lives in [build.zig.zon](build.zig.zon), and each release is tagged `vX.Y.Z`.
 
+## Unreleased
+
+### Changed
+- README rewritten for readers: install, quick start, files, live changes, the web console, and running as a service, each in its own section; protocol and storage internals are left to [AGENTS.md](AGENTS.md).
+
 ## 0.4.0 (2026-12-08)
 
 ### Added
