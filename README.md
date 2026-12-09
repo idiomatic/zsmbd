@@ -362,9 +362,29 @@ with `--users -`).
 ## Running as a service
 
 A root `serve` handles every request, and so every client's file
-access, as root, and warns at start. Give it `--user NAME` to bind the
-port as root and then run as NAME, with NAME's groups, before handling
-any request; files clients create are then NAME's:
+access, as root, and warns at start. There are two ways around that:
+
+- **`serve --user NAME`:** started as root, `serve` binds the port,
+  then runs as NAME, with NAME's groups, before handling any request.
+  Files clients create are NAME's. This works on Linux and macOS.
+- **Start as the user:** on Linux, with the capability to bind ports
+  below 1024; on macOS, any user may bind port 445 on `0.0.0.0`
+  (though not on one address). Either way, give `--smb 445`, since a
+  user's default port is 4450.
+
+In both cases, NAME must be able to read both files, else `serve` exits 1.
+Keep them in a directory NAME owns; root's CLI and console then leave
+the files they write there to NAME. NAME is a user name, not a number;
+an unknown user exits 1, as does `--user` from anyone but root naming
+another user, and naming yourself does nothing.
+
+The examples below keep the files in `/var/lib/zsmbd` (on macOS,
+`/usr/local/var/zsmbd`) and the binary in `/usr/local/bin`.
+
+### systemd (Fedora, Debian, Ubuntu)
+
+Make a system user, `zsmbd`, that owns `/var/lib/zsmbd`, then use
+`--user`:
 
 ```ini
 [Service]
@@ -374,16 +394,8 @@ ExecStart=/usr/local/bin/zsmbd \
   serve --user zsmbd
 ```
 
-- **Files:** NAME must be able to read both files, else `serve` exits 1.
-  Keep them in a directory NAME owns, such as `/var/lib/zsmbd` above;
-  root's CLI and console then leave the files they write there to NAME.
-- **NAME:** a user name, not a number. An unknown user exits 1, as does
-  `--user` from anyone but root naming another user; naming yourself
-  does nothing.
-
-On Linux, `serve` can instead start as the user, with the capability to
-bind ports below 1024. It then needs `--smb 445`, since the default
-port for users is 4450:
+Or start as the user, with the capability to bind port 445; systemd
+makes the user's `/var/lib/zsmbd` itself:
 
 ```ini
 [Service]
@@ -396,14 +408,115 @@ ExecStart=/usr/local/bin/zsmbd \
   serve --smb 445
 ```
 
-Outside systemd, `sudo setcap cap_net_bind_service=+ep
-/usr/local/bin/zsmbd` does the same for everyone who runs it. On macOS,
-any user may bind port 445 on `0.0.0.0`, though not on one address.
+### OpenRC (Alpine)
 
-**Stopping:** SIGTERM or SIGINT (Ctrl-C) stops `serve` cleanly, exiting
-0: it drops its clients, closing their files (so files marked for
-deletion go), and removes its socket. A second signal ends it at once.
-`zsmbd web` stops the same way.
+Make the user and its directory:
+
+```bash
+addgroup -S zsmbd
+adduser -S -D -H -h /var/lib/zsmbd \
+  -s /sbin/nologin -G zsmbd zsmbd
+install -d -o zsmbd -g zsmbd -m 700 \
+  /var/lib/zsmbd
+```
+
+Save this as `/etc/init.d/zsmbd`, mode 755:
+
+```sh
+#!/sbin/openrc-run
+description="zsmbd SMB file server"
+supervisor=supervise-daemon
+command=/usr/local/bin/zsmbd
+command_args="--config /var/lib/zsmbd/zsmbd.conf
+  --users /var/lib/zsmbd/users
+  serve --user zsmbd"
+output_log=/var/log/zsmbd.log
+error_log=/var/log/zsmbd.log
+
+depend() {
+	need net
+	after firewall
+}
+```
+
+Then start it, now and at boot:
+
+```bash
+rc-update add zsmbd default
+rc-service zsmbd start
+```
+
+### launchd (macOS)
+
+On macOS, run zsmbd as the user who should own the shared files
+(`hal` here). Make its directory:
+
+```bash
+sudo install -d -o hal -g staff -m 700 \
+  /usr/local/var/zsmbd
+```
+
+Save this as `/Library/LaunchDaemons/zsmbd.plist`, owned by root,
+mode 644:
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>zsmbd</string>
+  <key>UserName</key>
+  <string>hal</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/zsmbd</string>
+    <string>--config</string>
+    <string>/usr/local/var/zsmbd/zsmbd.conf</string>
+    <string>--users</string>
+    <string>/usr/local/var/zsmbd/users</string>
+    <string>serve</string>
+    <string>--smb</string>
+    <string>445</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardErrorPath</key>
+  <string>/usr/local/var/zsmbd/zsmbd.log</string>
+</dict>
+</plist>
+```
+
+Then start it, now and at boot (`launchctl bootout system/zsmbd` stops
+it):
+
+```bash
+sudo launchctl bootstrap system \
+  /Library/LaunchDaemons/zsmbd.plist
+```
+
+**Limit:** macOS guards some folders (Desktop, Documents, Downloads,
+and removable and network volumes): the first time a client reaches a
+share in one, macOS asks on the server's screen whether zsmbd may, and
+the client waits until someone answers. Share folders elsewhere (such
+as `/Users/Shared`), or grant zsmbd Full Disk Access in System Settings
+▸ Privacy & Security.
+
+### Elsewhere
+
+Without systemd, `sudo setcap cap_net_bind_service=+ep
+/usr/local/bin/zsmbd` lets every user who runs it bind port 445;
+installing a new binary clears it.
+
+### Stopping
+
+SIGTERM or SIGINT (Ctrl-C) stops `serve` cleanly, exiting 0: it drops
+its clients, closing their files (so files marked for deletion go),
+and removes its socket. A second signal ends it at once. `zsmbd web`
+stops the same way.
 
 **Limit:** when NAME can't write the socket's directory, the socket is
 left behind at stop; the next start replaces it.

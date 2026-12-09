@@ -78,6 +78,7 @@
 * **Limit:** the server lock still covers a walk from `/` when a pending delete's name changed since the close's walk, and a Linux casefolding rename check; on a hung file system, one call under the lock stalls every connection.
 * **Limit:** an open through a symlink shares its target's state, so a pending delete of the link makes opens of the target answer `STATUS_DELETE_PENDING` until the link's last handle closes, and a delete of the target meanwhile replaces the link's (one name stays).
 * **Limit:** pending deletes still run when a tightening change drops their connection, as Windows deletes at handle close: the client asked while it had the right.
+* **Limit:** on macOS, a share in a folder privacy protection guards (Desktop, Documents, Downloads, removable and network volumes) makes the system ask on the server's screen before zsmbd may read it, and the client waits until someone answers; that's the OS's rule, and Full Disk Access lifts it.
 * **Limit:** names Windows's upcase table tells apart may fold equal here (the Kelvin sign and `k`, `ẞ` and `ß`, letters beyond the BMP).
 * **Limit:** a rename through a path no other handle shares (a bind mount, or a share whose root doesn't hold the new name) leaves those handles on the old name; their descriptors work, but a pending delete or descriptor-less attribute change fails as not found.
 

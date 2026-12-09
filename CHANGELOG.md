@@ -5,6 +5,9 @@ the version lives in [build.zig.zon](build.zig.zon), and each release is tagged 
 
 ## Unreleased
 
+### Added
+- README examples for running `serve` under OpenRC (Alpine) and launchd (macOS) beside systemd's, and a note that macOS asks before zsmbd may serve a privacy-protected folder (Documents, say).
+
 ### Changed
 - README rewritten for readers: install, quick start, files, live changes, the web console, and running as a service, each in its own section; protocol and storage internals are left to [AGENTS.md](AGENTS.md).
 
