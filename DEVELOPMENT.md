@@ -199,7 +199,7 @@ is marked Reproduced or Read (from code). None is High.
   store's lock, stalling sign-ins. Fix: index line starts once; find
   duplicates through a hash map of folded names; a test bounding the
   work.
-* **R20, hard links under `--run-as`** (Read): after the drop,
+* **R20, hard links under `--run-as`** (Read; fixed): after the drop,
   `refusesLinked` is false ([server.zig](src/smb/server.zig)), so a
   local user who can write a shared directory can hard-link in a file
   NAME owns on the same volume (an SSH key), which clients then read or
@@ -509,15 +509,16 @@ Findings:
 
 ### Hard-link override
 
-A server running as root refuses files with more than one hard link
-([docs/reference.md](docs/reference.md), Hard links as root), which also shuts out
+A server refuses files with more than one hard link as root, and in
+directories others can write otherwise
+([docs/reference.md](docs/reference.md), Hard links), which also shuts out
 hard-link backups and `git clone --local` inside a share. Add a switch
 that lets an administrator who trusts every local user who can write the
 share's volume open them anyway. Undecided: a per-share option in the
 config file (a share option, say `links`, shown by `zsmbd share` and the
 console) or one for `serve`; its name; and whether it warns at start, as
 a root `serve` without `--run-as` does. libsmbd gets it through `Share` (or
-`Config`), replacing `Server.refuse_linked`'s fixed rule.
+`Config`), replacing `Server.linked_files`'s fixed rule.
 
 ### One-user mode: share access lists
 

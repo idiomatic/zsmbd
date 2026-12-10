@@ -977,14 +977,18 @@ The rest of [vfs.zig](src/smb/vfs.zig):
   collide. `QFid` uses it, with the root's device as volume ID.
 - **Cross-device renames:** `STATUS_NOT_SAME_DEVICE`, so clients copy.
 
-**Hard links as root.** A local user can hard-link any file on the
-volume into the share (macOS asks no permission; Linux only with
-`fs.protected_hardlinks`), so a root server refuses files with more than
-one link (`Server.refusesLinked`: `geteuid()` at each open, unless a test
-sets `refuse_linked`; `serve --run-as` serves them). `attachFile` checks
-the opened descriptor's `fstat` before truncating or anything else,
-answering `STATUS_ACCESS_DENIED`; directories are exempt. **Limit:**
-in-share hard links too (docs/reference.md Files).
+**Hard links.** A local user who can write a shared directory can
+hard-link any file on the volume into it (macOS asks no permission;
+Linux only with `fs.protected_hardlinks`), so files with more than one
+link are refused (`Server.linkedFiles`, from `geteuid()` at each open,
+unless a test sets `linked_files`): every one as root, which could
+reach any file, and otherwise those whose directory `trust.linksTrusted`
+doesn't trust (the store's rule), where someone else could have linked
+in a file of the server's user's. `attachFile` checks the opened
+descriptor's `fstat`, and the directory's, before truncating or anything
+else, answering `STATUS_ACCESS_DENIED`; directories are exempt.
+**Limit:** in-share hard links too, where refused (docs/reference.md
+Files).
 
 ### 7.8 Share browsing: [`rpc.zig`](src/smb/rpc.zig)
 
@@ -1395,7 +1399,7 @@ taken at.
 | Unit tests | 307 at `7fa93bf` (zsmbd 106, libsmbd 180, `zsmbt` 6, `zsmbw` 11, layering 4) plus the C test, passing on macOS (one, root's only, skipped); at `020fdbe`, also on Alpine aarch64 as root and not (inapplicable ones skipped). |
 | C interface | [smoke.c](test/c/smoke.c) passes (shared library once by hand); the header compiles as C99 and C++17. x86_64 builds fail it under Rosetta; CI checks them. |
 | `zsmbt` | 170 tests, passing on macOS at `0bdd40d`, and on Fedora and Alpine (aarch64) at `020fdbe`. |
-| Linux interop | [run.sh](test/interop/run.sh): 46 tests, passing on Fedora and Alpine (eight runs in a row at `67de542`). The kernel group's big write is direct I/O: buffered, the loopback client's dirty pages throttled the server's own writes past CIFS's 15 s send limit, about one run in three. |
+| Linux interop | [run.sh](test/interop/run.sh): 47 tests, passing on Fedora and Alpine (eight runs in a row at `67de542`). The kernel group's big write is direct I/O: buffered, the loopback client's dirty pages throttled the server's own writes past CIFS's 15 s send limit, about one run in three. |
 | macOS | `zsmbw client` in a macOS 27.2 VM: 36 passed, signed (AES-GMAC) and then encrypted, last at `67de542` (the server on macOS, APFS); `serve --run-as` as root in the VM at `67de542`: the socket NAME's, the CLI reaching it, a hard-linked file served. By hand, port 4450, signing required, last at `67e0070`: `mount_smbfs` and Finder (file operations, `rsync -a`, `ditto`, `cp -c`, exclusive `flock`, delete while open, tags in `._` files, Finder duplicate, rename, and delete, large views and copies, a 0.1 s unmount) with no server errors. Again at `633ee8f`, signing required, AES-GMAC: Finder's Connect to Server and sign-in, new folder, duplicate, rename, a tag, a 200 MB server-side copy (identical), deleting six items, CHANGE_NOTIFY from another session (a root mount) showing a new file and a renamed folder, a 3,000-file list view, and eject, with no server errors. `chmod` sends nothing without Unix extensions, so the read-only attribute is Windows's to test. macOS 15: keys and signatures checked from a capture. |
 | Windows 11 | `zsmbw client` in a Windows 11 VM (arm64): 35 passed, signed (AES-GMAC) and then encrypted, last at `67de542`. By hand, build 26300 (arm64) in a VM, port 4450, signing, then encryption; last at `67e0070`, signing and then encryption: PowerShell file operations, server-side copy, robocopy, the read-only attribute (overwrite and delete refused), sharing violations, byte-range lock conflicts, delete while open, named streams refused, and Explorer (listing, Properties, new folder, rename, delete, and CHANGE_NOTIFY from another session) under the stricter access checks, and a password change dropping the mapped drive's session, with no server errors. Again at `633ee8f`, Explorer on a mapped drive, AES-GMAC: listing, new folder, folder rename, a 200 MB server-side copy (identical), Properties, the read-only attribute (the owner's write bit on the host), deleting a read-only file after Explorer's confirmation, CHANGE_NOTIFY from another logon session, and a 3,000-file listing, with no server errors. Not yet tried: guests, port 445, and Office-style locking. |
 | Embedders | zsmbd, and Humboldt in its file system VMs. |

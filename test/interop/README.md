@@ -23,9 +23,9 @@ config file in a temporary directory.
 | encryption required | `smbclient` | traffic is encrypted, 20 parallel sessions |
 | signing off | `smbclient` | guests read a guest share, are refused elsewhere, and get no warning |
 | stopping | `kill` | each time the server is stopped (3 times), SIGTERM ends `serve` with status 0 and it removes its control socket; then `zsmbd web` exits 0 |
-| `serve --run-as nobody` | `smbclient`, CLI as `nobody` | with `--run-as`, on port 445, every thread's user and group IDs are `nobody`'s and no capability is left, a client's new file is `nobody`'s, a file with another hard link is served (only a root `serve` refuses one), the CLI as `nobody` lists `serve`'s shares through the socket, and SIGTERM ends it with status 0; an unreadable config file exits 1 and `--run-as root` from `nobody` exits 1 |
+| `serve --run-as nobody` | `smbclient`, CLI as `nobody` | with `--run-as`, on port 445, every thread's user and group IDs are `nobody`'s and no capability is left, a client's new file is `nobody`'s, a file with another hard link is served in its own directory and refused in one anyone can write (a root `serve` refuses every one), the CLI as `nobody` lists `serve`'s shares through the socket, and SIGTERM ends it with status 0; an unreadable config file exits 1 and `--run-as root` from `nobody` exits 1 |
 
-46 tests in all (with the kernel group). Each server start waits for
+47 tests in all (with the kernel group). Each server start waits for
 `serve`'s own control-socket line in its log, and the console is started
 as the `zsmbd` process itself, so its stop can be checked.
 

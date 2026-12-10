@@ -388,6 +388,18 @@ pub const Stats = struct {
     logon_failures: std.atomic.Value(u64) = .init(0),
 };
 
+/// Which files with more than one hard link a server refuses to open.
+pub const LinkedFiles = enum {
+    /// Every one: root may read and write any file, so a link from
+    /// anywhere on the volume would be served.
+    refuse,
+    /// Those whose directory someone other than root or the server's user
+    /// can write (`trust.linksTrusted`), who could have linked in a file
+    /// of the server's user's from elsewhere; links the server's user made
+    /// are served.
+    refuse_where_others_write,
+};
+
 pub const Server = struct {
     gpa: Allocator,
     io: Io,
@@ -453,14 +465,13 @@ pub const Server = struct {
     /// only, so they can check its cost.
     watch_visits: usize = 0,
 
-    /// Refuse files with more than one hard link: while the server runs
-    /// as root, which may read and write any file, so that a local user who
-    /// links one in from elsewhere on the share's volume (which needs no
-    /// permission on it on macOS, or on Linux without
+    /// Which files with more than one hard link opens refuse, so that a
+    /// local user who links one in from elsewhere on the share's volume
+    /// (which needs no permission on it on macOS, or on Linux without
     /// fs.protected_hardlinks) can't have it served. Null, the default,
-    /// asks at each open (`refusesLinked`), so a host that drops root after
-    /// `init` (`serve --run-as`) serves them; tests set it.
-    refuse_linked: ?bool = null,
+    /// asks at each open (`linkedFiles`), so a host that drops root after
+    /// `init` (`serve --run-as`) gets the rule for its user; tests set it.
+    linked_files: ?LinkedFiles = null,
     /// Bumped by every host rename, under the lock: a rename that walked
     /// to its names before the lock checks it there, and walks again if
     /// another rename (of a directory on its path) came between.
@@ -506,10 +517,11 @@ pub const Server = struct {
         std.crypto.secureZero(u8, &srv.digest_key);
     }
 
-    /// Whether opens refuse files with more than one hard link (see
-    /// `refuse_linked`): as root, unless set.
-    pub fn refusesLinked(srv: *const Server) bool {
-        return srv.refuse_linked orelse (std.c.geteuid() == 0);
+    /// Which files with other hard links opens refuse (see
+    /// `linked_files`): as root, all; else those in directories others
+    /// can write.
+    pub fn linkedFiles(srv: *const Server) LinkedFiles {
+        return srv.linked_files orelse if (std.c.geteuid() == 0) .refuse else .refuse_where_others_write;
     }
 
     /// Hold share root `path` open for a tree, so resolving a name beneath

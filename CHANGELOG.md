@@ -26,6 +26,7 @@ All notable changes to zsmbd are documented here. The format follows [Keep a Cha
 - 0.4's rules for shares: `global` is no longer reserved, and a share name or path may start or end with a space.
 
 ### Fixed
+- Under `serve --run-as NAME`, a file with another hard link is refused where its directory is writable by anyone but root and NAME, so a local user can no longer link in a file of NAME's from elsewhere on the volume for clients to read or overwrite; NAME's own links are still served.
 - Loading and editing a large config file no longer takes time in proportion to its square (minutes for tens of thousands of lines, during which `serve`'s sign-ins waited): records are found through hash maps, and comment lines indexed once.
 - Reading a file that holds NT hashes no longer leaves unwiped copies behind: it is read into one buffer of its size, not one that grew.
 - A change whose write failed no longer stays in memory when the file was missing: changes are made to a copy, installed only once written.

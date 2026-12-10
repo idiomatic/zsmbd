@@ -476,8 +476,8 @@ as_user_owns_new_files() {
         [ "$(stat -c %u:%g "$U/data/new.txt")" = "$(id -u "$AS"):$(id -g "$AS")" ]
 }
 
-# As $AS, a file with another hard link is served: only a root serve,
-# which could reach any file a local user links in, refuses one.
+# As $AS, a file with another hard link is served where only $AS (or
+# root) could have made the link: a root serve refuses every one.
 as_user_serves_hard_links() {
     printf 'linked\n' >"$U/data/linked.txt"
     ln -f "$U/data/linked.txt" "$U/data/linked2.txt"
@@ -486,6 +486,21 @@ as_user_serves_hard_links() {
     rm -f got.txt
     timeout -k 5 $LIMIT smbclient //127.0.0.1/data -p 445 -U "hal%$PW" -m SMB3_11 -c "get linked2.txt got.txt" &&
         grep -q linked got.txt
+}
+
+# ...but not in a directory anyone can write, where another local user
+# could have linked in a file of $AS's from elsewhere on the volume.
+as_user_refuses_others_hard_links() {
+    mkdir -p "$U/data/drop"
+    chmod 1777 "$U/data/drop"
+    printf 'private\n' >"$U/private.txt"
+    chown "$AS" "$U/private.txt"
+    ln -f "$U/private.txt" "$U/data/drop/key.txt"
+    cd "$W/local" || return 1
+    rm -f got.txt
+    out=$(timeout -k 5 $LIMIT smbclient //127.0.0.1/data -p 445 -U "hal%$PW" -m SMB3_11 -c "get drop/key.txt got.txt" 2>&1)
+    echo "$out"
+    echo "$out" | grep -q NT_STATUS_ACCESS_DENIED && [ ! -s got.txt ]
 }
 
 as_user_cli_reaches_socket() {
@@ -635,6 +650,7 @@ start_as_user
 t as-user-ids as_user_ids
 t as-user-owns-new-files as_user_owns_new_files
 t as-user-serves-hard-links as_user_serves_hard_links
+t as-user-refuses-others-hard-links as_user_refuses_others_hard_links
 t as-user-cli-reaches-socket as_user_cli_reaches_socket
 t as-user-stops as_user_stops
 

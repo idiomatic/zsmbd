@@ -496,9 +496,10 @@ A host is an IPv4 address or an IPv6 /64:
 - **Passwords:** the config file keeps each password's NT hash, which is
   as good as the password, so it stays mode 0600, and zsmbd warns when
   group or others have any access to it.
-- **Root:** run the server with `--run-as` or as a service user. As root,
-  it refuses files with more than one hard link, since a local user
-  could have linked in one they can't read.
+- **Hard links:** a file with more than one hard link is refused where
+  a local user could have linked in one they can't read: anywhere when
+  the server runs as root, otherwise in folders others can write. Run
+  the server with `--run-as` or as a service user.
 - **Web console:** only on this machine by default, without TLS; its
   sign-in link is as good as a password until `zsmbd web` stops.
 

@@ -22,6 +22,7 @@ const FileInfo = proto.FileInfo;
 const FsInfo = proto.FsInfo;
 const Fsctl = proto.Fsctl;
 const wire = @import("../shared/wire.zig");
+const trust = @import("../shared/trust.zig");
 const Buf = wire.Buf;
 const vfs = @import("vfs.zig");
 const rpc = @import("rpc.zig");
@@ -595,12 +596,24 @@ fn attachFile(ctx: *Ctx, o: *Open, res: *const vfs.Resolved, p: Plan) !Checked(v
     // swapped in for a file since `resolve` looked.
     if (!p.make and info.kind != if (p.is_dir) vfs.Kind.dir else vfs.Kind.file) return .{ .fail = Status.access_denied };
     // Checked on what was opened, before anything (a truncation) acts on it.
-    if (!p.make and srv.refusesLinked() and info.kind != .dir and info.nlink > 1) return .{ .fail = Status.access_denied };
+    if (!p.make and info.kind != .dir and info.nlink > 1 and try refusesLinked(srv, res.dir)) return .{ .fail = Status.access_denied };
     if (try register(ctx, o, info)) |s| {
         if (made) |m| unmake(srv, path, m);
         return .{ .fail = s };
     }
     return .{ .ok = info };
+}
+
+/// Whether a file with another hard link, in directory `dir`, is refused
+/// (`Server.linked_files`).
+fn refusesLinked(srv: *const Server, dir: vfs.Fd) !bool {
+    return switch (srv.linkedFiles()) {
+        .refuse => true,
+        .refuse_where_others_write => {
+            const d = try vfs.statFd(dir);
+            return !trust.linksTrusted(d.uid, d.mode, std.c.geteuid());
+        },
+    };
 }
 
 /// The host file or directory `name` in `dir` (made already, if it is
@@ -2744,7 +2757,7 @@ test "run as root, a file with another hard link is refused before anything acts
     try f.init();
     defer f.deinit();
     const io = testing.io;
-    f.srv.refuse_linked = true;
+    f.srv.linked_files = .refuse;
     try f.tmp.dir.writeFile(io, .{ .sub_path = "elsewhere", .data = "secret" });
     try f.tmp.dir.hardLink("elsewhere", f.tmp.dir, "linked", io, .{});
     for ([_]u32{ Disposition.open, Disposition.open_if, Disposition.overwrite, Disposition.overwrite_if, Disposition.supersede }) |d| {
@@ -2772,12 +2785,41 @@ test "run as root, a file with another hard link is refused before anything acts
     try testing.expectEqual(Status.success, try f.close(own.fid));
 }
 
+test "not as root, a file with another hard link is refused only where others can write its directory" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const io = testing.io;
+    f.srv.linked_files = .refuse_where_others_write;
+    try f.tmp.dir.writeFile(io, .{ .sub_path = "key", .data = "secret" });
+    // A directory anyone can write: a local user could have put the link.
+    try f.tmp.dir.createDir(io, "drop", .default_dir);
+    try f.chmod("drop", 0o777);
+    try f.tmp.dir.hardLink("key", f.tmp.dir, "drop/key", io, .{});
+    for ([_]u32{ Access.read_data, rw, Access.read_attributes }) |a| {
+        const r = try f.create("drop\\key", a, share_all, Disposition.open, 0);
+        try testing.expectEqual(Status.access_denied, r.status);
+    }
+    // A group-writable one, likewise.
+    try f.chmod("drop", 0o775);
+    try testing.expectEqual(Status.access_denied, (try f.create("drop\\key", Access.read_data, share_all, Disposition.open, 0)).status);
+    // The server's user's own directory: only it, or root, linked it.
+    try f.chmod("drop", 0o755);
+    const own = try f.create("drop\\key", Access.read_data, share_all, Disposition.open, 0);
+    try testing.expectEqual(Status.success, own.status);
+    try testing.expectEqual(Status.success, try f.close(own.fid));
+    const kept = try f.tmp.dir.readFileAlloc(io, "key", testing.allocator, .limited(64));
+    defer testing.allocator.free(kept);
+    try testing.expectEqualStrings("secret", kept);
+}
+
 test "a hard link across shares: each handle acts on its own share's name" {
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
-    // Not as root, which refuses files with other links (the test above).
-    f.srv.refuse_linked = false;
+    // Links in directories only the server's user writes, which are served
+    // (as root, none is: the test above).
+    f.srv.linked_files = .refuse_where_others_write;
     const gpa = testing.allocator;
     try f.tmp.dir.createDir(testing.io, "w", .default_dir);
     try f.tmp.dir.createDir(testing.io, "r", .default_dir);
