@@ -24,27 +24,30 @@ pub fn main(init: std.process.Init) !void {
     var socket_arg: ?[]const u8 = null;
     var i: usize = 1;
     while (i < args.len and std.mem.startsWith(u8, args[i], "--")) : (i += 1) {
-        if (std.mem.eql(u8, args[i], "--config") and i + 1 < args.len) {
+        if (std.mem.eql(u8, args[i], "--config")) {
             i += 1;
-            config = if (std.mem.eql(u8, args[i], "-")) .stdin else .{ .file = args[i] };
-        } else if (std.mem.eql(u8, args[i], "--socket") and i + 1 < args.len) {
+            const v = if (i < args.len) args[i] else unknownExit("--config needs FILE or -", .{});
+            config = if (std.mem.eql(u8, v, "-")) .stdin else .{ .file = v };
+        } else if (std.mem.eql(u8, args[i], "--socket")) {
             i += 1;
-            socket_arg = args[i];
+            socket_arg = if (i < args.len) args[i] else unknownExit("--socket needs PATH or none", .{});
         } else if (std.mem.eql(u8, args[i], "--version")) {
             try out.print("zsmbd {s}\n", .{version});
             return;
         } else if (std.mem.eql(u8, args[i], "--help")) {
             try out.writeAll(usage);
             return;
-        } else break;
+        } else unknownExit("unknown option {s}", .{args[i]});
     }
-    if (i >= args.len) {
-        try out.writeAll(usage);
-        return;
-    }
+    if (i >= args.len) unknownExit("give a command", .{});
 
-    const cmd = cli.Command.parse(args[i]) orelse unknownExit();
-    if (cmd == .help) return out.writeAll(usage);
+    const cmd = cli.Command.parse(args[i]) orelse unknownExit("unknown command {s}", .{args[i]});
+    if (cmd == .help) {
+        if (i + 1 < args.len) usageExit(cmd);
+        return out.writeAll(usage);
+    }
+    // `--help` after a command (no name may start with `-`): its synopsis.
+    for (args[i + 1 ..]) |a| if (std.mem.eql(u8, a, "--help")) return cli.printUsage(out, cmd);
     checkStore(cmd, config);
     // `hash` makes config-file lines for another machine, so it opens no store.
     const no_store = cmd == .hash;
@@ -147,9 +150,10 @@ fn usageExit(cmd: cli.Command) noreturn {
     std.process.exit(2);
 }
 
-/// Prints all of the usage to stderr and exits with status 2.
-fn unknownExit() noreturn {
-    std.debug.print("{s}", .{usage});
+/// Says what was wrong, prints all of the usage to stderr, and exits
+/// with status 2.
+fn unknownExit(comptime fmt: []const u8, args: anytype) noreturn {
+    std.debug.print("zsmbd: " ++ fmt ++ "\n{s}", args ++ .{usage});
     std.process.exit(2);
 }
 

@@ -145,11 +145,14 @@ pub fn escapeAlloc(gpa: std.mem.Allocator, s: []const u8) std.mem.Allocator.Erro
 pub fn userName(name: []const u8) Error!void {
     if (name.len == 0 or name.len > max_user_name or hasBadChar(name, "\\/@\"") or !std.unicode.utf8ValidateSlice(name))
         return error.InvalidUserName;
+    // It would read as an option on the command line.
+    if (name[0] == '-') return error.InvalidUserName;
 }
 
 pub fn shareName(name: []const u8) Error!void {
     if (name.len == 0 or name.len > max_share_name or hasBadChar(name, "\\/:*?\"<>|") or !std.unicode.utf8ValidateSlice(name))
         return error.InvalidShareName;
+    if (name[0] == '-') return error.InvalidShareName;
     // The pipe share every client connects to.
     if (sameShare(name, "IPC$")) return error.ReservedShareName;
 }
@@ -174,8 +177,8 @@ pub fn sharePath(path: []const u8) Error!void {
 /// What each rule says, for messages.
 pub fn describe(e: Error) []const u8 {
     return switch (e) {
-        error.InvalidUserName => "user names are 1-64 characters, and may not contain \\ / @ \" or control characters",
-        error.InvalidShareName => "share names are 1-80 characters, may not contain \\ / : * ? \" < > | or control characters",
+        error.InvalidUserName => "user names are 1-64 characters, don't start with -, and may not contain \\ / @ \" or control characters",
+        error.InvalidShareName => "share names are 1-80 characters, don't start with -, and may not contain \\ / : * ? \" < > | or control characters",
         error.ReservedShareName => "IPC$ is reserved",
         error.PathNotAbsolute => "the share path must be absolute",
         error.InvalidPath => "the share path may not contain control characters",
@@ -201,6 +204,9 @@ test "names" {
     try t.expectError(error.InvalidSetting, settingValue("workgroup", "\xff"));
     try userName("#hal");
     try userName(" hal:9000 ");
+    try t.expectError(error.InvalidUserName, userName("-x"));
+    try t.expectError(error.InvalidShareName, shareName("--help"));
+    try userName("x-");
     try shareName("Public Files");
     try t.expectError(error.InvalidShareName, shareName("a\x1bb"));
     try shareName("Global");

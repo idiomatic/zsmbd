@@ -53,6 +53,9 @@ pub fn printUsage(w: *Io.Writer, cmd: Command) Io.Writer.Error!void {
     try w.writeAll("Run `zsmbd help` for more.\n");
 }
 
+/// The longest SMB password the CLI takes, in bytes.
+pub const max_password = 1023;
+
 pub const Cli = struct {
     gpa: Allocator,
     io: Io,
@@ -63,7 +66,8 @@ pub const Cli = struct {
     /// The control socket of a running `serve` on this store, if any.
     control: ?[]const u8 = null,
     pos: usize = 0,
-    stdin_buf: [1024]u8 = undefined,
+    /// A password line and its newline.
+    stdin_buf: [max_password + 1]u8 = undefined,
     stdin: ?Io.File.Reader = null,
 
     pub fn next(c: *Cli) ?[]const u8 {
@@ -103,9 +107,17 @@ pub fn run(c: *Cli, cmd: Command) !void {
 /// `set [KEY [VALUE]]`: lists the settings, shows one, or sets one.
 fn setCmd(c: *Cli) !void {
     const key = c.next() orelse return printSettings(c);
-    const raw = c.next() orelse return printSetting(c, auth.findSetting(key) orelse return error.InvalidSetting);
+    // An unknown KEY is a mistyped command; a bad VALUE, a refusal.
+    const setting = auth.findSetting(key) orelse {
+        std.debug.print("zsmbd: unknown setting {s}\n", .{key});
+        return error.Usage;
+    };
+    const raw = c.next() orelse return printSetting(c, setting);
     if (c.next() != null) return error.Usage;
-    const value = try auth.normalizeSetting(key, raw);
+    const value = auth.normalizeSetting(key, raw) catch |e| {
+        std.debug.print("zsmbd: set {s}: {s}\n", .{ key, auth.describe(e) });
+        return error.Reported;
+    };
     try reaches(c);
     try c.db.setSetting(key, value);
     tell(c, "settings", "");
@@ -146,8 +158,15 @@ fn readPassword(c: *Cli) ![]u8 {
     // A line too long for the buffer fills it with the password: wipe it.
     const line = (c.stdinReader().takeDelimiter('\n') catch |e| {
         c.wipeStdin();
+        if (e == error.StreamTooLong) {
+            std.debug.print("\nzsmbd: a password is at most {d} bytes\n", .{max_password});
+            return error.Reported;
+        }
         return e;
-    }) orelse return error.EmptyPassword;
+    }) orelse {
+        std.debug.print("\n", .{});
+        return error.EmptyPassword;
+    };
     // The line is in the reader's buffer; wipe it once copied.
     defer std.crypto.secureZero(u8, line);
     const pw = std.mem.trimEnd(u8, line, "\r");
@@ -312,7 +331,11 @@ fn shareCmd(c: *Cli) !void {
         if (db_mod.names.sameShare(s.name, name)) break s;
     } else null;
     if (rest.len == 1 and std.mem.eql(u8, rest[0], "del")) {
-        if (existing == null) return error.NotFound;
+        if (existing == null) {
+            var arena: std.heap.ArenaAllocator = .init(c.gpa);
+            defer arena.deinit();
+            return if (try serveShare(c, arena.allocator(), name) != null) error.Ephemeral else error.NotFound;
+        }
         try reaches(c);
         if (!try c.db.deleteShare(name)) return error.NotFound;
         return tell(c, "share", name);
@@ -323,13 +346,20 @@ fn shareCmd(c: *Cli) !void {
     var bad: []const u8 = "";
     const opts = textconf.shareOptions(words, &bad) catch |e| switch (e) {
         error.UnknownOption, error.RepeatedOption => {
-            // A path that isn't absolute reads as an unknown option.
-            const why = if (std.mem.indexOfScalar(u8, bad, '/') != null) db_mod.names.describe(error.PathNotAbsolute) else textconf.describeOption(e);
-            std.debug.print("zsmbd: `{s}`: {s}\n", .{ textconf.optionWord(bad), why });
+            std.debug.print("zsmbd: `{s}`: {s}\n", .{ textconf.optionWord(bad), optionProblem(e, bad, rest) });
             return error.Usage;
         },
         else => |x| return x,
     };
+    if (existing == null) {
+        // Not in the file: perhaps one `serve` was given (`--share`).
+        var arena: std.heap.ArenaAllocator = .init(c.gpa);
+        defer arena.deinit();
+        if (try serveShare(c, arena.allocator(), name)) |s| {
+            if (path == null and words.len == 0) return printShareRecords(c.out, &.{s});
+            return error.Ephemeral;
+        }
+    }
     if (path == null and words.len == 0) {
         // Show it.
         const s = existing orelse return error.NotFound;
@@ -353,13 +383,79 @@ fn shareCmd(c: *Cli) !void {
     tell(c, "share", name);
 }
 
+/// Why a share command's option word `bad` was refused, `rest` being the
+/// words after NAME: a path where PATH can't go, or not absolute, reads as
+/// an unknown option.
+fn optionProblem(e: textconf.OptionError, bad: []const u8, rest: []const []const u8) []const u8 {
+    if (e == error.UnknownOption and std.mem.indexOfScalar(u8, bad, '/') != null) {
+        if (bad[0] == '/') return "PATH comes right after NAME, once";
+        if (bad.ptr == rest[0].ptr) return db_mod.names.describe(error.PathNotAbsolute);
+    }
+    return textconf.describeOption(e);
+}
+
+/// Share `name` as a running `serve` on this store lists it, when it is
+/// one only `serve` has (`--share`), in `arena`; null otherwise.
+fn serveShare(c: *Cli, arena: Allocator, name: []const u8) !?db_mod.Share {
+    const path = c.control orelse return null;
+    if (try sameStore(c) != .same) return null;
+    var buf: [control.reply_max]u8 = undefined;
+    const lines = switch (try control.fetchList(c.io, c.gpa, path, .shares, &buf)) {
+        .lines => |l| l,
+        else => return null,
+    };
+    defer c.gpa.free(lines);
+    var it = std.mem.splitScalar(u8, lines, '\n');
+    while (it.next()) |l| {
+        const s = control.parseShareLine(l) orelse continue;
+        if (!s.ephemeral or !db_mod.names.sameShare(s.name, name)) continue;
+        return .{
+            .name = try db_mod.names.escapeAlloc(arena, s.name),
+            .path = try db_mod.names.escapeAlloc(arena, s.path),
+            .comment = try db_mod.names.escapeAlloc(arena, s.comment),
+            .read_only = s.read_only,
+            .guest_ok = s.guest_ok,
+            .ephemeral = true,
+        };
+    }
+    return null;
+}
+
+/// Whether a running `serve` reads this command's store, by its answer to
+/// `list sources`; a warning says why not, when it matters.
+fn sameStore(c: *Cli) !control.Reach {
+    const path = c.control orelse return .no_server;
+    const mine = try c.db.source(c.gpa);
+    defer db_mod.freeSource(c.gpa, mine);
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    return control.reach(c.io, c.gpa, path, mine, &buf);
+}
+
 /// Prints the list of a running `serve` on this store, which includes its
-/// ephemeral shares, and returns true; false when none answers, and the
-/// store's own list will do.
+/// ephemeral shares, and returns true; false when none answers, or it
+/// reads another store, and this store's own list will do.
 fn listFromServe(c: *Cli, what: control.List) !bool {
     const path = c.control orelse return false;
     // What the file's own list, printed instead, lacks.
     const missing = if (what == .shares) "; its ephemeral shares aren't shown" else "";
+    // A `serve` on this socket that reads another store (`--socket`)
+    // would list that store's entries as this one's.
+    switch (try sameStore(c)) {
+        .same => {},
+        .no_server => return false,
+        .elsewhere => {
+            std.debug.print("zsmbd: warning: the serve answering on {s} reads another store, so this is the file's list{s}\n", .{ path, missing });
+            return false;
+        },
+        .denied => {
+            std.debug.print("zsmbd: warning: a running serve couldn't be asked (permission denied on {s}){s}\n", .{ path, missing });
+            return false;
+        },
+        .refused, .failed => |why| {
+            std.debug.print("zsmbd: warning: a running serve couldn't say which file it reads ({s}){s}\n", .{ why, missing });
+            return false;
+        },
+    }
     var buf: [control.reply_max]u8 = undefined;
     switch (try control.fetchList(c.io, c.gpa, path, what, &buf)) {
         .lines => |l| {
@@ -635,8 +731,11 @@ test "set lists, shows, and sets, as config-file lines" {
     // All four, defaults included (the server name is the host's).
     try testing.expectStringStartsWith(w.buffered(), "set server_name ");
     try testing.expect(std.mem.endsWith(u8, w.buffered(), "set workgroup \"MY GROUP\"\nset signing_required yes\nset encrypt no\n"));
+    // An unknown key is a mistyped command; a bad value, a refusal.
     c = .{ .gpa = testing.allocator, .io = testing.io, .db = &db, .out = &w, .args = &.{"bogus"} };
-    try testing.expectError(error.InvalidSetting, setCmd(&c));
+    try testing.expectError(error.Usage, setCmd(&c));
+    c = .{ .gpa = testing.allocator, .io = testing.io, .db = &db, .out = &w, .args = &.{ "encrypt", "maybe" } };
+    try testing.expectError(error.Reported, setCmd(&c));
 }
 
 test "share adds with a path, changes only what's given, shows, and deletes" {
@@ -755,4 +854,16 @@ test "a change a running serve wouldn't read is refused; one it reads goes throu
     try userCmd(&c);
     const hal = (try db.findUser(gpa, "hal")).?;
     gpa.free(hal.name);
+}
+
+test "a share's misplaced or relative path, and a repeated option, say so" {
+    const t = std.testing;
+    const rel = [_][]const u8{"srv/docs"};
+    try t.expectEqualStrings(db_mod.names.describe(error.PathNotAbsolute), optionProblem(error.UnknownOption, rel[0], &rel));
+    const late = [_][]const u8{ "ro", "/tmp" };
+    try t.expectEqualStrings("PATH comes right after NAME, once", optionProblem(error.UnknownOption, late[1], &late));
+    const twice = [_][]const u8{ "/tmp", "/var" };
+    try t.expectEqualStrings("PATH comes right after NAME, once", optionProblem(error.UnknownOption, twice[1], &twice));
+    const again = [_][]const u8{ "comment=x", "comment=a/b" };
+    try t.expectEqualStrings(textconf.describeOption(error.RepeatedOption), optionProblem(error.RepeatedOption, again[1], &again));
 }

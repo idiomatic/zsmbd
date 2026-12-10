@@ -425,7 +425,8 @@ cat zsmbd.conf users.conf | zsmbd --config - serve
 - **Adding** a user or share prints `zsmbd: added …`, so a mistyped
   name shows.
 - **Exit codes:** 0 on success, 1 on failure, and 2 for a mistyped
-  command, printing its synopsis.
+  command, printing what was wrong and its synopsis. `--help` after a
+  command prints its synopsis.
 
 ## Ports and users
 

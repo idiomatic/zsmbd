@@ -221,9 +221,15 @@ fn refused(opt: []const u8, name: []const u8, e: anyerror) error{Reported} {
 }
 
 /// Reports a bad `--share`; a usage error.
-fn badSpec(opt: []const u8, e: anyerror) error{Usage} {
+/// A `--share` refused: a malformed one is a usage error (exit 2); one
+/// that parses but can't be served (a missing directory, a bad name, a
+/// name given twice) fails (exit 1).
+fn badSpec(opt: []const u8, e: anyerror) error{ Usage, Reported } {
     std.debug.print("zsmbd: {s}: {s}\n", .{ opt, auth.describe(e) });
-    return error.Usage;
+    return switch (e) {
+        error.InvalidShareSpec, error.InvalidOption => error.Usage,
+        else => error.Reported,
+    };
 }
 
 // ---------------------------------------------------------------- control hooks

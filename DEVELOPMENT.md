@@ -252,7 +252,7 @@ is marked Reproduced or Read (from code). None is High.
   ([handshake.zig](src/smb/handshake.zig)), and skips a share whose
   root is unavailable though its trees may be live. Fix: cache physical
   roots per configuration; include `srv.roots`.
-* **R28, pasting a line runs a shell** (Read): the reference says a line
+* **R28, pasting a line runs a shell** (Read; documented): the reference says a line
   of the file runs as a command, but `"…"` isn't shell quoting, so a
   listed `comment="$(id)"` pasted after `zsmbd ` runs `id`. Fix: say so,
   or print such fields shell-safely, or drop the promise.
@@ -268,17 +268,17 @@ is marked Reproduced or Read (from code). None is High.
   /api/shares` ignores unknown fields and replaces every field, so
   `"readonly":true` saves the share writable and clears its comment.
   Fix: the page sends the five fields, and unknown ones are refused.
-* **R32, CLI messages:** a misplaced or second path, and a repeated
+* **R32, CLI messages** (fixed): a misplaced or second path, and a repeated
   `comment=`, are reported as "the share path must be absolute"; usage
   errors (`zsmbd bogus`, `--bogus`, a trailing `--config`) say nothing
   before the usage; `serve --help` and `share NAME --help` exit 2, and
   `help extra` exits 0; `set bogus` names neither key nor value and
   exits 1 (Reproduced).
-* **R33, verbs become names** (Reproduced): `zsmbd user del`, `user
+* **R33, verbs become names** (Reproduced; names starting with `-` refused): `zsmbd user del`, `user
   passwd`, and `user -x` add users by those names; the `added` note
   shows it. Refusing them would bring back reserved names, removed on
   purpose; a leading `-` could be refused alone.
-* **R34, `--socket` lists another store** (Reproduced): `user` and
+* **R34, `--socket` lists another store** (Reproduced; fixed): `user` and
   `share` list whatever `serve` answers the socket without asking
   `list sources`, so `--config A --socket S` can show another store's
   users. Fix: ask, and fall back to the file; or a `Limit:` line.
@@ -356,19 +356,11 @@ does today):
 * **D7, guests and encryption:** `serve`'s guest warning
   ([serve.zig](src/serve.zig), `warnGuest`) covers required signing
   but not `encrypt yes`, which refuses guests too.
-* **D8, exit codes:** `set bogus` exits 1 while an unknown share option
-  exits 2; `serve --share` with a missing directory exits 2, as a usage
-  error, while `share NAME /missing` exits 1; `zsmbd` with no command
-  prints its usage to stdout and exits 0, where the rules ask stderr
-  and 2.
-* **D9, ephemeral shares in the CLI:** `zsmbd share` lists them through
-  `serve`, but `zsmbd share EPH` answers not found, and
-  `zsmbd share EPH ro` "no such share; give its PATH to add it".
+* **D8, exit codes** and **D9, ephemeral shares in the CLI:** fixed.
 * **D10, console and permission denied:** lists treat a socket that
   refuses permission as no `serve` and show the file, while activity
   and kick answer 502.
-* **D11, long passwords:** a CLI password line over about 1 KiB fails
-  with the bare error name `StreamTooLong`; the limit is undocumented.
+* **D11, long passwords:** fixed (at most 1,023 bytes, said so).
 * **D12, archives:** a release archive carries [README.md](README.md)
   but not what its links reach ([docs/reference.md](docs/reference.md),
   [SECURITY.md](SECURITY.md), [examples/zsmbd.conf](examples/zsmbd.conf)).
