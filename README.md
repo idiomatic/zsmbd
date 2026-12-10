@@ -16,6 +16,29 @@ file you can read and edit.
 >
 > Significant portions of this code have been authored by AI.
 
+[docs/reference.md](docs/reference.md) is the complete reference, and
+this page explains it; [ARCHITECTURE.md](ARCHITECTURE.md) explains how
+it works inside, [SECURITY.md](SECURITY.md) what it trusts, and
+[DEVELOPMENT.md](DEVELOPMENT.md) how to build, test, and work on it. The
+protocol specifications zsmbd follows are in
+[docs/specifications](docs/specifications/README.md). The server is
+the libsmbd library, which other programs, in Zig or C, can embed; see
+[its guide](src/smb/README.md).
+
+## What it is
+
+- **SMB 3.1.1 only,** signed by default, encrypted on request, for
+  current macOS, Windows, and Linux clients.
+- **Users** sign in with a password (NTLMv2); everyone signed in can
+  reach every share. Guests are possible where signing is off.
+- **One text file** holds the settings, users, and shares; commands
+  and the web console edit it, and a running server picks up changes.
+- **Runs as one user:** started as root for port 445, it drops to the
+  account `--user` names; files clients create are that account's.
+- **Not supported:** SMB 1, 2, and 3.0; domains and Kerberos;
+  per-file permissions (Windows ACLs); oplocks and leases;
+  multichannel; DFS; named streams; and durable handles.
+
 ## Quick start
 
 **1. Get zsmbd.** Download the archive for your system from the
@@ -389,9 +412,7 @@ as passwords. To keep a config in a repository without them, keep the
 cat zsmbd.conf users.conf | zsmbd --config - serve
 ```
 
-## Reference
-
-### Commands
+## Commands
 
 `zsmbd help` prints every command's synopsis; the
 [reference](docs/reference.md#usage) has the same text.
@@ -406,7 +427,7 @@ cat zsmbd.conf users.conf | zsmbd --config - serve
 - **Exit codes:** 0 on success, 1 on failure, and 2 for a mistyped
   command, printing its synopsis.
 
-### Ports and users
+## Ports and users
 
 As root, `serve` listens on port 445, the one clients use; otherwise on
 4450, which macOS reaches as `smb://HOST:4450/files` and Linux with
@@ -419,7 +440,7 @@ then runs as NAME before handling any request; NAME must be able to
 read the config file, else `serve` exits 1. Keep it in a directory NAME
 owns: root's commands then leave the file NAME's.
 
-### How commands reach the server
+## How commands reach the server
 
 The commands and the console edit the config file, then tell a running
 server through a socket beside it (`zsmbd.conf.sock`), so give them the
@@ -428,7 +449,7 @@ command refuses to change this one, since the server wouldn't see it.
 With no server running, changes wait in the file. `--socket PATH` moves
 the socket, and `--socket none` turns it off.
 
-### Serving from stdin, and temporary shares
+## Serving from stdin, and temporary shares
 
 For demos, tests, CI, and containers, `serve` can take its config on
 stdin, and shares on its command line, all kept in memory until it
@@ -450,65 +471,40 @@ zsmbd --config - serve \
 Without `--config`, `serve` starts empty and keeps everything in
 memory.
 
-### Stopping
+## Stopping
 
 Ctrl-C or SIGTERM stops `serve`: it disconnects its clients (closing
 their files, so files deleted while open go) and exits 0. A second
 signal ends it at once. `zsmbd web` stops the same way.
 
-## Security
+## Limits worth knowing
 
-- **Passwords:** clients sign in with NTLMv2; the config file keeps
-  each password's NT hash, which is as good as the password, so the
-  file stays mode 0600 and zsmbd warns when others can read it.
-- **Signing** is required by default, so a client and zsmbd each know
-  the other's messages weren't altered; `encrypt yes` hides them too.
-- **Password guessing:** failed sign-ins are answered at most one per
-  500 ms per client host, however many connections it opens.
-- **Shares stay shut:** a client can't reach outside a share, and
-  links inside it lead only within it.
-- **Root:** run the server with `--user` or as a service user, not as
-  root. As root, it refuses files with more than one hard link, since
-  a local user could have linked in one they can't read.
-- **Web console:** only on this machine by default; its sign-in link is
-  as good as a password until `zsmbd web` stops.
+zsmbd's memory and descriptors stay bounded whatever clients send.
+A host is an IPv4 address or an IPv6 /64:
 
-[SECURITY.md](SECURITY.md) maps what zsmbd trusts and how it guards the
-rest.
+| What | Each | In all |
+|---|---|---|
+| Connections | 256 per host | 1,024 |
+| Failed sign-ins | one answered per 500 ms per host | |
+| Open files and folders | a quarter of the descriptor limit per connection (16 to 16,384) | the descriptor limit, less one per allowed connection and 64 more |
+| Web console connections | 16 per host | 64 |
 
-## Status
+- **Sign-in deadline:** a connection that hasn't signed in within 60
+  seconds is dropped.
+- **Slow clients:** once a message starts, it must arrive (or be taken)
+  within 60 seconds plus its size at 16 KiB/s.
+- **Passwords:** the config file keeps each password's NT hash, which is
+  as good as the password, so it stays mode 0600, and zsmbd warns when
+  group or others have any access to it.
+- **Root:** run the server with `--user` or as a service user. As root,
+  it refuses files with more than one hard link, since a local user
+  could have linked in one they can't read.
+- **Web console:** only on this machine by default, without TLS; its
+  sign-in link is as good as a password until `zsmbd web` stops.
 
-zsmbd is early, but it serves real clients:
-
-- **Linux:** `smbclient` and the kernel's client pass automated
-  [interoperability tests](test/interop/README.md).
-- **macOS 27.2 and Windows 11:** a test client checks each in a VM
-  ([test/clients](test/clients/README.md)), and Finder and File
-  Explorer browse and edit shares, checked by hand.
-- **CI** builds and tests on Fedora, Alpine, and macOS, and fuzzes the
-  parsers.
-
-**Not supported:** SMB 1, 2, and 3.0 (only 3.1.1); domains and
-Kerberos; per-file permissions (Windows ACLs); oplocks and leases;
-multichannel; DFS; named streams; and durable handles.
-
-## For developers
-
-- [src/smb/README.md](src/smb/README.md): libsmbd, the server as a
-  library for Zig or C.
-- [docs/reference.md](docs/reference.md): what zsmbd does, completely: requirements, limits, and decisions.
-- [AGENTS.md](AGENTS.md): a map of the docs, for agents.
-- [ARCHITECTURE.md](ARCHITECTURE.md): design, modules, and status.
-- [DEVELOPMENT.md](DEVELOPMENT.md): plans not yet built.
-- [SECURITY.md](SECURITY.md): attack surface and secrets.
-- [CHANGELOG.md](CHANGELOG.md): changes by version.
-- [test/interop](test/interop/README.md),
-  [test/clients](test/clients/README.md), and
-  [test/torture](test/torture/README.md): client and protocol tests.
-- [docs/specifications](docs/specifications/README.md): the protocol
-  specifications.
-
-`zig build test` runs the tests; `zig build lib` makes libsmbd for C.
+The rest, with every accepted weakness, is in the
+[reference](docs/reference.md); what has been tested, and with which
+clients, is in [ARCHITECTURE.md](ARCHITECTURE.md) section 13.
 
 ## How it was made
 
