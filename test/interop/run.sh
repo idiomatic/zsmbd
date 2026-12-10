@@ -420,7 +420,7 @@ web_readonly_drops_mount() {
     echo "$out" | grep -q '"disconnected":1' && sleep 1 && refused touch "$M/ro3"
 }
 
-# ---- serve --user: root binds port 445, then runs as $AS
+# ---- serve --run-as: root binds port 445, then runs as $AS
 
 AS=nobody
 U="$W/as"
@@ -438,14 +438,14 @@ start_as_user() {
     # Port 445, which only root may bind; then $AS. An ephemeral share,
     # which only serve knows, shows whether the CLI reached it.
     "$BIN" --config "$U/zsmbd.conf" serve \
-        --smb 127.0.0.1:445 --user "$AS" --share "eph $U/data" \
+        --smb 127.0.0.1:445 --run-as "$AS" --share "eph $U/data" \
         >"$W/as.log" 2>&1 &
     SP=$!
     n=0
     until grep -qF "zsmbd: running as $AS" "$W/as.log" 2>/dev/null; do
         n=$((n + 1))
         if [ $n -gt 100 ] || ! kill -0 "$SP" 2>/dev/null; then
-            echo "zsmbd --user did not start:"
+            echo "zsmbd --run-as did not start:"
             cat "$W/as.log"
             exit 1
         fi
@@ -505,7 +505,7 @@ as_user_stops() {
 # A config file $AS can't read fails at startup, with exit status 1.
 as_user_unreadable_config_fails() {
     chown root "$U/zsmbd.conf"
-    timeout -k 5 $LIMIT "$BIN" --config "$U/zsmbd.conf" --socket none serve --smb 127.0.0.1:0 --user "$AS" </dev/null >"$W/as2.log" 2>&1
+    timeout -k 5 $LIMIT "$BIN" --config "$U/zsmbd.conf" --socket none serve --smb 127.0.0.1:0 --run-as "$AS" </dev/null >"$W/as2.log" 2>&1
     st=$?
     chown "$AS" "$U/zsmbd.conf"
     cat "$W/as2.log"
@@ -513,10 +513,10 @@ as_user_unreadable_config_fails() {
 }
 
 as_user_needs_root() {
-    out=$(timeout -k 5 $LIMIT setpriv --reuid="$AS" --regid="$(id -g "$AS")" --init-groups "$BIN" serve --smb 127.0.0.1:0 --user root </dev/null 2>&1)
+    out=$(timeout -k 5 $LIMIT setpriv --reuid="$AS" --regid="$(id -g "$AS")" --init-groups "$BIN" serve --smb 127.0.0.1:0 --run-as root </dev/null 2>&1)
     st=$?
     echo "$out"
-    [ "$st" -eq 1 ] && echo "$out" | grep -q -- "--user needs root"
+    [ "$st" -eq 1 ] && echo "$out" | grep -q -- "--run-as needs root"
 }
 
 # ---------------------------------------------------------------- run
@@ -619,7 +619,7 @@ echo "== stopping"
 stop_server
 t web-stops-cleanly web_stops_cleanly
 
-echo "== serve --user $AS"
+echo "== serve --run-as $AS"
 # $AS reaches its own files through $W.
 chmod 711 "$W"
 mkdir -p "$U/data"

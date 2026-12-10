@@ -26,7 +26,7 @@ accepted as a limit (noted where it applies, with why).
 | Security review | Untrusted SMB clients (before and after signing in), share confinement and symlink races, authentication and crypto, resource limits, the web console, the control socket, secrets at rest, and the CI and release supply chain | 2026-12-08 | `831ddef` |
 | Code review | libsmbd and zsmbd: correctness, clarity, and conformance to [docs/reference.md](docs/reference.md) and the [specifications](docs/specifications/README.md) | 2026-12-08 | `831ddef` |
 | Documentation audit | Every document against current behavior and [docs/reference.md](docs/reference.md) | 2026-12-10 | `23f3dfd` |
-| Interoperability | Current macOS (`mount_smbfs`) and Windows (mapped drives) clients in VMs, running `zsmbw client` ([test/clients](test/clients/README.md)), and Finder and Explorer by hand, with captures; [test/interop](test/interop/README.md) covers Linux in CI; `zsmbt` under `--profile samba` and `--profile windows` against those servers | 2026-12-08 (macOS 27.2, Windows 11: `zsmbw` and `serve --user` as root at `67de542`; Finder and Explorer by hand) | `633ee8f` |
+| Interoperability | Current macOS (`mount_smbfs`) and Windows (mapped drives) clients in VMs, running `zsmbw client` ([test/clients](test/clients/README.md)), and Finder and Explorer by hand, with captures; [test/interop](test/interop/README.md) covers Linux in CI; `zsmbt` under `--profile samba` and `--profile windows` against those servers | 2026-12-08 (macOS 27.2, Windows 11: `zsmbw` and `serve --run-as` as root at `67de542`; Finder and Explorer by hand) | `633ee8f` |
 | Performance baseline | Sequential read and write throughput (signed and encrypted), metadata-heavy work (Finder listings, `git status`, `rsync`), server-side copies, and latency by connection count, from Linux and macOS clients; profile the hot paths; record the numbers here ([Performance baseline](#performance-baseline)) | 2026-12-07 (Linux and macOS clients; no Finder) | `d8b36fb` |
 | Crash consistency | Kill `serve` at many points (mid-write, mid-rename, during a config-file rewrite, with delete-on-close pending); check the store, the text files, and the shares afterward, and that clients reconnect | Never | |
 | Fuzzing campaign | Long ReleaseSafe `--fuzz` runs of every target ([Fuzzing](#fuzzing)), on macOS and Linux, beyond CI's weekly 5 hours; triage and fix what's found | Never | |
@@ -109,7 +109,7 @@ Bugs fuzzing found, since fixed:
    (frames, compounds, credits, the fail-closed signature check,
    deadlines); the handshake against an in-test NTLMv2 client; the
    activity JSON byte for byte; the control socket (a live listener,
-   stalled peers, root's owner trust); `serve --user`; the console API;
+   stalled peers, root's owner trust); `serve --run-as`; the console API;
    and the lifecycle. libsmbd's tests (all of `smb/` and `shared/`)
    build from [src/smbd.zig](src/smbd.zig) in their own binary, against
    an in-memory `TestHost`. Also the fuzz targets' fixed inputs, the
@@ -200,7 +200,7 @@ check are done. Still open, all minor:
   ([server.zig](src/smb/server.zig), `staleOnShare`); TREE_CONNECT walks
   the root three times; `Server.init` wipes its digest key only after
   returning a copy.
-* **Local and supply chain:** `serve --user`'s account can block the
+* **Local and supply chain:** `serve --run-as`'s account can block the
   control socket by making all 36 `.N` names first; under macOS's bash
   3.2 an uppercase pin passes zig.sh's form check (the hash comparison
   still fails it); the tag job matches the version as a regular
@@ -390,12 +390,12 @@ that lets an administrator who trusts every local user who can write the
 share's volume open them anyway. Undecided: a per-share option in the
 config file (a share option, say `links`, shown by `zsmbd share` and the
 console) or one for `serve`; its name; and whether it warns at start, as
-a root `serve` without `--user` does. libsmbd gets it through `Share` (or
+a root `serve` without `--run-as` does. libsmbd gets it through `Share` (or
 `Config`), replacing `Server.refuse_linked`'s fixed rule.
 
 ### One-user mode: share access lists
 
-Each `serve` already does all file access as one OS user (`--user NAME`,
+Each `serve` already does all file access as one OS user (`--run-as NAME`,
 or whoever started it), so every login with a password reaches every
 share with the same rights: a login is only another password for one
 identity. One-user mode makes that the model and gives logins meaning
@@ -429,7 +429,7 @@ per share, with an optional list of the logins a share admits.
 * **libsmbd:** `Share.users: []const []const u8` (empty: everyone);
   [smbd.h](include/smbd.h)'s share struct gains a pointer and count of
   strings, copied in. The C interface is unstable before 1.0.
-* **Kept as they are:** a root `serve` without `--user` (it warns);
+* **Kept as they are:** a root `serve` without `--run-as` (it warns);
   merged identity, so files a login creates are the OS user's; no new
   logging of which login changed what.
 * **`serve --share`:** ephemeral shares admit every user for now; its

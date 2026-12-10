@@ -607,15 +607,15 @@ test "usage for one command" {
     try std.testing.expect(std.mem.indexOf(u8, s, "hash [LOGIN]") != null);
     try std.testing.expect(std.mem.indexOf(u8, s, "share") == null);
     try std.testing.expect(Command.parse("share") == .share and Command.parse("shares") == null);
-    // serve's continuation lines, --user among them, stay with serve.
+    // serve's continuation lines, --run-as among them, stay with serve.
     var sbuf: [2048]u8 = undefined;
     var sw: Io.Writer = .fixed(&sbuf);
     try printUsage(&sw, .serve);
-    try std.testing.expect(std.mem.indexOf(u8, sw.buffered(), "[--user NAME]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sw.buffered(), "[--run-as NAME]") != null);
     var ubuf: [2048]u8 = undefined;
     var uw: Io.Writer = .fixed(&ubuf);
     try printUsage(&uw, .user);
-    try std.testing.expect(std.mem.indexOf(u8, uw.buffered(), "--user NAME") == null);
+    try std.testing.expect(std.mem.indexOf(u8, uw.buffered(), "--run-as NAME") == null);
 }
 
 test "set lists, shows, and sets, as config-file lines" {

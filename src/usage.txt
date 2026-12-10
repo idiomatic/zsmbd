@@ -5,7 +5,7 @@ usage: zsmbd [--config FILE|-] [--socket PATH] COMMAND
           default: 0.0.0.0:445 (0.0.0.0:4450 as user)
         [--share 'NAME PATH [OPTION...]']
           ephemeral
-        [--user NAME]
+        [--run-as NAME]
           as root: run as NAME once its ports
           are bound
   set [KEY [VALUE]]
@@ -49,10 +49,10 @@ without its "share"; PATH may be relative) live in
 memory, can't change, and can't take a stored share's
 name.
 
-serve --user NAME, started as root, binds its ports,
+serve --run-as NAME, started as root, binds its ports,
 then runs as NAME (with NAME's groups) before handling
 any request, so NAME must be able to read the --config
-file; without --user, a root serve warns at start.
+file; without --run-as, a root serve warns at start.
 
 Passwords are read from stdin, one per line, without
 echo at a terminal.

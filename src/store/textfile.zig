@@ -223,7 +223,7 @@ pub const File = struct {
     /// another user owns or can write, where that user could have swapped
     /// in any file, the file goes to the directory's owner, new or not,
     /// and no group or others may write it: so the store directory of
-    /// `serve --user NAME` keeps files NAME can read.
+    /// `serve --run-as NAME` keeps files NAME can read.
     pub fn write(f: *File, data: []const u8, mode: Mode) Error!void {
         const read = f.stamp;
         // On failure, the next lookup rereads the file.
@@ -680,7 +680,7 @@ test "as root, a file in a directory another user owns goes to that user" {
     // which glibc's fchmod refuses (EBADF).
     try tmp.dir.setFilePermissions(testing.io, ".", .fromMode(0o755), .{});
     const nobody = 65534;
-    // NAME's store directory, as `serve --user NAME` needs it.
+    // NAME's store directory, as `serve --run-as NAME` needs it.
     try tmp.dir.createDir(testing.io, "name", .default_dir);
     // By name, as the directory's own descriptor would be O_PATH on Linux
     // (glibc's fchown refuses it), and `Dir.setFileOwner` isn't written yet.

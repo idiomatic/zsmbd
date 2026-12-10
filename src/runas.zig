@@ -1,4 +1,4 @@
-//! `serve --user NAME`: the account `serve` becomes once it has done what
+//! `serve --run-as NAME`: the account `serve` becomes once it has done what
 //! needs root (bound its SMB listener, raised its descriptor limit, made
 //! its control socket), before it handles a request. NAME is a user name
 //! only, looked up with getpwnam(3); a numeric user ID isn't accepted.
@@ -33,7 +33,7 @@ pub fn lookup(name: [:0]const u8) ?Account {
     return .{ .name = name, .uid = pw.uid, .gid = pw.gid };
 }
 
-/// What `--user` does, given the effective user ID `serve` started with.
+/// What `--run-as` does, given the effective user ID `serve` started with.
 pub const Plan = enum {
     /// Root becoming another user.
     drop,

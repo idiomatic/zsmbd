@@ -345,7 +345,7 @@ pub const Listener = struct {
     hooks: Hooks,
     accepting: Io.Future(void) = undefined,
 
-    /// Who a socket made by root goes to: `serve --user NAME`'s NAME,
+    /// Who a socket made by root goes to: `serve --run-as NAME`'s NAME,
     /// whose CLI and console then reach it.
     pub const Owner = struct { uid: std.posix.uid_t, gid: std.posix.gid_t };
 
@@ -558,7 +558,7 @@ const max_depth = 64;
 /// Whether a client running as user `me` trusts a control socket whose
 /// server is `peer`, at `place`: its own user's or root's, as `serve`
 /// checks its clients. `peer` is the user who called `listen`, which
-/// `serve --user NAME` does as root before it becomes NAME, so its socket
+/// `serve --run-as NAME` does as root before it becomes NAME, so its socket
 /// is root's to every client. For root, also a socket bound by the user
 /// who owns its file (a `serve` started as that user, as systemd's
 /// `AmbientCapabilities` runs it), provided no third user could have put

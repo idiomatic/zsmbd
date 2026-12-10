@@ -28,7 +28,7 @@ pub fn run(c: *Cli) !void {
             smb_addr = try c.need()
         else if (std.mem.eql(u8, opt, "--share"))
             spec.addShare(try c.need()) catch |e| return badSpec(opt, e)
-        else if (std.mem.eql(u8, opt, "--user"))
+        else if (std.mem.eql(u8, opt, "--run-as"))
             user_arg = try c.need()
         else
             return error.Usage;
@@ -87,29 +87,29 @@ pub fn run(c: *Cli) !void {
     std.log.info("zsmbd: stopped", .{});
 }
 
-// ---------------------------------------------------------------- --user
+// ---------------------------------------------------------------- --run-as
 
-/// The account `--user NAME` names, when `serve` must become it; null
+/// The account `--run-as NAME` names, when `serve` must become it; null
 /// when it already is (a no-op). Exit 2 for a NAME of the wrong form, else
 /// exit 1 (an unknown user, or another user without root).
 fn dropTarget(name: []const u8, buf: []u8) !?runas.Account {
     runas.checkName(name) catch |e| switch (e) {
         error.Empty => {
-            std.debug.print("zsmbd: --user: give a user name\n", .{});
+            std.debug.print("zsmbd: --run-as: give a user name\n", .{});
             return error.Usage;
         },
     };
     const z = std.fmt.bufPrintSentinel(buf, "{s}", .{name}, 0) catch {
-        std.debug.print("zsmbd: --user: no such user {s}\n", .{name});
+        std.debug.print("zsmbd: --run-as: no such user {s}\n", .{name});
         return error.Reported;
     };
     const a = runas.lookup(z) orelse {
-        std.debug.print("zsmbd: --user: no such user {s} (give a user name, not a number)\n", .{name});
+        std.debug.print("zsmbd: --run-as: no such user {s} (give a user name, not a number)\n", .{name});
         return error.Reported;
     };
     const euid = std.c.geteuid();
     return switch (runas.plan(euid, a.uid) catch {
-        std.debug.print("zsmbd: --user needs root (serve runs as user ID {d}; omit --user to run as yourself)\n", .{euid});
+        std.debug.print("zsmbd: --run-as needs root (serve runs as user ID {d}; omit --run-as to run as yourself)\n", .{euid});
         return error.Reported;
     }) {
         .drop => a,
@@ -147,27 +147,27 @@ fn checkReadable(c: *Cli, f: *const TextFile, a: runas.Account) error{Reported}!
         if (d.openFile(c.io, f.name, .{})) |file| file.close(c.io) else |e| switch (e) {
             error.FileNotFound => {},
             else => {
-                std.log.err("--user {s}: cannot read {s}: {s}; {s} must be able to read {s}", .{ a.name, f.path, @errorName(e), a.name, what });
+                std.log.err("--run-as {s}: cannot read {s}: {s}; {s} must be able to read {s}", .{ a.name, f.path, @errorName(e), a.name, what });
                 return error.Reported;
             },
         }
     }
     const src = c.db.source(c.gpa) catch {
         var buf: [512]u8 = undefined;
-        std.log.err("--user {s}: {s}; {s} must be able to read {s}", .{ a.name, c.db.problem(&buf), a.name, what });
+        std.log.err("--run-as {s}: {s}; {s} must be able to read {s}", .{ a.name, c.db.problem(&buf), a.name, what });
         return error.Reported;
     };
     store.freeSource(c.gpa, src);
 }
 
-/// Warned once, at the start of a root `serve` without `--user`.
+/// Warned once, at the start of a root `serve` without `--run-as`.
 fn warnRoot() void {
     const how = switch (@import("builtin").os.tag) {
         .linux => "; or run serve as that user with cap_net_bind_service (setcap, or systemd's AmbientCapabilities)",
         .macos => "; or run serve as that user: macOS lets any user listen on port 445 of all addresses (0.0.0.0)",
         else => "",
     };
-    std.log.warn("serve runs as root, so it handles SMB requests, and users' file access, with root's privileges; give --user NAME to run as NAME once its ports are bound{s}", .{how});
+    std.log.warn("serve runs as root, so it handles SMB requests, and users' file access, with root's privileges; give --run-as NAME to run as NAME once its ports are bound{s}", .{how});
 }
 
 /// Set the soft descriptor limit to the most the process can open, so

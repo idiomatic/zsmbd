@@ -21,7 +21,7 @@ usage: zsmbd [--config FILE|-] [--socket PATH] COMMAND
           default: 0.0.0.0:445 (0.0.0.0:4450 as user)
         [--share 'NAME PATH [OPTION...]']
           ephemeral
-        [--user NAME]
+        [--run-as NAME]
           as root: run as NAME once its ports
           are bound
   set [KEY [VALUE]]
@@ -65,10 +65,10 @@ without its "share"; PATH may be relative) live in
 memory, can't change, and can't take a stored share's
 name.
 
-serve --user NAME, started as root, binds its ports,
+serve --run-as NAME, started as root, binds its ports,
 then runs as NAME (with NAME's groups) before handling
 any request, so NAME must be able to read the --config
-file; without --user, a root serve warns at start.
+file; without --run-as, a root serve warns at start.
 
 Passwords are read from stdin, one per line, without
 echo at a terminal.
@@ -113,10 +113,10 @@ a link when it starts.
 * **Names:** lookups fall back to Unicode simple case folding (statuses C and S); a macOS volume answers first with its own matching. On macOS, host paths use the names stored on disk, so a file reached by any spelling has one host path (§7.7).
 * **Opens:** each acts on its own name in its own share: deleting or renaming a symlink acts on the link, as Windows and Samba do, and a hard link reached through two shares changes only through the share it was opened in. A rename gives every handle of the name its new name, in any spelling the file system folds together (§6, §7.6).
 * **Share roots:** resolved at each TREE_CONNECT as realpath(3) does (relative paths from the current directory), following a symlink only where trusted ([shared/trust.zig](../src/shared/trust.zig)): its directory belongs to root or the server's effective user, no group or others can write it, and it isn't at or beneath another share's root. Otherwise the share is unavailable (`STATUS_BAD_NETWORK_NAME`, logged) (§7.5, §7.7).
-* **Hard links as root:** while running as root, opening a file (not a directory) with more than one hard link is refused (`STATUS_ACCESS_DENIED`), checked on the opened descriptor before anything acts on it; a local user may have linked in any file on the volume. `serve --user NAME` serves them (§7.7).
+* **Hard links as root:** while running as root, opening a file (not a directory) with more than one hard link is refused (`STATUS_ACCESS_DENIED`), checked on the opened descriptor before anything acts on it; a local user may have linked in any file on the volume. `serve --run-as NAME` serves them (§7.7).
 * **Races:** a final name swapped for a FIFO, a device, or another kind than planned is refused; a rename walks again when another rename came between its walk and the server lock (up to 8 times, then `STATUS_ACCESS_DENIED`) (§7.7).
 * **Deletes:** the read-only attribute refuses delete-on-close and FileDispositionInformation; FileDispositionInformationEx with `FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE` (MS-FSCC 2.4.11.2) deletes anyway (§7.6).
-* **Limit:** as root, files hard-linked within a share (backups, `git clone --local`) can't be opened either, though they are listed; run `serve --user NAME`.
+* **Limit:** as root, files hard-linked within a share (backups, `git clone --local`) can't be opened either, though they are listed; run `serve --run-as NAME`.
 * **Limit:** a share's path, or a store file's, through a symlink in a directory another user owns or can write (`/tmp`, a user's home under a root `serve`) is refused; give the real path. On macOS, an ACL letting others write a directory isn't seen, so a link there counts as trusted.
 * **Limit:** an open's descriptor follows its file if a local user moves it out of the share; an absolute link target must spell the share's root canonically; and file system calls bypass `std.Io` (it lacks device numbers, birth times, allocated sizes, `statvfs`, and `pathconf`), so they can't be canceled.
 * **Limit:** a share root moved or replaced while trees are connected keeps serving those trees from the directory they connected to, while their opens' saved paths are re-walked at the old path; clients see the change on reconnecting.
@@ -142,8 +142,8 @@ a link when it starts.
 * **Setting values:** a setting's value is checked only for control characters at load; an invalid one (`set encrypt maybe`) is shown as written, `serve` refuses to start with it (exit 1), and a running `serve` keeps its old settings.
 * **Reads:** walk the path as writes do, open only a regular file without waiting (a FIFO is refused), and, in a directory whose links aren't trusted, refuse a file with another hard link (§4).
 * **Writes:** replace the file atomically, synced, then its directory synced (a failed sync is an error, unless the file system refuses directory syncs), after walking from `/` and keeping a symlink only where trusted (by the writer's effective user; a link elsewhere, to a missing file, or past 40 is refused). A file replaced or changed since it was read (inode, size, or modification time) is refused: try again. Every write renders the whole file, then parses it back before writing, so nothing is written that wouldn't load (§4).
-* **Modes and owners:** an edit keeps the file's mode, at most 0600, and, in a directory whose links aren't trusted, clears group and others' write; a new file is 0600; only a write makes a missing directory. As root, a file in a root-owned directory no group or others can write keeps its owner (new files are root's); elsewhere it gets the directory's owner and group, so `serve --user NAME`'s files stay NAME's (§4).
-* **Limit:** in a root-owned, group-writable directory (`root:GROUP 2770`), a root edit leaves the config file `root:GROUP` 0600, which `serve --user NAME` can't read, so its next start exits 1; give NAME the directory.
+* **Modes and owners:** an edit keeps the file's mode, at most 0600, and, in a directory whose links aren't trusted, clears group and others' write; a new file is 0600; only a write makes a missing directory. As root, a file in a root-owned directory no group or others can write keeps its owner (new files are root's); elsewhere it gets the directory's owner and group, so `serve --run-as NAME`'s files stay NAME's (§4).
+* **Limit:** in a root-owned, group-writable directory (`root:GROUP 2770`), a root edit leaves the config file `root:GROUP` 0600, which `serve --run-as NAME` can't read, so its next start exits 1; give NAME the directory.
 * **Limit:** keeping a config in version control keeps its NT hashes there too; serve one from stdin (`--config -`) to keep them out.
 * **Limit:** two processes writing the config file at once can lose one's change.
 
@@ -153,7 +153,7 @@ a link when it starts.
 * **set:** no KEY lists the four settings as `set` lines, values in effect (defaults included, the default server name as clients see it); KEY alone shows one; KEY VALUE sets it.
 * **user:** no NAME lists users as `user NAME passwd` or `user NAME nopasswd` (whether it has a password; never a hash); NAME alone shows it, or adds it without a password; `passwd` (prompted) and `nopasswd` set or clear the password, adding a missing user in the same write; `del` deletes. Adding prints `zsmbd: added user NAME` on stderr, so a mistyped name shows.
 * **share:** no NAME lists shares as `share` lines, ephemeral ones commented out after a note; NAME alone shows it. Otherwise PATH (the field after NAME, if it starts with `/`; an existing directory) and OPTIONs (`ro` or `rw`, `guest` or `noguest`, `comment=TEXT`, empty clearing; each at most once) change only what they give; a missing share needs PATH, and adding prints `zsmbd: added share NAME`; `del` alone deletes.
-* **Storage flag:** `--config FILE`, required by `user`, `share`, `set`, and `web`; `--config -` works only with `serve`. Other flags: listen addresses, `--socket`, `serve --share`, and `serve --user`; each new flag needs a reason.
+* **Storage flag:** `--config FILE`, required by `user`, `share`, `set`, and `web`; `--config -` works only with `serve`. Other flags: listen addresses, `--socket`, `serve --share`, and `serve --run-as`; each new flag needs a reason.
 * **Secrets:** never in argv. SMB passwords enter only through the CLI (one line of stdin, unechoed at a terminal) or the console, and are hashed; NT hashes enter only through the config file and `--config -`.
 * **Exit codes:** usage errors (an unknown field, an extra argument, a listen host that isn't an IP address) print that command's synopsis and exit 2; other failures exit 1.
 * **Behavior:** unknown commands and `hash` open no store; without a running `serve` the CLI says nothing about it; `zsmbd user` and `zsmbd share` list a running `serve`'s users and shares, else the store's; `hash LOGIN` prints a `user` line.
@@ -161,17 +161,17 @@ a link when it starts.
 ## serve
 * **Defaults:** SMB `0.0.0.0:445` for root, else `:4450`.
 * **Ephemeral shares:** `serve --share 'NAME PATH [OPTION...]'`, a share line without its `share` (split and quoted as the file is; PATH always second, and may be relative), live in memory; nothing changes or deletes them (the console answers 409 and disables their controls). One given a stored share's name is refused, and `serve` exits 1 (§4).
-* **Privileges:** as root, `serve --user NAME` raises `RLIMIT_NOFILE`, binds SMB, makes the control socket and gives it to NAME (never through a path NAME could redirect; if a step fails there is no socket and `serve` warns), then calls `initgroups`, `setgid`, and `setuid` and verifies them (real and effective IDs NAME's; `setuid(0)` fails) before handling any request. NAME must be able to read `--config` (else exit 1); `--config -` is read before the drop (§2).
-* **--user NAME:** a user name (empty is a usage error); naming yourself is a no-op; naming another user without root exits 1. A root `serve` without `--user` warns once.
+* **Privileges:** as root, `serve --run-as NAME` raises `RLIMIT_NOFILE`, binds SMB, makes the control socket and gives it to NAME (never through a path NAME could redirect; if a step fails there is no socket and `serve` warns), then calls `initgroups`, `setgid`, and `setuid` and verifies them (real and effective IDs NAME's; `setuid(0)` fails) before handling any request. NAME must be able to read `--config` (else exit 1); `--config -` is read before the drop (§2).
+* **--run-as NAME:** a user name (empty is a usage error); naming yourself is a no-op; naming another user without root exits 1. A root `serve` without `--run-as` warns once.
 * **Signals:** SIGTERM and SIGINT stop `serve` (libsmbd `stop`, then the control socket) and `web`, exiting 0; a second signal kills at once.
 * **Tightening changes:** share, user, and settings changes that tighten disconnect the affected connections: read-only on, guests off, a moved or deleted share, a user without an SMB password or with a changed one (an overlapping logon checks the hash again), `signing_required` on (connections whose NEGOTIATE didn't require signing), or `encrypt` on (every session). Relaxing changes apply to new connections (§6, §8).
 * **Limit:** when NAME can't write the socket's directory, the socket stays behind at stop and the next start replaces it; on musl, NAME comes from `/etc/passwd` and `/etc/group` only (no NSS).
 * **Limit:** a stored share that later takes an ephemeral share's name (a hand edit, or the CLI, which can't see ephemeral shares) is left out of `serve`'s lists until it restarts.
-* **Limit:** a root `serve` without `--user` handles requests as root: SMB parsing runs as root, file access inside a share is root's (files with another hard link refused), a share may be `/`, and the console's token then amounts to root on the host; bind port 445 as a user instead with `setcap cap_net_bind_service` or systemd's `AmbientCapabilities`, or use `--user`.
+* **Limit:** a root `serve` without `--run-as` handles requests as root: SMB parsing runs as root, file access inside a share is root's (files with another hard link refused), a share may be `/`, and the console's token then amounts to root on the host; bind port 445 as a user instead with `setcap cap_net_bind_service` or systemd's `AmbientCapabilities`, or use `--run-as`.
 
 ## Control socket
 * **Where:** a Unix socket beside `serve`'s config file (`FILE.sock`; none for an in-memory store); `--socket PATH|none` overrides; a path over 100 bytes disables it (`serve` warns) (§8).
-* **Trust:** mode 0600; `serve` answers only its own user or root. A client trusts a socket bound by itself or root (so `serve --user`'s); a root client also one bound by the socket file's owner when every directory up to `/` belongs to root or that owner and no group or others can write it (§8).
+* **Trust:** mode 0600; `serve` answers only its own user or root. A client trusts a socket bound by itself or root (so `serve --run-as`'s); a root client also one bound by the socket file's owner when every directory up to `/` belongs to root or that owner and no group or others can write it (§8).
 * **Requests:** one line of at most 256 bytes: `share NAME`, `user NAME` (NAME 1 to 128 bytes, no control characters), `settings`, `kick ID`, `list users`, `list shares`, `list activity`, or `list sources` (one line: the config file's canonical absolute path, `memory`, or `stdin`). A change re-reads the store and applies the tightening rule. Each read and write gives up after 2 s at both ends.
 * **Replies:** `ok N` (for `settings`, the connections a tightened setting dropped); `err TEXT`; or `list N` and N lines, at most 1 MiB in all.
 * **Errors:** `err` is a refusal (`empty request`, `bad request`, `unknown command`, `no such connection`, `the config file's path has control characters`) or a change or list `serve` couldn't make (`it can't read its config file: PROBLEM`, or `; its log says why`, `out of memory`, or an error name).

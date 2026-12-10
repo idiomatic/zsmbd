@@ -459,7 +459,7 @@ pub const Server = struct {
     /// permission on it on macOS, or on Linux without
     /// fs.protected_hardlinks) can't have it served. Null, the default,
     /// asks at each open (`refusesLinked`), so a host that drops root after
-    /// `init` (`serve --user`) serves them; tests set it.
+    /// `init` (`serve --run-as`) serves them; tests set it.
     refuse_linked: ?bool = null,
     /// Bumped by every host rename, under the lock: a rename that walked
     /// to its names before the lock checks it there, and walks again if

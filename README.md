@@ -34,7 +34,7 @@ the libsmbd library, which other programs, in Zig or C, can embed; see
 - **One text file** holds the settings, users, and shares; commands
   and the web console edit it, and a running server picks up changes.
 - **Runs as one user:** started as root for port 445, it drops to the
-  account `--user` names; files clients create are that account's.
+  account `--run-as` names; files clients create are that account's.
 - **Not supported:** SMB 1, 2, and 3.0; domains and Kerberos;
   per-file permissions (Windows ACLs); oplocks and leases;
   multichannel; DFS; named streams; and durable handles.
@@ -67,7 +67,7 @@ shares, users, and settings.
 and then runs as you:
 
 ```bash
-sudo zsmbd --config zsmbd.conf serve --user "$USER"
+sudo zsmbd --config zsmbd.conf serve --run-as "$USER"
 ```
 
 **4. Connect** from another machine, with the server's name or address
@@ -194,7 +194,7 @@ After=network.target
 [Service]
 ExecStart=/usr/local/bin/zsmbd \
   --config /var/lib/zsmbd/zsmbd.conf \
-  serve --user zsmbd
+  serve --run-as zsmbd
 
 [Install]
 WantedBy=multi-user.target
@@ -239,7 +239,7 @@ description="zsmbd SMB file server"
 supervisor=supervise-daemon
 command=/usr/local/bin/zsmbd
 command_args="--config /var/lib/zsmbd/zsmbd.conf
-  serve --user zsmbd"
+  serve --run-as zsmbd"
 output_log=/var/log/zsmbd.log
 error_log=/var/log/zsmbd.log
 
@@ -316,7 +316,7 @@ or give zsmbd Full Disk Access in System Settings ▸ Privacy & Security.
 
 `sudo setcap cap_net_bind_service=+ep /usr/local/bin/zsmbd` lets any
 user run `zsmbd … serve --smb 445` without root; installing a new
-binary clears it. Or start it as root with `serve --user NAME`, as in
+binary clears it. Or start it as root with `serve --run-as NAME`, as in
 the quick start.
 
 ## Which archive
@@ -434,8 +434,8 @@ As root, `serve` listens on port 445, the one clients use; otherwise on
 `-o port=4450`, but Windows can't easily. `--smb [ADDR:]PORT` picks
 another.
 
-A root `serve` without `--user` handles every request as root, and
-warns. `--user NAME` (a name, not a number) opens the port as root,
+A root `serve` without `--run-as` handles every request as root, and
+warns. `--run-as NAME` (a name, not a number) opens the port as root,
 then runs as NAME before handling any request; NAME must be able to
 read the config file, else `serve` exits 1. Keep it in a directory NAME
 owns: root's commands then leave the file NAME's.
@@ -496,7 +496,7 @@ A host is an IPv4 address or an IPv6 /64:
 - **Passwords:** the config file keeps each password's NT hash, which is
   as good as the password, so it stays mode 0600, and zsmbd warns when
   group or others have any access to it.
-- **Root:** run the server with `--user` or as a service user. As root,
+- **Root:** run the server with `--run-as` or as a service user. As root,
   it refuses files with more than one hard link, since a local user
   could have linked in one they can't read.
 - **Web console:** only on this machine by default, without TLS; its

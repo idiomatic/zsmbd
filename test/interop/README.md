@@ -17,13 +17,13 @@ config file in a temporary directory.
 
 | Group | Client | Covers |
 |---|---|---|
-| signing required | `smbclient`, `curl` | 100 MiB round trip, rename and case-insensitive lookup, 100 small files, Unicode and 200-character names, wrong password, read-only share, a root `serve` without `--user` warning, guest warning and refusal, 100 parallel sessions, web console sign-in with the token `zsmbd web` printed (and refusal of a wrong one), its session then sent as a bearer token, the console listing `serve`'s shares, an ephemeral share refused a stored share's name |
+| signing required | `smbclient`, `curl` | 100 MiB round trip, rename and case-insensitive lookup, 100 small files, Unicode and 200-character names, wrong password, read-only share, a root `serve` without `--run-as` warning, guest warning and refusal, 100 parallel sessions, web console sign-in with the token `zsmbd web` printed (and refusal of a wrong one), its session then sent as a bearer token, the console listing `serve`'s shares, an ephemeral share refused a stored share's name |
 | kernel CIFS | `mount -t cifs` | dialect 3.1.1, `cp -a`, `rsync`, `git clone`, `dd`, `truncate`, `touch`, `ls -l`, `df`, directory rename, `rm -rf` of a clone, `flock`, `fcntl` locks |
 | control socket | CLI and web console against the mount | `share NAME ro` denies writes, `rw` keeps the old view, a remount picks up the change, the console's activity shows the mount, the console's Read-only drops it, `user NAME nopasswd` drops the client |
 | encryption required | `smbclient` | traffic is encrypted, 20 parallel sessions |
 | signing off | `smbclient` | guests read a guest share, are refused elsewhere, and get no warning |
 | stopping | `kill` | each time the server is stopped (3 times), SIGTERM ends `serve` with status 0 and it removes its control socket; then `zsmbd web` exits 0 |
-| `serve --user nobody` | `smbclient`, CLI as `nobody` | with `--user`, on port 445, every thread's user and group IDs are `nobody`'s and no capability is left, a client's new file is `nobody`'s, a file with another hard link is served (only a root `serve` refuses one), the CLI as `nobody` lists `serve`'s shares through the socket, and SIGTERM ends it with status 0; an unreadable config file exits 1 and `--user root` from `nobody` exits 1 |
+| `serve --run-as nobody` | `smbclient`, CLI as `nobody` | with `--run-as`, on port 445, every thread's user and group IDs are `nobody`'s and no capability is left, a client's new file is `nobody`'s, a file with another hard link is served (only a root `serve` refuses one), the CLI as `nobody` lists `serve`'s shares through the socket, and SIGTERM ends it with status 0; an unreadable config file exits 1 and `--run-as root` from `nobody` exits 1 |
 
 46 tests in all (with the kernel group). Each server start waits for
 `serve`'s own control-socket line in its log, and the console is started

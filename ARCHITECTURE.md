@@ -57,7 +57,7 @@ everywhere, `web 8099` on localhost).
    7.6); it warns only on failure.
 2. **Listen:** binds SMB (a failure's hint from `cli.listenHint`) and
    starts the control socket.
-3. **`--user NAME`** ([runas.zig](src/runas.zig)): makes the socket NAME's
+3. **`--run-as NAME`** ([runas.zig](src/runas.zig)): makes the socket NAME's
    (section 8's Control socket), then `initgroups`, `setgid`, and `setuid`
    (process-wide), verified, and checks NAME can read each store file.
 4. **Serve:** `Server.start` accepts in an `std.Io` task, a task per
@@ -94,7 +94,7 @@ src/
   cli.zig            commands; Command, printUsage
   serve.zig          libsmbd's host; control hooks
   shutdown.zig       signals via a pipe
-  runas.zig          serve --user
+  runas.zig          serve --run-as
   smbd.zig           libsmbd's root (public API)
   smbd_c.zig         libsmbd's C interface
   shared/
@@ -290,7 +290,7 @@ creates its directory. Example: [examples/zsmbd.conf](examples/zsmbd.conf).
   a symlink (the target is replaced, the link stays) only where `trust.linksTrusted`
   ([shared/trust.zig](src/shared/trust.zig)) allows, else refusing ("it
   goes through a symbolic link in DIR, which another user can write").
-  So NAME under `serve --user NAME` can't redirect root's writes; a link
+  So NAME under `serve --run-as NAME` can't redirect root's writes; a link
   to a missing file and a 41st link are refused too.
 - **Modes and owners:** as [docs/reference.md](docs/reference.md)
   Store gives them; a file outside a trusted root-owned directory takes
@@ -981,7 +981,7 @@ The rest of [vfs.zig](src/smb/vfs.zig):
 volume into the share (macOS asks no permission; Linux only with
 `fs.protected_hardlinks`), so a root server refuses files with more than
 one link (`Server.refusesLinked`: `geteuid()` at each open, unless a test
-sets `refuse_linked`; `serve --user` serves them). `attachFile` checks
+sets `refuse_linked`; `serve --run-as` serves them). `attachFile` checks
 the opened descriptor's `fstat` before truncating or anything else,
 answering `STATUS_ACCESS_DENIED`; directories are exempt. **Limit:**
 in-share hard links too (docs/reference.md Files).
@@ -1177,7 +1177,7 @@ only it knows.
   macOS's 104. The CLI is silent about a long path.
 - **Server side.** `serve` binds with umask 0177 and checks each peer
   (`SO_PEERCRED` on Linux, `getpeereid` elsewhere).
-- **`serve --user`.** Root binds in a directory NAME may write, so it
+- **`serve --run-as`.** Root binds in a directory NAME may write, so it
   never chowns by path there, where NAME could rename a hard link over
   the name (`listenOwned`): it makes a private `.N` beside the socket (N
   one of 36 characters, tried from a random one; 0700, checked to be
@@ -1234,7 +1234,7 @@ only it knows.
 - **Lifetime.** One request at a time in an `std.Io` task;
   `Listener.stop` cancels it after the request in progress, removes the
   file, closes the socket, and frees the listener.
-- **Limit:** a socket `serve --user` leaves behind (docs/reference.md serve) is
+- **Limit:** a socket `serve --run-as` leaves behind (docs/reference.md serve) is
   replaced at the next start, since connecting is refused.
 - **CLI.** `share`, `user`, and `set` check `list sources` first (exit 1
   on a refusal, adding "--socket none skips asking" when `serve`
@@ -1322,8 +1322,8 @@ callback).
 | Volume sizes | `statvfs` | `statfs` (Darwin layout declared in [vfs.zig](src/smb/vfs.zig)) |
 | Case sensitivity | usually sensitive; the resolver falls back to a case-insensitive scan | APFS usually insensitive; the fallback rarely runs |
 | Walking directories | `O_PATH` | `O_SEARCH` (`O_EXEC`; unverified on macOS 13, falling back to read-only) |
-| `--user` lookup (`getpwnam`) | glibc: NSS; musl: `/etc/passwd` and `/etc/group` only (inferred, untested) | the system's user database |
-| Port 445 | root (then `serve --user`) or `CAP_NET_BIND_SERVICE` | any user, on `0.0.0.0` only; the built-in `smbd` must be off; `smbutil view` works only on 445 |
+| `--run-as` lookup (`getpwnam`) | glibc: NSS; musl: `/etc/passwd` and `/etc/group` only (inferred, untested) | the system's user database |
+| Port 445 | root (then `serve --run-as`) or `CAP_NET_BIND_SERVICE` | any user, on `0.0.0.0` only; the built-in `smbd` must be off; `smbutil view` works only on 445 |
 
 Build targets: macOS and Linux on x86_64 and aarch64.
 
@@ -1396,7 +1396,7 @@ taken at.
 | C interface | [smoke.c](test/c/smoke.c) passes (shared library once by hand); the header compiles as C99 and C++17. x86_64 builds fail it under Rosetta; CI checks them. |
 | `zsmbt` | 170 tests, passing on macOS at `0bdd40d`, and on Fedora and Alpine (aarch64) at `020fdbe`. |
 | Linux interop | [run.sh](test/interop/run.sh): 46 tests, passing on Fedora and Alpine (eight runs in a row at `67de542`). The kernel group's big write is direct I/O: buffered, the loopback client's dirty pages throttled the server's own writes past CIFS's 15 s send limit, about one run in three. |
-| macOS | `zsmbw client` in a macOS 27.2 VM: 36 passed, signed (AES-GMAC) and then encrypted, last at `67de542` (the server on macOS, APFS); `serve --user` as root in the VM at `67de542`: the socket NAME's, the CLI reaching it, a hard-linked file served. By hand, port 4450, signing required, last at `67e0070`: `mount_smbfs` and Finder (file operations, `rsync -a`, `ditto`, `cp -c`, exclusive `flock`, delete while open, tags in `._` files, Finder duplicate, rename, and delete, large views and copies, a 0.1 s unmount) with no server errors. Again at `633ee8f`, signing required, AES-GMAC: Finder's Connect to Server and sign-in, new folder, duplicate, rename, a tag, a 200 MB server-side copy (identical), deleting six items, CHANGE_NOTIFY from another session (a root mount) showing a new file and a renamed folder, a 3,000-file list view, and eject, with no server errors. `chmod` sends nothing without Unix extensions, so the read-only attribute is Windows's to test. macOS 15: keys and signatures checked from a capture. |
+| macOS | `zsmbw client` in a macOS 27.2 VM: 36 passed, signed (AES-GMAC) and then encrypted, last at `67de542` (the server on macOS, APFS); `serve --run-as` as root in the VM at `67de542`: the socket NAME's, the CLI reaching it, a hard-linked file served. By hand, port 4450, signing required, last at `67e0070`: `mount_smbfs` and Finder (file operations, `rsync -a`, `ditto`, `cp -c`, exclusive `flock`, delete while open, tags in `._` files, Finder duplicate, rename, and delete, large views and copies, a 0.1 s unmount) with no server errors. Again at `633ee8f`, signing required, AES-GMAC: Finder's Connect to Server and sign-in, new folder, duplicate, rename, a tag, a 200 MB server-side copy (identical), deleting six items, CHANGE_NOTIFY from another session (a root mount) showing a new file and a renamed folder, a 3,000-file list view, and eject, with no server errors. `chmod` sends nothing without Unix extensions, so the read-only attribute is Windows's to test. macOS 15: keys and signatures checked from a capture. |
 | Windows 11 | `zsmbw client` in a Windows 11 VM (arm64): 35 passed, signed (AES-GMAC) and then encrypted, last at `67de542`. By hand, build 26300 (arm64) in a VM, port 4450, signing, then encryption; last at `67e0070`, signing and then encryption: PowerShell file operations, server-side copy, robocopy, the read-only attribute (overwrite and delete refused), sharing violations, byte-range lock conflicts, delete while open, named streams refused, and Explorer (listing, Properties, new folder, rename, delete, and CHANGE_NOTIFY from another session) under the stricter access checks, and a password change dropping the mapped drive's session, with no server errors. Again at `633ee8f`, Explorer on a mapped drive, AES-GMAC: listing, new folder, folder rename, a 200 MB server-side copy (identical), Properties, the read-only attribute (the owner's write bit on the host), deleting a read-only file after Explorer's confirmation, CHANGE_NOTIFY from another logon session, and a 3,000-file listing, with no server errors. Not yet tried: guests, port 445, and Office-style locking. |
 | Embedders | zsmbd, and Humboldt in its file system VMs. |
 | Web console | The API with curl and the interop tests; the page in a browser. |
