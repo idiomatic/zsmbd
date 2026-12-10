@@ -36,7 +36,7 @@ the host), and `sub/deep/x.txt`; the read-only share gets `r.txt`.
 Serve them as `pub` and `ro`, with a user:
 
 ```bash
-zsmbd hash hal > var/clients/zsmbd.conf
+(umask 077; zsmbd hash hal > var/clients/zsmbd.conf)
 zsmbd --config var/clients/zsmbd.conf serve \
   --share 'pub var/clients/pub' \
   --share 'ro var/clients/ro ro'

@@ -23,8 +23,8 @@ accepted as a limit (noted where it applies, with why).
 
 | Task | Scope | Last done | Commit |
 |---|---|---|---|
-| Security review | Untrusted SMB clients (before and after signing in), share confinement and symlink races, authentication and crypto, resource limits, the web console, the control socket, secrets at rest, and the CI and release supply chain | 2026-12-08 | `831ddef` |
-| Code review | libsmbd and zsmbd: correctness, clarity, and conformance to [docs/reference.md](docs/reference.md) and the [specifications](docs/specifications/README.md) | 2026-12-08 | `831ddef` |
+| Security review | Untrusted SMB clients (before and after signing in), share confinement and symlink races, authentication and crypto, resource limits, the web console, the control socket, secrets at rest, and the CI and release supply chain | 2026-12-10 | `ee5299f` |
+| Code review | libsmbd and zsmbd: correctness, clarity, and conformance to [docs/reference.md](docs/reference.md) and the [specifications](docs/specifications/README.md) | 2026-12-10 | `ee5299f` |
 | Documentation audit | Every document against current behavior and [docs/reference.md](docs/reference.md) | 2026-12-10 | `23f3dfd` |
 | Interoperability | Current macOS (`mount_smbfs`) and Windows (mapped drives) clients in VMs, running `zsmbw client` ([test/clients](test/clients/README.md)), and Finder and Explorer by hand, with captures; [test/interop](test/interop/README.md) covers Linux in CI; `zsmbt` under `--profile samba` and `--profile windows` against those servers | 2026-12-08 (macOS 27.2, Windows 11: `zsmbw` and `serve --run-as` as root at `67de542`; Finder and Explorer by hand) | `633ee8f` |
 | Performance baseline | Sequential read and write throughput (signed and encrypted), metadata-heavy work (Finder listings, `git status`, `rsync`), server-side copies, and latency by connection count, from Linux and macOS clients; profile the hot paths; record the numbers here ([Performance baseline](#performance-baseline)) | 2026-12-07 (Linux and macOS clients; no Finder) | `d8b36fb` |
@@ -179,7 +179,133 @@ Bump [build.zig.zon](build.zig.zon)'s version, rename
 
 ### Review findings
 
-From the 2026-12-08 code review and security audit of `831ddef`
+From the 2026-12-10 code review and security audit of `ee5299f`
+(covering `831ddef..ee5299f`: the single config file, the record-style
+CLI, `--run-as`, held share roots, and the reference's move), in four
+parts run in parallel: the store and policy; the CLI, `serve`, and the
+control socket; libsmbd; and the web console, CI, and test tools. Each
+is marked Reproduced or Read (from code). None is High.
+
+**Medium**
+
+* **R19, quadratic config work** (Reproduced): `render` finds each
+  comment line above a later kind's first record with `lineAt`, which
+  rescans the body ([textconf.zig](src/store/textconf.zig), `render`,
+  `lineAt`), and `parse` checks duplicates with a linear `findUser`,
+  `findShare`, or `findSetting` per record. Adding a user above 20,000
+  comment lines took 32 s; loading 40,000 users took 23 s; near the
+  16 MiB cap, hours. Whoever writes the file (under `--run-as NAME`,
+  NAME) can stall root's CLI and console, and `serve` rereads under the
+  store's lock, stalling sign-ins. Fix: index line starts once; find
+  duplicates through a hash map of folded names; a test bounding the
+  work.
+* **R20, hard links under `--run-as`** (Read): after the drop,
+  `refusesLinked` is false ([server.zig](src/smb/server.zig)), so a
+  local user who can write a shared directory can hard-link in a file
+  NAME owns on the same volume (an SSH key), which clients then read or
+  overwrite; macOS, and Linux without `fs.protected_hardlinks`, allow
+  linking a file one can't read. Fix: refuse `nlink > 1` where the
+  file's directory is writable by anyone but the server's user or root,
+  as the store does; else a `Limit:` line and a SECURITY.md row.
+
+**Low**
+
+* **R21, C1 controls unescaped** (Reproduced): `names.hasBadChar`
+  refuses C0 and DEL only, so a name holding U+009B (CSI) reaches root's
+  terminal through `noteAdded` and the listings, and parse errors echo
+  file text (`unknown setting`, `appears twice`) unescaped, invalid
+  UTF-8 included. Fix: refuse C1 in names, paths, comments, and
+  settings; escape `fail`'s arguments; require UTF-8 in setting values.
+* **R22, failed reads retried per lookup** (Read): a config file that
+  fails to read (a FIFO or hard link NAME put there) leaves no stamp
+  ([textfile.zig](src/store/textfile.zig), `changed`), so every lookup
+  re-walks, fails, and logs, at a rate unauthenticated clients set, and
+  lookups fail rather than keep the last good records. Fix: treat it as
+  `markBroken` does.
+* **R23, a right password logged as a failure** (Read): after the proof
+  matches, a bad encrypted-key length
+  ([ntlm.zig](src/smb/auth/ntlm.zig), `authenticate`) or a bad
+  mechListMIC ([handshake.zig](src/smb/handshake.zig)) fails without
+  `failed` set, so it's answered at once, confirming the password
+  without a session and logging a failure. Fix: count every failure
+  after the proof as failed; check the key's length before the proof.
+* **R24, pacing overstated** (Read): `logonWait` reserves a slot, but
+  the proof is checked at once and only a failure's answer waits, so a
+  host can check a burst (about 120 before its sign-in deadlines, more
+  on signed-in connections); the long-run rate holds. And a neighbor
+  behind the same NAT or /64 sending two guesses a second locks a real
+  user out, not just delays them. Fix: correct the reference's Logons
+  bullet and its `Limit:`, or wait for the slot before checking.
+* **R25, rename retries from anywhere** (Read): `srv.renames` counts
+  every rename on every share ([files.zig](src/smb/files.zig)), so a
+  client renaming in a loop makes others' renames retry 8 times and fail
+  with `STATUS_ACCESS_DENIED`. Fix: count directory renames only, or
+  retry only when a moved directory is an ancestor of the paths.
+* **R26, replaced roots past the per-connection cap** (Read): held
+  roots count only server-wide, so a client of an outer share renaming
+  a nested share's root away and back, connecting a tree each time, can
+  fill the server-wide opens (64 sessions × 256 trees per connection).
+  Fix: charge a tree's root to its connection, or cap stale roots per
+  path.
+* **R27, TREE_CONNECT walks every share** (Read): the nested-root check
+  costs shares × depth system calls per TREE_CONNECT
+  ([handshake.zig](src/smb/handshake.zig)), and skips a share whose
+  root is unavailable though its trees may be live. Fix: cache physical
+  roots per configuration; include `srv.roots`.
+* **R28, pasting a line runs a shell** (Read): the reference says a line
+  of the file runs as a command, but `"…"` isn't shell quoting, so a
+  listed `comment="$(id)"` pasted after `zsmbd ` runs `id`. Fix: say so,
+  or print such fields shell-safely, or drop the promise.
+* **R29, a growing file loads a prefix** (Read, predates the range): a
+  read detects only shrinking, so an in-place edit can load
+  `share docs /srv/docs` without its `ro` for a moment. Fix: read one
+  byte past the size, or `fstat` again after.
+* **R30, a stale store directory** (Read): `File.dir` is opened once, so
+  a replaced directory stops reloads and fails every write as changed.
+  Fix: stamp through `target()`, and take a write's stamp from its own
+  descriptor.
+* **R31, a misspelled share field loosens a share** (Reproduced): `PUT
+  /api/shares` ignores unknown fields and replaces every field, so
+  `"readonly":true` saves the share writable and clears its comment.
+  Fix: the page sends the five fields, and unknown ones are refused.
+* **R32, CLI messages:** a misplaced or second path, and a repeated
+  `comment=`, are reported as "the share path must be absolute"; usage
+  errors (`zsmbd bogus`, `--bogus`, a trailing `--config`) say nothing
+  before the usage; `serve --help` and `share NAME --help` exit 2, and
+  `help extra` exits 0; `set bogus` names neither key nor value and
+  exits 1 (Reproduced).
+* **R33, verbs become names** (Reproduced): `zsmbd user del`, `user
+  passwd`, and `user -x` add users by those names; the `added` note
+  shows it. Refusing them would bring back reserved names, removed on
+  purpose; a leading `-` could be refused alone.
+* **R34, `--socket` lists another store** (Reproduced): `user` and
+  `share` list whatever `serve` answers the socket without asking
+  `list sources`, so `--config A --socket S` can show another store's
+  users. Fix: ask, and fall back to the file; or a `Limit:` line.
+* **R35, interop setup hides its errors** (Read): its setup commands
+  now discard stderr unchecked ([run.sh](test/interop/run.sh)), so a
+  broken one fails later tests without a cause. Fix: exit on failure.
+
+**Notes:** `textfile.trim` is dead, and `tf.wipeFree` and
+`textconf.freeSecret` duplicate each other; `Db.from_stdin` repeats the
+`Location` tag; an in-memory store's messages say `settings:N:`;
+`auth.putUser` looks up and writes under two lock holds; the CLI's
+`tell` takes a verb string with an empty name meaning `settings`;
+`runas.NameError` has one member; the password prompt's error lands on
+its line at EOF; `bindIn` sets `FD_CLOEXEC` after `socket()`; names
+differing only by edge spaces or Unicode normalization look alike in
+listings; `madeDir` follows symlinks making directories; the session
+map isn't constant-time (256-bit tokens); interop prints the console
+token and passes it in argv; `logonRelease` can shorten a newer slot;
+the reference says held roots are one per directory (they're per
+device, inode, and path); a `zig build test` run once failed in the
+zsmbd suite without saying which test, and passed on every rerun
+(unconfirmed flake). Fixed with this record: the zsmbw README's config
+file is now made under `umask 077`.
+
+From the 2026-12-08 review of `831ddef`:
+
+Code review and security audit of `831ddef`
 (covering `4ad39a0..831ddef`), in six parts run one at a time; the
 earlier rounds' findings were all fixed or accepted. Each is marked
 Reproduced or Read (from code).
