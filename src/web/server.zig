@@ -1148,7 +1148,7 @@ const TestConsole = struct {
         /// couldn't answer in time; `list sources` still answers.
         lists_fail: bool = false,
         tabbed_share: bool = true,
-        /// It can't apply a settings change (it can't read its files).
+        /// It can't apply a settings change (it can't read its config file).
         settings_fail: bool = false,
         /// `user NAME` requests, each dropping one connection.
         user_calls: std.atomic.Value(usize) = .init(0),
@@ -1397,7 +1397,7 @@ test "a change serve didn't apply is saved, with a warning saying so" {
     // Two keys, written together.
     const set = try t.request("PUT", "/api/settings", "{\"encrypt\":true,\"workgroup\":\"HOME\"}");
     try std.testing.expectEqualStrings("HTTP/1.1 200", &set.status);
-    try std.testing.expectEqualStrings("{\"ok\":true,\"disconnected\":0,\"warning\":\"The change is saved, but the running serve didn't apply it: it can't read its files; its log says why\"}", set.body);
+    try std.testing.expectEqualStrings("{\"ok\":true,\"disconnected\":0,\"warning\":\"The change is saved, but the running serve didn't apply it: it can't read its config file; its log says why\"}", set.body);
     const wg = (try t.db.getSetting(std.testing.allocator, "workgroup")).?;
     defer std.testing.allocator.free(wg);
     try std.testing.expectEqualStrings("HOME", wg);

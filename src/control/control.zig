@@ -112,7 +112,7 @@ pub const Hooks = struct {
     ctx: ?*anyopaque = null,
     /// Share or user `name` changed in the store; each returns the
     /// connections it dropped, or fails when the change couldn't be
-    /// applied (`serve` can't read its files, say).
+    /// applied (`serve` can't read its config file, say).
     share: *const fn (ctx: ?*anyopaque, name: []const u8) anyerror!usize,
     user: *const fn (ctx: ?*anyopaque, name: []const u8) anyerror!usize,
     /// Reloads the settings.
@@ -146,8 +146,8 @@ fn failure(h: Hooks, e: anyerror, buf: *Text) []const u8 {
         error.Store, error.HostFailed => {
             var pb: [store.Problem.max]u8 = undefined;
             const why = if (h.problem) |p| p(h.ctx, &pb) else "";
-            if (why.len == 0) return "it can't read its files; its log says why";
-            const lead = "it can't read its files: ";
+            if (why.len == 0) return "it can't read its config file; its log says why";
+            const lead = "it can't read its config file: ";
             @memcpy(buf[0..lead.len], lead);
             return buf[0 .. lead.len + store.names.escapeInto(buf[lead.len..], why).len];
         },
@@ -1111,7 +1111,7 @@ test "a change serve can't apply is reported, not counted as applied" {
     defer l.stop();
     var nb: [reply_max]u8 = undefined;
     // Why, from the store, escaped: it names a file, which may hold anything.
-    const why = "it can't read its files: cannot read /var/lib/\\x1b[2Jzsmbd/zsmbd.conf: AccessDenied";
+    const why = "it can't read its config file: cannot read /var/lib/\\x1b[2Jzsmbd/zsmbd.conf: AccessDenied";
     const r = try notify(testing.io, path, "user hal", &nb);
     try testing.expectEqualStrings(why, r.refused);
     // A list it can't make is an answer too, not a failure to ask.
@@ -1120,7 +1120,7 @@ test "a change serve can't apply is reported, not counted as applied" {
     var h = c.hooks();
     h.problem = null;
     var t: Text = undefined;
-    try testing.expectEqualStrings("it can't read its files; its log says why", handle(h, testing.allocator, "user hal", &t).err);
+    try testing.expectEqualStrings("it can't read its config file; its log says why", handle(h, testing.allocator, "user hal", &t).err);
 }
 
 test "a reply's text is shown escaped, and list lines with control characters are refused" {

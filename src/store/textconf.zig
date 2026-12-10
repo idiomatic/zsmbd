@@ -14,7 +14,8 @@
 //! Fields are separated by spaces or tabs; `"…"` quotes a field (or part of
 //! one), with `\"` and `\\` its only escapes. A user's NT hash is 32 hex
 //! digits, or absent for a user who can't sign in. Share options, in any
-//! order and each at most once: `ro`, `guest`, `comment=TEXT`. NT hashes
+//! order and each at most once: `ro` or `rw`, `guest` or `noguest`,
+//! `comment=TEXT`. NT hashes
 //! are password-equivalent, so the whole file is a secret: mode 0600, and
 //! every copy of its text is wiped before it's freed.
 //!

@@ -522,7 +522,7 @@ fn tell(c: *Cli, verb: []const u8, name: []const u8) void {
 }
 
 /// `web [ADDR:]PORT`: runs the admin web console in this process until
-/// SIGTERM or SIGINT. It edits the files and tells `serve`, as the CLI does.
+/// SIGTERM or SIGINT. It edits the config file and tells `serve`, as the CLI does.
 fn webCmd(c: *Cli) !void {
     const addr = try parseAddr(try c.need(), "127.0.0.1");
     if (c.next() != null) return error.Usage;

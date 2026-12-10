@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 910" width="900" height="910" role="img" aria-labelledby="title desc">
   <title id="title">zsmbd process overview</title>
-  <desc id="desc">The zsmbd serve process with its SMB listener, connection tasks, SMB modules, shared server state, control listener, and store. The web console (zsmbd web) and the CLI run as separate processes: each edits the text files and tells serve through the control socket.</desc>
+  <desc id="desc">The zsmbd serve process with its SMB listener, connection tasks, SMB modules, shared server state, control listener, and store. The web console (zsmbd web) and the CLI run as separate processes: each edits the config file and tells serve through the control socket.</desc>
   <style>
     text { font: 12px system-ui, -apple-system, "Segoe UI", sans-serif; fill: #1f2328; }
     .mono { font: 11px ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
@@ -95,7 +95,7 @@
 
   <rect class="box" x="440" y="590" width="220" height="50" rx="6"/>
   <text class="c mono" x="550" y="610">store</text>
-  <text class="c label" x="550" y="628">textconf · textusers · ephemeral</text>
+  <text class="c label" x="550" y="628">textconf · ephemeral</text>
   <path class="line" d="M550,534 V590"/>
   <text class="label" x="558" y="558">Host</text>
   <text class="label" x="558" y="572">storeHost (serve.zig)</text>
@@ -103,7 +103,7 @@
   <!-- On disk -->
   <path class="line" d="M660,615 H720"/>
   <rect class="disk" x="720" y="598" width="130" height="34" rx="6"/>
-  <text class="c" x="785" y="619">text files</text>
+  <text class="c" x="785" y="619">config file</text>
 
   <!-- Control socket -->
   <path class="line ctl" d="M360,760 V640"/>
@@ -131,7 +131,7 @@
 
   <!-- CLI -->
   <rect class="frame" x="440" y="730" width="240" height="140" rx="10"/>
-  <text class="bold" x="450" y="750">zsmbd user | share | get | set</text>
+  <text class="bold" x="450" y="750">zsmbd user | share | set</text>
   <rect class="box" x="460" y="760" width="100" height="40" rx="6"/>
   <text class="c mono" x="510" y="784">cli</text>
   <path class="line" d="M510,800 V820"/>

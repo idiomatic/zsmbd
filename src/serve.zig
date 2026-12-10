@@ -331,7 +331,7 @@ const Serving = struct {
 /// Anonymous sessions can't sign, so while signing is required a guest
 /// share admits no guests.
 fn warnGuest(sh: store.Share) void {
-    if (sh.guest_ok) std.log.warn("share {s} allows guests, but signing is required and anonymous sessions can't sign, so guests are refused; set signing_required = no to admit them", .{sh.name});
+    if (sh.guest_ok) std.log.warn("share {s} allows guests, but signing is required and anonymous sessions can't sign, so guests are refused; run `zsmbd set signing_required no` to admit them", .{sh.name});
 }
 
 // ---------------------------------------------------------------- libsmbd's host

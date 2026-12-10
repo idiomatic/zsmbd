@@ -24,7 +24,7 @@ zig-out/bin/zsmbt --target 10.0.0.5:445 \
   names a read-write disk share (default `data`) and `--share2` another,
   for cross-share tests (skipped without it); `--server` makes both.
 * Profiles: `zsmbd`, `samba`, `windows`. Tests of zsmbd's own choices (no
-  older dialect, AES-CMAC only, signing required) skip under the others.
+  older dialect, no HMAC-SHA256, signing required) skip under the others.
 * `-f PATTERN` selects tests (`*` and `?`; a bare suite name matches its
   tests; matching none is a usage error), `--list` lists them, `--timeout`
   bounds each read, and `-v` shows passing tests' frames.

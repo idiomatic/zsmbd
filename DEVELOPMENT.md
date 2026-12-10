@@ -18,7 +18,7 @@ accepted as a limit (noted where it applies, with why).
 |---|---|---|---|
 | Security review | Untrusted SMB clients (before and after signing in), share confinement and symlink races, authentication and crypto, resource limits, the web console, the control socket, secrets at rest, and the CI and release supply chain | 2026-12-08 | `831ddef` |
 | Code review | libsmbd and zsmbd: correctness, clarity, and conformance to [docs/reference.md](docs/reference.md) and the [specifications](docs/specifications/README.md) | 2026-12-08 | `831ddef` |
-| Documentation audit | Every document against current behavior and [docs/reference.md](docs/reference.md) | 2026-12-07 | `d8b36fb` |
+| Documentation audit | Every document against current behavior and [docs/reference.md](docs/reference.md) | 2026-12-10 | `23f3dfd` |
 | Interoperability | Current macOS (`mount_smbfs`) and Windows (mapped drives) clients in VMs, running `zsmbw client` ([test/clients](test/clients/README.md)), and Finder and Explorer by hand, with captures; [test/interop](test/interop/README.md) covers Linux in CI; `zsmbt` under `--profile samba` and `--profile windows` against those servers | 2026-12-08 (macOS 27.2, Windows 11: `zsmbw` and `serve --user` as root at `67de542`; Finder and Explorer by hand) | `633ee8f` |
 | Performance baseline | Sequential read and write throughput (signed and encrypted), metadata-heavy work (Finder listings, `git status`, `rsync`), server-side copies, and latency by connection count, from Linux and macOS clients; profile the hot paths; record the numbers here ([Performance baseline](#performance-baseline)) | 2026-12-07 (Linux and macOS clients; no Finder) | `d8b36fb` |
 | Crash consistency | Kill `serve` at many points (mid-write, mid-rename, during a config-file rewrite, with delete-on-close pending); check the store, the text files, and the shares afterward, and that clients reconnect | Never | |
@@ -59,11 +59,11 @@ check are done. Still open, all minor:
   expression; `package.sh` packs the working tree, not `git archive`;
   macOS's mount URL buffer can still grow for a one-character host;
   release builds take the distros' current `tar`, `gzip`, and `gcc`,
-  which docs/reference.md doesn't say.
+  which [ARCHITECTURE.md](ARCHITECTURE.md) section 12 doesn't say.
 * **Tests:** the activity rows' wipes, `Notify.wipe`, and the activity
   view's skipping of duplicate session rows are untested; the
   activity-cost test counts calls to its hook, not work; zsmbt runs its
-  notify, CANCEL, and compound suites only with AES-CMAC.
+  notify and CANCEL suites only with AES-CMAC.
 * **Explained:** interop's intermittent `kernel-dd` failure (EAGAIN at
   close) was the loopback mount, not zsmbd: the kernel client's dirty
   pages throttled the server's `pwrite` (`balance_dirty_pages`, seen in
@@ -73,9 +73,57 @@ check are done. Still open, all minor:
 
 ### Documentation audit findings
 
-From the 2026-12-07 documentation audit of `d8b36fb` (covering
-`12a4687..d8b36fb`): what was plainly wrong was fixed then, and D1 to D5
-since; none open.
+From the 2026-12-10 documentation audit of `23f3dfd` (covering
+`d8b36fb..23f3dfd`); what was plainly wrong was fixed with it. Where the
+docs and code disagree over intent (the reference states what the code
+does today):
+
+* **D6, setting values:** a hand-edited setting is checked only for
+  control characters at load, so `set encrypt maybe` lists as written
+  and `serve` then exits 1; validate values at load, as names are?
+* **D7, guests and encryption:** `serve`'s guest warning
+  ([serve.zig](src/serve.zig), `warnGuest`) covers required signing
+  but not `encrypt yes`, which refuses guests too.
+* **D8, exit codes:** `set bogus` exits 1 while an unknown share option
+  exits 2; `serve --share` with a missing directory exits 2, as a usage
+  error, while `share NAME /missing` exits 1; `zsmbd` with no command
+  prints its usage to stdout and exits 0, where the rules ask stderr
+  and 2.
+* **D9, ephemeral shares in the CLI:** `zsmbd share` lists them through
+  `serve`, but `zsmbd share EPH` answers not found, and
+  `zsmbd share EPH ro` "no such share; give its PATH to add it".
+* **D10, console and permission denied:** lists treat a socket that
+  refuses permission as no `serve` and show the file, while activity
+  and kick answer 502.
+* **D11, long passwords:** a CLI password line over about 1 KiB fails
+  with the bare error name `StreamTooLong`; the limit is undocumented.
+* **D12, archives:** a release archive carries [README.md](README.md)
+  but not what its links reach ([docs/reference.md](docs/reference.md),
+  [SECURITY.md](SECURITY.md), [examples/zsmbd.conf](examples/zsmbd.conf)).
+* **D13, 0.4's share-name rules:** `global` is reserved because INI's
+  `[global]` held settings, and share names can't start or end with a
+  space because the old files trimmed fields; the config file has
+  neither problem now.
+* **D14, rules stated twice:** [README.md](README.md) restates
+  reference rules for users (exit codes, setting defaults, file syntax,
+  tightening, pacing, hard links, stopping);
+  [ARCHITECTURE.md](ARCHITECTURE.md) restates the Store's modes, reads,
+  and writes, AGENTS.md's local-files rule, zsmbw's synopsis, and the
+  layering test, version rule, and fuzzing twice each;
+  [SECURITY.md](SECURITY.md)'s known gaps repeat `Limit:` lines. Decide
+  which copy each keeps.
+* **D15, checked docs:** no test reads a doc. Proposed: the README's
+  synopsis against `--help` (whitespace normalized), the reference's
+  settings and defaults against `auth.settings`, its limits against
+  their constants, its control verbs against `control.List`, and
+  [examples/zsmbd.conf](examples/zsmbd.conf) loading with its hashes
+  matching the passwords it names.
+* **D16, smaller gaps:** [ARCHITECTURE.md](ARCHITECTURE.md) section 6's
+  `Server` table lacks `roots`, `renames`, and `user_epoch`; section 3's
+  layering bullets omit allowed imports (`policy/ephemeral.zig` to
+  `store/textconf.zig`, `web/` to `policy/`); the launchd setup doesn't
+  say whether macOS's File Sharing holds port 445, or whether a
+  LaunchDaemon can raise the privacy prompt (unknown, unchecked).
 
 ### Performance baseline
 
@@ -243,8 +291,9 @@ per share, with an optional list of the logins a share admits.
 * **Kept as they are:** a root `serve` without `--user` (it warns);
   merged identity, so files a login creates are the OS user's; no new
   logging of which login changed what.
-* **Not in `serve --share`:** its OPTIONS are already split by colons
-  and commas; ephemeral shares admit every user.
+* **`serve --share`:** ephemeral shares admit every user for now; its
+  share lines go through the file's parser (`shareOptions`), so
+  `users=` could work there too.
 * **Deleting a user:** `zsmbd user NAME del` removes the name from every share's
   list in the same write, so a new user given that name inherits
   nothing; a hand edit that deletes a `user` line leaves the name in
@@ -270,9 +319,9 @@ panel ([ARCHITECTURE.md](ARCHITECTURE.md) section 8). To build:
 
 ### Console privilege separation
 
-`zsmbd web` edits the files itself, so it runs as the user who owns them
-(root, when `serve` is root for port 445), and it can't manage a part
-`serve` keeps in memory. To take the console off root: control-socket
+`zsmbd web` edits the config file itself, so it runs as the user who
+owns it (root, when `serve` is root for port 445), and it can't manage
+a store `serve` keeps in memory. To take the console off root: control-socket
 verbs that change shares, users (taking the password), and settings,
 with `serve` doing the writes; a way to admit the console's user to the
 socket (a group, say); the console then needs no file access, and the

@@ -40,7 +40,7 @@ zsmbd --config zsmbd.conf user "$USER" passwd
 `zsmbd.conf` is made on the first change; keep it, since it holds the
 shares, users, and settings.
 
-**3. Start the server.** It needs root only to open SMB's port, 445,
+**3. Start the server.** It starts as root to open SMB's port, 445,
 and then runs as you:
 
 ```bash
@@ -91,8 +91,9 @@ signed in can reach every share; a read-only share is read-only for
 everyone.
 
 **Guests:** `zsmbd share pub guest` lets people in without signing in,
-but only once signing is turned off (`zsmbd set signing_required no`),
-since guests can't sign. Turn it off only on a network you trust.
+but only with signing turned off (`zsmbd set signing_required no`)
+and encryption off (the default), since guests can do neither. Turn
+signing off only on a network you trust.
 
 **Settings:**
 
@@ -110,9 +111,10 @@ zsmbd set workgroup HOME
 | `encrypt` | `no` | require encryption for every connection |
 
 **When a change takes effect:** a change that takes access away (a share
-made read-only or removed, guests turned off, a password changed or
-cleared, signing or encryption turned on) disconnects the clients it
-affects, and they reconnect under the new rules:
+made read-only, moved, or removed, guests turned off, a user removed or
+their password changed or cleared, signing or encryption turned on)
+disconnects the clients it affects, and they reconnect under the new
+rules:
 
 ```
 $ zsmbd share photos ro
@@ -136,7 +138,7 @@ the same machine. The page shows the shares, with switches for
 read-only and guests, and sets users' passwords. It stops with Ctrl-C,
 and each run prints a new link.
 
-It listens only on this machine, and without TLS. To use it from
+It listens only on this machine by default, and without TLS. To use it from
 elsewhere, tunnel to it (`ssh -L 8445:127.0.0.1:8445 HOST`), then open
 the link there.
 
@@ -158,17 +160,31 @@ clients create.
 
 ### systemd (Fedora, Debian, Ubuntu)
 
-Make a system user `zsmbd` that owns `/var/lib/zsmbd`, then:
+Make a system user `zsmbd` that owns `/var/lib/zsmbd`, then save this
+as `/etc/systemd/system/zsmbd.service`:
 
 ```ini
+[Unit]
+Description=zsmbd SMB server
+After=network.target
+
 [Service]
 ExecStart=/usr/local/bin/zsmbd \
   --config /var/lib/zsmbd/zsmbd.conf \
   serve --user zsmbd
+
+[Install]
+WantedBy=multi-user.target
 ```
 
-Or start as that user, with the right to open port 445; systemd makes
-`/var/lib/zsmbd` itself:
+and start it, now and at every boot:
+
+```bash
+sudo systemctl enable --now zsmbd
+```
+
+Or start as that user, with the right to open port 445, with this
+`[Service]` section instead; systemd makes `/var/lib/zsmbd` itself:
 
 ```ini
 [Service]
@@ -284,7 +300,7 @@ the quick start.
 
 Each [release](https://github.com/idiomatic/zsmbd/releases) has a
 `zsmbd-VERSION-PLATFORM.tar.gz` per platform, needing only the system's
-C library:
+C library (the `musl` ones, nothing at all):
 
 | PLATFORM | For |
 |---|---|
@@ -336,7 +352,7 @@ user hal 942ebbe1a8d15349adc17914761007a3
 user art
 
 share data /srv/data comment="Team files"
-share docs "/srv/Team Docs" ro guest
+share docs "/srv/Team Docs" ro
 ```
 
 - **`set KEY VALUE`:** one of the four [settings](#everyday-tasks).
@@ -349,10 +365,12 @@ share docs "/srv/Team Docs" ro guest
   spaces (`"…"`, with `\"` and `\\` inside). Lines starting with `#`
   are comments.
 
-You may edit it by hand while the server runs: it notices, and checks
-each line as the commands would, reporting a bad one as `FILE:LINE`
-and refusing changes until it's fixed. zsmbd's own edits keep your
-comments and order.
+You may edit it by hand while the server runs. Users and shares apply
+without a restart; settings apply when the server restarts or after
+the next `set` or console change. Unlike a command, a hand edit
+disconnects no one. Each line is checked as the commands would check
+it; a bad one is reported as `FILE:LINE`, and changes are refused
+until it's fixed. zsmbd's own edits keep your comments and order.
 
 **A user from another machine:** run `zsmbd hash NAME` there; it asks
 for the password and prints the line to add, so the password never

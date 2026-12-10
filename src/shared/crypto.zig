@@ -150,7 +150,7 @@ pub fn cmacSig(key: *const [16]u8, msg: []const u8) [16]u8 {
     return out;
 }
 
-/// AES-GMAC (RFC 4543: GCM's tag, `msg` the additional data and nothing
+/// AES-GMAC (NIST SP 800-38D: GCM's tag, `msg` the additional data and nothing
 /// encrypted) of `msg` under `key` and 12-byte `nonce`, with bytes 48..64
 /// (the SMB2 header's Signature field) taken as zero, without copying the
 /// message. `msg` is at least 64 bytes.

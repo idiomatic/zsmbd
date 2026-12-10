@@ -1,8 +1,8 @@
 # zsmbd architecture
 
 zsmbd is a small SMB 3 file server in Zig. One binary holds the SMB
-server, an admin web console, and a CLI over one configuration: two
-plain-text files, or memory for the run.
+server, an admin web console, and a CLI over one configuration: a
+plain-text file, or memory for the run.
 
 This document covers how it's built: processes, modules, data, and the
 security decisions behind them. Plans are in
@@ -20,7 +20,7 @@ security decisions behind them. Plans are in
 | Modern clients | Signing required by default (Windows 11 24H2 refuses unsigned non-domain sessions); NTLMv2 only. |
 | Linux and macOS hosts | A thin POSIX layer ([vfs.zig](src/smb/vfs.zig)) with small per-OS branches (`statx`, Darwin's `statfs`). |
 | Pure Zig | No C sources or `translate-c`, only libc; MD4, RC4, AES-CCM, and the SP 800-108 KDF are written in Zig. |
-| Admin web console | Its own process (`zsmbd web`), editing the files as the CLI does and reaching `serve` through the control socket. |
+| Admin web console | Its own process (`zsmbd web`), editing the config file as the CLI does and reaching `serve` through the control socket. |
 
 ### Non-goals
 
@@ -41,7 +41,7 @@ Left out to keep the server small; each has a client fallback.
 ## 2. Process overview
 
 ![Process overview: zsmbd serve, and zsmbd web and the CLI
-sharing its files and control socket](docs/images/process-overview.svg)
+sharing its config file and control socket](docs/images/process-overview.svg)
 
 `serve` ([serve.zig](src/serve.zig)) hosts the SMB listener and the
 control socket; `zsmbd web` is another process. An address without a host
@@ -75,7 +75,7 @@ closing opens, which runs delete-on-close), then `serve` removes the
 control socket; `zsmbd web` calls `Admin.deinit`. `SA_RESETHAND` lets a
 second signal kill at once.
 
-**Other commands** change the files and exit. Atomic replacement lets
+**Other commands** change the config file and exit. Atomic replacement lets
 them and `zsmbd web` run beside `serve`, which rereads a changed file at
 its next lookup (section 4); they also tell `serve` through the control
 socket (section 8) to drop connections and reload settings at once.
@@ -220,8 +220,9 @@ memory (`Conf.memory`, or `Conf.fromText` for `--config -`); and
 ### Users and passwords
 
 - **Model:** a password or none, no role. `auth.addUser`,
-  `auth.setPassword`, and `auth.clearPassword` back the CLI and
-  `PUT /api/users`; `putUser` takes a `Change` (`keep`, `clear`, `set`);
+  `auth.putPassword`, `auth.putNoPassword`, and `auth.deleteUser` back
+  the CLI; `PUT /api/users` builds its `Change` and calls `Db.putUser`
+  itself; `putUser` takes a `Change` (`keep`, `clear`, `set`);
   `User` carries `has_password`.
 - **NT hash:** the server recomputes the NTLMv2 proof from it, hence
   password-equivalent. `db.ntHash` returns nothing for a user without a
@@ -253,9 +254,7 @@ nothing reaches them, since the CLI and console change only files.
 ### The config file: [`textconf.zig`](src/store/textconf.zig)
 
 One record per line (`set`, `user`, `share`), as [docs/reference.md](docs/reference.md)
-Store specifies; until 0.5, users lived in a file of their own, and
-settings and shares in an INI file, whose lines the parser recognizes
-to point to the conversion. A missing file starts empty; only a write
+Store specifies. A missing file starts empty; only a write
 creates its directory. Example: [examples/zsmbd.conf](examples/zsmbd.conf).
 
 - **Shared grammar:** `split`, `shareOptions`, `writeShare`, `writeSet`,
@@ -904,7 +903,8 @@ Linux and macOS:
 
 - **Root:** `shareRoot`'s canonical path (section 7.5) is opened at
   TREE_CONNECT, from `/` following nothing (`openStrict`), and held
-  (`Server.holdRoot`): one descriptor per directory (device and inode),
+  (`Server.holdRoot`): one descriptor per directory (device, inode, and path, so a moved
+  root gets its own),
   shared by its trees, counted against server-wide opens, closed with its
   last tree (`releaseRoot`). `resolveAt` borrows it; a result for the
   root itself gets a copy (`dupFd`). A replaced root's new directory has
@@ -1079,7 +1079,7 @@ SMB password form prefixes errors with "Password not set: ".
 
 ### Reaching `serve`
 
-The console works as the CLI does: it changes the files through its own
+The console works as the CLI does: it changes the config file through its own
 `store.Db`, then tells `serve` over the control socket; it never imports
 `smb/`.
 
@@ -1169,13 +1169,13 @@ also revokes access held.
 - **Kicks.** libsmbd's `reconcileShare` takes a `writable` or `guests`
   kick for embedders; zsmbd passes `.none`.
 
-**Limit:** the console can't manage a part `serve` keeps in memory
-(docs/reference.md Web console).
+**Limit:** the console can't manage a store `serve` keeps in memory
+([docs/reference.md](docs/reference.md) Web console).
 
 ### Control socket: [`control/control.zig`](src/control/control.zig)
 
 The CLI and the console can't touch `serve`'s connections, so after
-writing the files they tell it over a Unix socket, and ask it for what
+writing the config file they tell it over a Unix socket, and ask it for what
 only it knows.
 
 - **Where.** Every process derives the path from the same flags
@@ -1349,7 +1349,7 @@ Build targets: macOS and Linux on x86_64 and aarch64.
 * **Specifications:** copied to [docs/specifications/](docs/specifications/) and indexed in its [README.md](docs/specifications/README.md), as are the code's own data files, which stay beside their code.
 * **Layering test:** [test/layering/](test/layering/layering.zig) (in `zig build test`) checks every `@import` (found by Zig's tokenizer, escapes decoded), refuses named modules but `std`, `builtin`, and `build_options`, and refuses symlinks under [src/](src/).
 * **Untrusted input:** mapped, with secrets, in [SECURITY.md](SECURITY.md); each new parser of it gets a fuzz target ([src/shared/fuzz.zig](src/shared/fuzz.zig)) and a row there. A fuzz target lives in one test binary: a `shared/` one in a file only [smbd.zig](src/smbd.zig) imports (like [shared/wire_fuzz.zig](src/shared/wire_fuzz.zig)); zsmbd's tests don't reach `serve`.
-* **zsmbt:** `zig build torture` makes the protocol test client ([test/torture/](test/torture/README.md)); it imports only [smb/proto.zig](src/smb/proto.zig), [shared/crypto.zig](src/shared/crypto.zig), and [shared/wire.zig](src/shared/wire.zig); its self-tests run in `zig build test`. `zsmbt --server zig-out/bin/zsmbd` tests a `zsmbd` of its own; `--target` requires `--profile` (zsmbd, samba, windows).
+* **zsmbt:** `zig build torture` makes the protocol test client ([test/torture/](test/torture/README.md)); it imports only [smb/proto.zig](src/smb/proto.zig) and [shared/crypto.zig](src/shared/crypto.zig) (and through it [shared/wire.zig](src/shared/wire.zig)); its self-tests run in `zig build test`. `zsmbt --server zig-out/bin/zsmbd` tests a `zsmbd` of its own; `--target` requires `--profile` (zsmbd, samba, windows).
 * **zsmbw:** `zig build clients` makes the client workload ([test/clients/](test/clients/README.md)) for aarch64 and x86_64 macOS and Windows guests (`zig-out/clients/TARGET/`, ReleaseSafe; libc only on macOS) and the host (`zig-out/bin/zsmbw`); it imports only `std`, and its unit tests run in `zig build test`. No shell or PowerShell scripts run in a guest.
 * **zsmbw commands:** `seed RW_DIR RO_DIR` makes the fixture on the server host; `run RW_ROOT RO_ROOT` checks the guest's SMB client through file APIs (`PASS`, `FAIL`, or `SKIP` per step; exit 1 on a failure, 2 on a usage error).
 * **zsmbw client:** `client HOST [--expect signed|encrypted] [--user NAME] [--port N]` (defaults signed, hal, 4450; macOS and Windows only, else a usage error) mounts `pub` and `ro` (macOS `mount_smbfs`; Windows `New-SmbMapping` through PowerShell on stdin), checks the dialect and signing or encryption, runs the OS's copy tools and the steps, and unmounts, also after a failure. The password is one line of stdin; HOST, NAME, and the password must be UTF-8 (else a usage error, or exit 1 for the password).
