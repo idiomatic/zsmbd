@@ -216,7 +216,7 @@ is marked Reproduced or Read (from code). None is High.
   file text (`unknown setting`, `appears twice`) unescaped, invalid
   UTF-8 included. Fix: refuse C1 in names, paths, comments, and
   settings; escape `fail`'s arguments; require UTF-8 in setting values.
-* **R22, failed reads retried per lookup** (Read): a config file that
+* **R22, failed reads retried per lookup** (Read; fixed): a config file that
   fails to read (a FIFO or hard link NAME put there) leaves no stamp
   ([textfile.zig](src/store/textfile.zig), `changed`), so every lookup
   re-walks, fails, and logs, at a rate unauthenticated clients set, and
@@ -256,11 +256,11 @@ is marked Reproduced or Read (from code). None is High.
   of the file runs as a command, but `"…"` isn't shell quoting, so a
   listed `comment="$(id)"` pasted after `zsmbd ` runs `id`. Fix: say so,
   or print such fields shell-safely, or drop the promise.
-* **R29, a growing file loads a prefix** (Read, predates the range): a
+* **R29, a growing file loads a prefix** (Read, predates the range; fixed): a
   read detects only shrinking, so an in-place edit can load
   `share docs /srv/docs` without its `ro` for a moment. Fix: read one
   byte past the size, or `fstat` again after.
-* **R30, a stale store directory** (Read): `File.dir` is opened once, so
+* **R30, a stale store directory** (Read; fixed): `File.dir` is opened once, so
   a replaced directory stops reloads and fails every write as changed.
   Fix: stamp through `target()`, and take a write's stamp from its own
   descriptor.

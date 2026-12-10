@@ -278,12 +278,18 @@ creates its directory. Example: [examples/zsmbd.conf](examples/zsmbd.conf).
   the file's size (`File.changed`), rendered into one buffer sized up
   front from each record's exact length (`recordLen`), and wiped when
   replaced; `zsmbd hash` shares `formatUserLine` with the writer.
-- **Reads:** each lookup compares inode, size, and modification time and
-  rereads a changed file. `File.changed` walks as a write does, opens
+- **Reads:** each lookup compares inode, size, and modification time,
+  through the directory held (reopened when `dir_path` names another,
+  by inode and change time: `dropReplacedDir`), and rereads a changed
+  file. `File.changed` walks as a write does, opens
   `O_NOFOLLOW | O_NONBLOCK`, takes only a regular file, and in an
   untrusted directory refuses one with another hard link (its owner could
-  link in a root-only file). A write refuses a file whose stamp changed
-  since the read ("changed while being edited; try again").
+  link in a root-only file); it `fstat`s again after reading, so a file
+  written meanwhile isn't taken by a prefix. A refused read is stamped
+  and handled as a parse error (below), so it is reported once, not at
+  every lookup. A write refuses a file whose stamp changed since the
+  read ("changed while being edited; try again"), and takes its new
+  stamp from its own descriptor.
 - **Writes:** a temporary file renamed over the old
   ([textfile.zig](src/store/textfile.zig)). `File.target` walks from `/` a
   component at a time without following links (`..` physical), following

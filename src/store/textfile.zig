@@ -129,7 +129,11 @@ pub const File = struct {
         f.gpa.free(f.path);
     }
 
+    /// The file's stamp now, through the directory held, reopened first
+    /// if the path's directory was replaced since (removed and made again,
+    /// or a link to it moved), so a change there is still seen.
     pub fn current(f: *File) Error!Stamp {
+        try f.dropReplacedDir();
         const d = try f.existingDir() orelse return .{};
         const st = d.statFile(f.io, f.name, .{}) catch |e| switch (e) {
             error.FileNotFound => return .{},
@@ -138,12 +142,31 @@ pub const File = struct {
         return .{ .inode = @intCast(st.inode), .size = st.size, .mtime = st.mtime.nanoseconds, .exists = true };
     }
 
+    /// Closes the directory held when `dir_path` no longer names it (by
+    /// inode and change time, as an inode may be reused), for
+    /// `existingDir` to open the one there now.
+    fn dropReplacedDir(f: *File) Error!void {
+        const d = f.dir orelse return;
+        const held = d.stat(f.io) catch |e| return f.ioFail(e, "cannot stat", f.dir_path);
+        const there = Io.Dir.cwd().statFile(f.io, f.dir_path, .{}) catch |e| switch (e) {
+            error.FileNotFound => null,
+            error.Canceled => return error.Canceled,
+            else => return f.ioFail(e, "cannot stat", f.dir_path),
+        };
+        if (there) |t| if (t.inode == held.inode and t.ctime.nanoseconds == held.ctime.nanoseconds) return;
+        d.close(f.io);
+        f.dir = null;
+    }
+
     /// The file's new contents when it changed since the last look, else
     /// null. Read as `write` finds it (`target`), so never through a link
     /// another user could have put there; only a regular file, opened
     /// without waiting (a FIFO would hang); and in a directory another
     /// user owns or can write, not one with another hard link, which that
-    /// user could have made to a file only root may read.
+    /// user could have made to a file only root may read. A read refused
+    /// is reported once, as a file that doesn't parse is (`markBroken`):
+    /// lookups keep the last good contents, and changes are refused, until
+    /// the file changes again.
     pub fn changed(f: *File) Error!?[]u8 {
         const s = try f.current();
         if (std.meta.eql(s, f.stamp)) return null;
@@ -151,13 +174,28 @@ pub const File = struct {
             f.stamp = s;
             return try f.gpa.alloc(u8, 0);
         }
+        const report = f.report;
+        f.report = &f.parse_error;
+        const text = f.readNow();
+        f.report = report;
+        return text catch |e| switch (e) {
+            error.Store => {
+                f.stamp = s;
+                f.markBroken();
+                return null;
+            },
+            else => return e,
+        };
+    }
+
+    /// The file's contents, read as `changed` describes; its stamp, as
+    /// read, becomes `stamp`.
+    fn readNow(f: *File) Error![]u8 {
         var name_buf: [std.fs.max_path_bytes]u8 = undefined;
         const t = try f.target("cannot read", &name_buf);
         defer t.dir.close(f.io);
-        const file = try f.openRegular(t.dir, t.name) orelse {
-            f.stamp = .{};
-            return try f.gpa.alloc(u8, 0);
-        };
+        const file = try f.openRegular(t.dir, t.name) orelse
+            return fail(f.report, "cannot read {s}: it vanished while being read; try again", .{f.path});
         defer file.close(f.io);
         const st = file.stat(f.io) catch |e| return f.ioFail(e, "cannot stat", f.path);
         if (st.kind != .file) return fail(f.report, "cannot read {s}: it isn't a regular file", .{f.path});
@@ -169,9 +207,12 @@ pub const File = struct {
         const text = try f.gpa.alloc(u8, @intCast(st.size));
         errdefer wipeFree(f.gpa, text);
         const n = file.readPositionalAll(f.io, text, 0) catch |e| return f.ioFail(e, "cannot read", f.path);
-        // Cut short since the stat: changed while read, as a later
-        // look will see.
-        if (n != text.len) return fail(f.report, "cannot read {s}: it changed while being read; try again", .{f.path});
+        // Cut short, or written to, since the stat: changed while read,
+        // as a later look will see. A file that grew would otherwise
+        // load a prefix (a share line without its `ro`, say).
+        const after = file.stat(f.io) catch |e| return f.ioFail(e, "cannot stat", f.path);
+        if (n != text.len or after.size != st.size or after.mtime.nanoseconds != st.mtime.nanoseconds)
+            return fail(f.report, "cannot read {s}: it changed while being read; try again", .{f.path});
         // The file read, which a write must still find there.
         f.stamp = .{ .inode = @intCast(st.inode), .size = st.size, .mtime = st.mtime.nanoseconds, .exists = true };
         return text;
@@ -261,10 +302,14 @@ pub const File = struct {
         // On disk before it takes the old file's place, or a crash could
         // leave an empty or cut-short file there.
         af.file.sync(f.io) catch |e| return f.ioFail(e, "cannot write", f.path);
+        // What was written, which the next look must find to see no change:
+        // its own descriptor's stamp, not whatever another writer put there
+        // since.
+        const wrote = af.file.stat(f.io) catch |e| return f.ioFail(e, "cannot stat", f.path);
         af.replace(f.io) catch |e| return f.ioFail(e, "cannot replace", f.path);
         // And the rename, or a crash could bring the old file back.
         if (!syncDir(t.dir)) return fail(f.report, "cannot sync the directory of {s}; the change is written but may not survive a crash", .{f.path});
-        f.stamp = try f.current();
+        f.stamp = .{ .inode = @intCast(wrote.inode), .size = wrote.size, .mtime = wrote.mtime.nanoseconds, .exists = true };
     }
 
     /// Makes a rename in `dir` durable: false when the sync fails. Some
@@ -572,6 +617,16 @@ test "a rewrite through a symbolic link replaces the file it names, and the link
     try testing.expectEqual(Io.File.Kind.sym_link, kept.kind);
 }
 
+/// A read of `f` refused, saying `why`: reported once, as a file that
+/// doesn't parse is, so a second look reads nothing, and changes refused.
+fn expectRefused(f: *File, why: []const u8) !void {
+    try testing.expectEqual(null, try f.changed());
+    try testing.expect(f.broken);
+    try testing.expect(std.mem.indexOf(u8, f.parse_error.text(), why) != null);
+    try testing.expectEqual(null, try f.changed());
+    try testing.expectError(error.Store, f.writable());
+}
+
 test "a read takes only the file a write would replace, and a write only the file read" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -590,12 +645,12 @@ test "a read takes only the file a write would replace, and a write only the fil
     try tmp.dir.symLink(testing.io, "../secret", "open/link", .{});
     var f = try File.open(testing.allocator, testing.io, try tmpPath(&tmp, &buf, "open/link"), null);
     defer f.close();
-    try testing.expectError(error.Store, f.changed());
+    try expectRefused(&f, "symbolic link");
     // ...nor a hard link to one...
     try tmp.dir.hardLink("secret", tmp.dir, "open/hard", testing.io, .{});
     var g = try File.open(testing.allocator, testing.io, try tmpPath(&tmp, &buf, "open/hard"), null);
     defer g.close();
-    try testing.expectError(error.Store, g.changed());
+    try expectRefused(&g, "hard link");
     // ...nor a FIFO, which would wait for a writer.
     const posix = struct {
         extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
@@ -605,7 +660,7 @@ test "a read takes only the file a write would replace, and a write only the fil
     try testing.expectEqual(@as(c_int, 0), posix.mkfifo(fifo, 0o600));
     var h = try File.open(testing.allocator, testing.io, try tmpPath(&tmp, &buf, "open/fifo"), null);
     defer h.close();
-    try testing.expectError(error.Store, h.changed());
+    try expectRefused(&h, "regular file");
     // A file swapped in after the read isn't replaced by its edit.
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "open/users", .data = "a\n" });
     var k = try File.open(testing.allocator, testing.io, try tmpPath(&tmp, &buf, "open/users"), null);
@@ -753,4 +808,29 @@ test "a canceled read is Canceled, not a failed file" {
     }.run;
     var task = testing.io.concurrent(spin, .{&f}) catch return error.SkipZigTest;
     try testing.expectError(error.Canceled, task.cancel(testing.io));
+}
+
+test "a replaced directory's file is still seen, and written" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    try tmp.dir.createDir(testing.io, "d", .default_dir);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "d/c", .data = "a\n" });
+    var f = try File.open(testing.allocator, testing.io, try tmpPath(&tmp, &buf, "d/c"), null);
+    defer f.close();
+    try readFirst(&f);
+    // Moved away and made again, as `rm -rf; mkdir` or a restore does.
+    try tmp.dir.rename("d", tmp.dir, "old", testing.io);
+    try tmp.dir.createDir(testing.io, "d", .default_dir);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "d/c", .data = "b\n" });
+    const text = (try f.changed()).?;
+    defer testing.allocator.free(text);
+    try testing.expectEqualStrings("b\n", text);
+    // What was read is what a write finds, so it goes ahead, and its own
+    // write is no change to the next look.
+    try f.write("c\n", .{ .create = 0o600, .max = 0o600 });
+    try testing.expectEqual(null, try f.changed());
+    const kept = try readBack(&tmp, "d/c");
+    defer testing.allocator.free(kept);
+    try testing.expectEqualStrings("c\n", kept);
 }
