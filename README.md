@@ -393,38 +393,8 @@ cat zsmbd.conf users.conf | zsmbd --config - serve
 
 ### Commands
 
-```
-usage: zsmbd [--config FILE|-] [--socket PATH]
-             <command>
-       zsmbd --version
-
-  serve [--smb [ADDR:]PORT]
-          default: 0.0.0.0:445 (0.0.0.0:4450 as user)
-        [--share 'NAME PATH [OPTION...]']
-          ephemeral
-        [--user NAME]
-          as root: run as NAME once its ports
-          are bound
-  set [KEY [VALUE]]
-      show the settings, or one; or set one
-  user [NAME]
-      list the users; show one, or add it
-  user NAME passwd|nopasswd
-      set its SMB password (prompted), or
-      clear it; adds a missing user
-  user NAME del      delete it
-  share [NAME]       list the shares, or show one
-  share NAME [PATH] [OPTION...]
-      add it (PATH needed), or change it
-  share NAME del     delete it
-  web [ADDR:]PORT
-      run the admin web console (ADDR: 127.0.0.1)
-      until stopped; prints its sign-in link
-  hash [LOGIN]
-      hash an SMB password; with LOGIN, print
-      a config-file user line
-  help
-```
+`zsmbd help` prints every command's synopsis; the
+[reference](docs/reference.md#usage) has the same text.
 
 - **Changes:** a share command sets only what it gives, so
   `zsmbd share docs guest` leaves `docs` read-only if it was; adding a

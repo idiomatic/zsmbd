@@ -143,7 +143,7 @@ test/
   c/smoke.c          the C interface, end to end
   clients/           zsmbw, the guest workload
   interop/           Linux clients
-  layering/          the module-dependency test
+  layering/          imports and the usage text
   package/           a host built from the package
   torture/           zsmbt, the protocol test client
 docs/
@@ -1346,7 +1346,7 @@ Build targets: macOS and Linux on x86_64 and aarch64.
 * **Hardware AES:** release builds name a CPU with hardware AES (`-Dcpu`, per target in [ci.yml](.github/workflows/ci.yml)), and `serve` warns when a build has none; x86_64 Linux also gets `-compat` archives (baseline `x86_64`, software AES), as Zig's AES needs AVX.
 * **Local files:** local config files, logs, and test shares go in `var/` (git-ignored).
 * **Specifications:** copied to [docs/specifications/](docs/specifications/) and indexed in its [README.md](docs/specifications/README.md), as are the code's own data files, which stay beside their code.
-* **Layering test:** [test/layering/](test/layering/layering.zig) (in `zig build test`) checks every `@import` (found by Zig's tokenizer, escapes decoded), refuses named modules but `std`, `builtin`, and `build_options`, and refuses symlinks under [src/](src/).
+* **Layering test:** [test/layering/](test/layering/layering.zig) (in `zig build test`) checks every `@import` (found by Zig's tokenizer, escapes decoded), refuses named modules but `std`, `builtin`, and `build_options`, and refuses symlinks under [src/](src/); it also holds [docs/reference.md](docs/reference.md)'s Usage block identical to [src/usage.txt](src/usage.txt), `help`'s text.
 * **Untrusted input:** mapped, with secrets, in [SECURITY.md](SECURITY.md); each new parser of it gets a fuzz target ([src/shared/fuzz.zig](src/shared/fuzz.zig)) and a row there. A fuzz target lives in one test binary: a `shared/` one in a file only [smbd.zig](src/smbd.zig) imports (like [shared/wire_fuzz.zig](src/shared/wire_fuzz.zig)); zsmbd's tests don't reach `serve`.
 * **zsmbt:** `zig build torture` makes the protocol test client ([test/torture/](test/torture/README.md)); it imports only [smb/proto.zig](src/smb/proto.zig) and [shared/crypto.zig](src/shared/crypto.zig) (and through it [shared/wire.zig](src/shared/wire.zig)); its self-tests run in `zig build test`. `zsmbt --server zig-out/bin/zsmbd` tests a `zsmbd` of its own; `--target` requires `--profile` (zsmbd, samba, windows).
 * **zsmbw:** `zig build clients` makes the client workload ([test/clients/](test/clients/README.md)) for aarch64 and x86_64 macOS and Windows guests (`zig-out/clients/TARGET/`, ReleaseSafe; libc only on macOS) and the host (`zig-out/bin/zsmbw`); it imports only `std`, and its unit tests run in `zig build test`. No shell or PowerShell scripts run in a guest.

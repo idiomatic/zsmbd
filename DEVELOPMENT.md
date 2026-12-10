@@ -108,9 +108,8 @@ does today):
   layering test, version rule, and fuzzing twice each;
   [SECURITY.md](SECURITY.md)'s known gaps repeat `Limit:` lines. Decide
   which copy each keeps.
-* **D15, checked docs:** no test reads a doc. Proposed: the README's
-  synopsis against `--help` (whitespace normalized), the reference's
-  settings and defaults against `auth.settings`, its limits against
+* **D15, checked docs:** the reference's Usage block is now checked
+  against `help`'s text. Proposed besides: the reference's settings and defaults against `auth.settings`, its limits against
   their constants, its control verbs against `control.List`, and
   [examples/zsmbd.conf](examples/zsmbd.conf) loading with its hashes
   matching the passwords it names.

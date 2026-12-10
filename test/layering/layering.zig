@@ -2,6 +2,9 @@
 //! import only those its arrows reach. Run by `zig build test` from the
 //! build root; it reads src/ as text, so a backward import fails here even
 //! where the compiler would accept it.
+//!
+//! It also holds docs/reference.md's Usage block to src/usage.txt, the
+//! text `zsmbd help` prints, so the documented synopsis can't drift.
 
 const std = @import("std");
 const Io = std.Io;
@@ -138,4 +141,37 @@ test "backward and outside imports are caught" {
     const named = (try check(gpa, "smb/conn.zig", "const a = @import(\"std\");\n\nconst b = @import(\"store\");\n")).?;
     try std.testing.expectEqual(@as(usize, 3), named.line);
     try std.testing.expectEqualStrings("store", named.import);
+}
+
+/// The fenced block under `heading` in `doc`, without its fences.
+fn fencedBlock(doc: []const u8, heading: []const u8) ?[]const u8 {
+    const h = std.mem.indexOf(u8, doc, heading) orelse return null;
+    const open = std.mem.indexOfPos(u8, doc, h, "\n```\n") orelse return null;
+    const start = open + "\n```\n".len;
+    const close = std.mem.indexOfPos(u8, doc, start, "```\n") orelse return null;
+    return doc[start..close];
+}
+
+test "docs/reference.md's Usage block is help's text" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Io.Dir.cwd();
+    const usage = try cwd.readFileAlloc(io, "src/usage.txt", gpa, .limited(64 * 1024));
+    defer gpa.free(usage);
+    const doc = try cwd.readFileAlloc(io, "docs/reference.md", gpa, .limited(1024 * 1024));
+    defer gpa.free(doc);
+    const block = fencedBlock(doc, "\n## Usage\n") orelse {
+        std.debug.print("layering: docs/reference.md has no fenced block under ## Usage\n", .{});
+        return error.TestUnexpectedResult;
+    };
+    if (!std.mem.eql(u8, block, usage)) {
+        std.debug.print("layering: docs/reference.md's Usage block differs from src/usage.txt (help's text); copy one to the other\n", .{});
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "fencedBlock takes the first block after its heading" {
+    const doc = "# x\n\n## Usage\n\ntext\n```\na\n  b\n```\n\n```\nc\n```\n";
+    try std.testing.expectEqualStrings("a\n  b\n", fencedBlock(doc, "\n## Usage\n").?);
+    try std.testing.expect(fencedBlock(doc, "\n## Other\n") == null);
 }

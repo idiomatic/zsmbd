@@ -9,6 +9,78 @@ What zsmbd does, completely: its scope, protocol, limits, files, store, command 
 * **libsmbd:** the SMB server is also an embeddable Zig module (`smbd`, root [src/smbd.zig](../src/smbd.zig); guide [src/smb/README.md](../src/smb/README.md)), and zsmbd is its host.
 * **Release floors:** release archives run on glibc 2.34 or later, musl, and macOS 13 or later.
 
+## Usage
+
+`zsmbd help` prints this, and `--help` too; a usage error prints the header and that command's lines ([src/usage.txt](../src/usage.txt), which a test holds identical to this block).
+
+```
+usage: zsmbd [--config FILE|-] [--socket PATH] COMMAND
+       zsmbd --version
+
+  serve [--smb [ADDR:]PORT]
+          default: 0.0.0.0:445 (0.0.0.0:4450 as user)
+        [--share 'NAME PATH [OPTION...]']
+          ephemeral
+        [--user NAME]
+          as root: run as NAME once its ports
+          are bound
+  set [KEY [VALUE]]
+      show the settings, or one; or set one
+  user [NAME]
+      list the users; show one, or add it
+  user NAME passwd|nopasswd
+      set its SMB password (prompted), or
+      clear it; adds a missing user
+  user NAME del      delete it
+  share [NAME]       list the shares, or show one
+  share NAME [PATH] [OPTION...]
+      add it (PATH needed), or change it
+  share NAME del     delete it
+  web [ADDR:]PORT
+      run the admin web console (ADDR: 127.0.0.1)
+      until stopped; prints its sign-in link
+  hash [LOGIN]
+      hash an SMB password; with LOGIN, print
+      a config-file user line
+  help
+
+Commands read as config-file lines, which hold
+settings (set KEY VALUE), users (user NAME [NT_HASH]),
+and shares (share NAME PATH [OPTION...]). Share
+OPTIONs, each at most once: ro or rw, guest or noguest,
+and comment=TEXT; a change sets only those given. Lists
+print config-file lines; a user's password shows as
+passwd or nopasswd, never its hash.
+
+--config FILE keeps the settings, users, and shares in
+a plain-text file, which may be edited by hand. It
+holds password hashes, so it is mode 0600. user, share,
+set, and web need it; without it, serve keeps the store
+in memory, so it ends with the run. --config - (serve
+only) reads the file's lines from stdin: in memory, and
+unchangeable until serve exits.
+
+Ephemeral shares (--share, repeatable, a share line
+without its "share"; PATH may be relative) live in
+memory, can't change, and can't take a stored share's
+name.
+
+serve --user NAME, started as root, binds its ports,
+then runs as NAME (with NAME's groups) before handling
+any request, so NAME must be able to read the --config
+file; without --user, a root serve warns at start.
+
+Passwords are read from stdin, one per line, without
+echo at a terminal.
+
+A running serve is told of share, user, and setting
+changes, by the CLI and the web console, through a
+control socket beside its config file (FILE.sock);
+--socket PATH moves it, none disables it. The web
+console signs in with a token, new each run, printed in
+a link when it starts.
+```
+
 ## Protocol
 * **Dialect:** SMB 3.1.1 or later only; signing required by default.
 * **Signing:** AES-GMAC when the client's SIGNING_CAPABILITIES context (MS-SMB2 2.2.3.1.7) lists it before AES-CMAC, else AES-CMAC (also without the context); a list with neither gets `STATUS_SMB_NO_SIGNING_ALGORITHM_OVERLAP`; no HMAC-SHA256. Interim responses go unsigned (MS-SMB2 3.3.4.2), which also keeps a GMAC nonce from repeating.
@@ -68,7 +140,7 @@ What zsmbd does, completely: its scope, protocol, limits, files, store, command 
 * **Limit:** keeping a config in version control keeps its NT hashes there too; serve one from stdin (`--config -`) to keep them out.
 
 ## CLI
-* **Commands as records:** `zsmbd KIND NAME [FIELD...]` reads as the config file's line of that kind, same words, same order, so a line of the file runs as a command (but for a hash, never in argv). Synopses are in [README.md](../README.md).
+* **Commands as records:** `zsmbd KIND NAME [FIELD...]` reads as the config file's line of that kind, same words, same order, so a line of the file runs as a command (but for a hash, never in argv). Synopses are in [Usage](#usage).
 * **Commands:** `--version`, `--help` (the full usage, as `help` prints), `serve`, `set [KEY [VALUE]]`, `user [NAME [passwd|nopasswd|del]]`, `share [NAME [PATH] [OPTION...]]` and `share NAME del`, `web`, `hash [LOGIN]`, `help`.
 * **set:** no KEY lists the four settings as `set` lines, values in effect (defaults included, the default server name as clients see it); KEY alone shows one; KEY VALUE sets it.
 * **user:** no NAME lists users as `user NAME passwd` or `user NAME nopasswd` (whether it has a password; never a hash); NAME alone shows it, or adds it without a password; `passwd` (prompted) and `nopasswd` set or clear the password, adding a missing user in the same write; `del` deletes. Adding prints `zsmbd: added user NAME` on stderr, so a mistyped name shows.
