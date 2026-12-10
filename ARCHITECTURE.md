@@ -292,17 +292,14 @@ creates its directory. Example: [examples/zsmbd.conf](examples/zsmbd.conf).
   goes through a symbolic link in DIR, which another user can write").
   So NAME under `serve --user NAME` can't redirect root's writes; a link
   to a missing file and a 41st link are refused too.
-- **Modes and owners:** per [docs/reference.md](docs/reference.md) Store: an existing file's mode is
-  masked to 0600, and in an untrusted directory group and others'
-  write are cleared. As root, a file in a trusted root-owned directory
-  keeps its owner; elsewhere it takes the directory's owner and group,
-  since that owner could swap in any file, which keeps
-  `serve --user NAME`'s files NAME's.
+- **Modes and owners:** as [docs/reference.md](docs/reference.md)
+  Store gives them; a file outside a trusted root-owned directory takes
+  the directory's owner because that owner could swap in any file
+  anyway.
 - **Cancellation:** text-file I/O passes `error.Canceled` through.
 - **Parse errors:** reported once as `FILE:LINE: rule`; lookups keep the
   last good contents and changes are refused ("fix it before making
-  changes"); fatal at startup. Two processes saving at once can lose a
-  change.
+  changes"); fatal at startup.
 - **Validators:** [store/names.zig](src/store/names.zig) holds the
   character rules (names, share paths, comments), applied by `parseLine`
   and called by [policy/auth.zig](src/policy/auth.zig), so hand edits
@@ -341,7 +338,6 @@ checked, for the CLI and web API alike; both report with `auth.describe`.
   no more guesses than the slots allow (a prompt answer would mark a
   correct guess). `logon_slots` holds 1,024 hosts; beyond, a failure waits 500 ms
   on its own connection.
-- **Limit:** see docs/reference.md Resource limits (NAT).
 
 ---
 
@@ -1169,9 +1165,6 @@ also revokes access held.
 - **Kicks.** libsmbd's `reconcileShare` takes a `writable` or `guests`
   kick for embedders; zsmbd passes `.none`.
 
-**Limit:** the console can't manage a store `serve` keeps in memory
-([docs/reference.md](docs/reference.md) Web console).
-
 ### Control socket: [`control/control.zig`](src/control/control.zig)
 
 The CLI and the console can't touch `serve`'s connections, so after
@@ -1356,8 +1349,6 @@ Build targets: macOS and Linux on x86_64 and aarch64.
 
 ### How
 
-- **Version:** `@import("build_options").version`, from
-  [build.zig.zon](build.zig.zon).
 - **Tests:** what each tier covers, and the commands, are in
   [DEVELOPMENT.md](DEVELOPMENT.md#test-tiers).
 - **Type checks:** `zig build check` reuses the real build steps without
@@ -1391,38 +1382,21 @@ Build targets: macOS and Linux on x86_64 and aarch64.
 
 ---
 
-## 13. Status and next steps
+## 13. Status
 
 Everything in sections 2 to 11 is built, except the rest of the browser
-UI (section 8). Unbuilt plans, among them a pluggable file system for
-libsmbd, are in [DEVELOPMENT.md](DEVELOPMENT.md).
+UI (section 8). Deferred work is in
+[docs/reference.md](docs/reference.md#status) and
+[DEVELOPMENT.md](DEVELOPMENT.md). Each result names the commit it was
+taken at.
 
 | Check | Result |
 |---|---|
-| Unit tests | 307 at `020fdbe` (zsmbd 108, libsmbd 180, `zsmbt` 6, `zsmbw` 11, layering 2) plus the C test, passing on macOS (one, root's only, skipped) and on Alpine aarch64 as root and not (inapplicable ones skipped). |
+| Unit tests | 307 at `7fa93bf` (zsmbd 106, libsmbd 180, `zsmbt` 6, `zsmbw` 11, layering 4) plus the C test, passing on macOS (one, root's only, skipped); at `020fdbe`, also on Alpine aarch64 as root and not (inapplicable ones skipped). |
 | C interface | [smoke.c](test/c/smoke.c) passes (shared library once by hand); the header compiles as C99 and C++17. x86_64 builds fail it under Rosetta; CI checks them. |
-| `zsmbt` | 170 tests, passing on macOS (at `020fdbe`), Fedora, and Alpine (aarch64). |
+| `zsmbt` | 170 tests, passing on macOS at `0bdd40d`, and on Fedora and Alpine (aarch64) at `020fdbe`. |
 | Linux interop | [run.sh](test/interop/run.sh): 46 tests, passing on Fedora and Alpine (eight runs in a row at `67de542`). The kernel group's big write is direct I/O: buffered, the loopback client's dirty pages throttled the server's own writes past CIFS's 15 s send limit, about one run in three. |
 | macOS | `zsmbw client` in a macOS 27.2 VM: 36 passed, signed (AES-GMAC) and then encrypted, last at `67de542` (the server on macOS, APFS); `serve --user` as root in the VM at `67de542`: the socket NAME's, the CLI reaching it, a hard-linked file served. By hand, port 4450, signing required, last at `67e0070`: `mount_smbfs` and Finder (file operations, `rsync -a`, `ditto`, `cp -c`, exclusive `flock`, delete while open, tags in `._` files, Finder duplicate, rename, and delete, large views and copies, a 0.1 s unmount) with no server errors. Again at `633ee8f`, signing required, AES-GMAC: Finder's Connect to Server and sign-in, new folder, duplicate, rename, a tag, a 200 MB server-side copy (identical), deleting six items, CHANGE_NOTIFY from another session (a root mount) showing a new file and a renamed folder, a 3,000-file list view, and eject, with no server errors. `chmod` sends nothing without Unix extensions, so the read-only attribute is Windows's to test. macOS 15: keys and signatures checked from a capture. |
 | Windows 11 | `zsmbw client` in a Windows 11 VM (arm64): 35 passed, signed (AES-GMAC) and then encrypted, last at `67de542`. By hand, build 26300 (arm64) in a VM, port 4450, signing, then encryption; last at `67e0070`, signing and then encryption: PowerShell file operations, server-side copy, robocopy, the read-only attribute (overwrite and delete refused), sharing violations, byte-range lock conflicts, delete while open, named streams refused, and Explorer (listing, Properties, new folder, rename, delete, and CHANGE_NOTIFY from another session) under the stricter access checks, and a password change dropping the mapped drive's session, with no server errors. Again at `633ee8f`, Explorer on a mapped drive, AES-GMAC: listing, new folder, folder rename, a 200 MB server-side copy (identical), Properties, the read-only attribute (the owner's write bit on the host), deleting a read-only file after Explorer's confirmation, CHANGE_NOTIFY from another logon session, and a 3,000-file listing, with no server errors. Not yet tried: guests, port 445, and Office-style locking. |
 | Embedders | zsmbd, and Humboldt in its file system VMs. |
 | Web console | The API with curl and the interop tests; the page in a browser. |
-
-What the tests found and now guard:
-
-- **`zsmbt`:** four MS-SMB2 departures (listing and attribute queries
-  without the right access, short buffers for variable-size QUERY_INFO
-  classes, an ignored rename `RootDirectory`); case-only renames doing
-  nothing on Linux over a case-insensitive file system; CANCEL ignoring
-  unsigned or sessionless requests (a suspect in Humboldt's macOS
-  unmount hangs). To come: raw mode, compounds and credits, encryption,
-  hostile input.
-- **Linux interop:** two kernel-client bugs.
-- **macOS:** a CLOSE related to a failed request reported failure while
-  closing the handle; `zsmbt`'s access checks cost Finder nothing.
-
-**Client quirks** (more in [DEVELOPMENT.md](DEVELOPMENT.md)): `smbutil
-view` lists shares only on port 445 (elsewhere "Broken pipe", RPC error
-`0x16c9a042`; macOS dials 445 for the pipe); a Windows mapping to port
-4450 (`/TCPPORT:4450`, `New-SmbMapping -TcpPort`) belongs to one logon
-session; Windows refuses insecure guest logons by default.

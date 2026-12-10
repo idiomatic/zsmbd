@@ -141,6 +141,19 @@ is); key derivation, signing, and encryption are checked against in-test
 clients, real clients (Linux, macOS, Windows; macOS 15's keys verified
 independently from a capture), and `zsmbt`.
 
+What the other tests found, since fixed and now guarded:
+
+- **`zsmbt`:** four MS-SMB2 departures (listing and attribute queries
+  without the right access, short buffers for variable-size QUERY_INFO
+  classes, an ignored rename `RootDirectory`); case-only renames doing
+  nothing on Linux over a case-insensitive file system; CANCEL ignoring
+  unsigned or sessionless requests (a suspect in Humboldt's macOS
+  unmount hangs). To come: raw mode, compounds and credits, encryption,
+  hostile input.
+- **Linux interop:** two kernel-client bugs.
+- **macOS:** a CLOSE related to a failed request reported failure while
+  closing the handle; `zsmbt`'s access checks cost Finder nothing.
+
 ## Releases
 
 Bump [build.zig.zon](build.zig.zon)'s version, rename
@@ -237,11 +250,10 @@ does today):
   [SECURITY.md](SECURITY.md), [examples/zsmbd.conf](examples/zsmbd.conf)).
 * **D14, rules stated twice:** [README.md](README.md) restates
   reference rules for users (exit codes, setting defaults, file syntax,
-  tightening, pacing, hard links, stopping);
-  [ARCHITECTURE.md](ARCHITECTURE.md) restates the Store's modes, reads,
-  and writes, and the layering test and version rule twice each. Decide
-  which copy each keeps. (SECURITY.md's known gaps became `Limit:` lines,
-  and zsmbw's synopsis and the local-files rule left ARCHITECTURE.md.)
+  tightening, pacing, hard links, stopping), as a guide must in part;
+  decide which it keeps. ARCHITECTURE.md's duplicates (the Store's modes,
+  zsmbw's synopsis, the version rule, the local-files rule) and
+  SECURITY.md's known gaps are gone.
 * **D15, checked docs:** the reference's Usage block is now checked
   against `help`'s text. Proposed besides: the reference's settings and defaults against `auth.settings`, its limits against
   their constants, its control verbs against `control.List`, and
@@ -458,6 +470,12 @@ CLI could use the same verbs. Each new verb is untrusted input: a fuzz
 target and a [SECURITY.md](SECURITY.md) row.
 
 ### Interoperability
+
+**Client quirks** (more below): `smbutil
+view` lists shares only on port 445 (elsewhere "Broken pipe", RPC error
+`0x16c9a042`; macOS dials 445 for the pipe); a Windows mapping to port
+4450 (`/TCPPORT:4450`, `New-SmbMapping -TcpPort`) belongs to one logon
+session; Windows refuses insecure guest logons by default.
 
 #### Linux
 
