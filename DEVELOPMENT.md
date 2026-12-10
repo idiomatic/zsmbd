@@ -222,14 +222,14 @@ is marked Reproduced or Read (from code). None is High.
   re-walks, fails, and logs, at a rate unauthenticated clients set, and
   lookups fail rather than keep the last good records. Fix: treat it as
   `markBroken` does.
-* **R23, a right password logged as a failure** (Read): after the proof
+* **R23, a right password logged as a failure** (Read; fixed): after the proof
   matches, a bad encrypted-key length
   ([ntlm.zig](src/smb/auth/ntlm.zig), `authenticate`) or a bad
   mechListMIC ([handshake.zig](src/smb/handshake.zig)) fails without
   `failed` set, so it's answered at once, confirming the password
   without a session and logging a failure. Fix: count every failure
   after the proof as failed; check the key's length before the proof.
-* **R24, pacing overstated** (Read): `logonWait` reserves a slot, but
+* **R24, pacing overstated** (Read; docs corrected): `logonWait` reserves a slot, but
   the proof is checked at once and only a failure's answer waits, so a
   host can check a burst (about 120 before its sign-in deadlines, more
   on signed-in connections); the long-run rate holds. And a neighbor

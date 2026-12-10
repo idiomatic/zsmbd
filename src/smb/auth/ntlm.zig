@@ -256,6 +256,9 @@ pub fn authenticate(
         return .{ .user = user, .domain = domain, .workstation = ws, .anonymous = true, .session_key = @splat(0), .flags = flags };
     }
     if (nt.len < 16 + 28) return error.LogonFailure; // NTLMv1 / LM are refused.
+    // A key exchange needs its key, checked before the proof, so a
+    // malformed message can't tell a right password from a wrong one.
+    if (flags & Flag.key_exch != 0 and enc_key.len != 16) return error.Malformed;
 
     // An unknown user costs the same work as a known one, so timing doesn't
     // tell which names exist; `known` keeps its stand-in hash from ever
@@ -298,7 +301,6 @@ pub fn authenticate(
         // The result takes a copy.
         defer std.crypto.secureZero(u8, &key);
         if (flags & Flag.key_exch != 0) {
-            if (enc_key.len != 16) return error.Malformed;
             if (flags & (Flag.sign | Flag.seal) != 0) {
                 @memcpy(&key, enc_key);
                 var rc = crypto.Rc4.init(&base);

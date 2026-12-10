@@ -605,8 +605,10 @@ pub const Server = struct {
     /// Takes a slot for a logon from `host` at `now` (awake clock), before
     /// its proof is checked: how long it waits if it fails, until
     /// `logon_delay` after the same host's previous slot, so a host's
-    /// proofs are checked at most one per `logon_delay` however many
-    /// connections it opens. Null, taking nothing, when that is past `by`
+    /// failures are answered at most one per `logon_delay` however many
+    /// connections it opens (its proofs are checked as they come, so a
+    /// burst is checked at once, but each failure is learned only at its
+    /// slot, and guesses average one per `logon_delay`). Null, taking nothing, when that is past `by`
     /// (the connection's sign-in deadline): the proof isn't checked at
     /// all, so connections dropped at their deadline can't each check a
     /// guess. A logon that doesn't fail gives its slot back

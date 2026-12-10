@@ -339,8 +339,8 @@ fn setupStep(c: *Conn, s: *Session, client_mode: u8, token: []const u8, out: *Bu
     const epoch = c.srv.userEpoch();
     // Slow guessing: each proof takes a slot behind the client host's
     // earlier ones on any connection (`Server.logonWait`), and a failure's
-    // answer waits for it; each guess needs a new session, so a host gets
-    // one guess per `logon_delay`. A slot past the sign-in deadline isn't
+    // answer waits for it; each guess needs a new session, so a host's
+    // guesses average one per `logon_delay`, however many it sends at once. A slot past the sign-in deadline isn't
     // taken, nor the proof checked: the connection waits for its deadline,
     // when `serve` drops it unanswered.
     const io = c.srv.io;
@@ -351,15 +351,15 @@ fn setupStep(c: *Conn, s: *Session, client_mode: u8, token: []const u8, out: *Bu
         deadline.sleep(io) catch {};
         return logonFailure(c, nm);
     };
+    // Every failure once the proof is checked waits for the slot, so none
+    // is answered sooner than a wrong password, which would confirm a
+    // right one without a session.
+    const slot: Slot = .{ .io = io, .at = now.addDuration(wait) };
     var failed = false;
     defer if (!failed) c.srv.logonRelease(c.host);
     var res = ntlm.authenticate(&s.auth.?, nm, &lookup, lookupNtHash) catch |e| switch (e) {
-        error.LogonFailure => {
-            failed = true;
-            const until: std.Io.Timeout = .{ .deadline = .{ .raw = now.addDuration(wait), .clock = .awake } };
-            until.sleep(io) catch {};
-            return logonFailure(c, nm);
-        },
+        error.LogonFailure => return slot.fail(c, nm, &failed),
+        // Refused before any proof was checked.
         error.Malformed => return logonFailure(c, nm),
         else => return e,
     };
@@ -368,9 +368,9 @@ fn setupStep(c: *Conn, s: *Session, client_mode: u8, token: []const u8, out: *Bu
     // A mechListMIC, when sent, must verify (RFC 4178 5).
     const check_mic = ct.mech_list_mic.len != 0 and !res.anonymous;
     if (check_mic) {
-        if (ct.mech_list_mic.len != 16) return logonFailure(c, nm);
+        if (ct.mech_list_mic.len != 16) return slot.fail(c, nm, &failed);
         const want = res.mic(.client_to_server, s.mech_types);
-        if (!std.crypto.timing_safe.eql([16]u8, want, ct.mech_list_mic[0..16].*)) return logonFailure(c, nm);
+        if (!std.crypto.timing_safe.eql([16]u8, want, ct.mech_list_mic[0..16].*)) return slot.fail(c, nm, &failed);
     }
     const encrypt = c.srv.encryptRequired();
     if (encrypt and (res.anonymous or c.neg.cipher == null)) {
@@ -429,6 +429,21 @@ fn setupStep(c: *Conn, s: *Session, client_mode: u8, token: []const u8, out: *Bu
 }
 
 /// Count and log a failed logon; the status never says which part was wrong.
+/// A host's logon slot (`Server.logonWait`), which a failure's answer
+/// waits for.
+const Slot = struct {
+    io: std.Io,
+    at: std.Io.Timestamp,
+
+    /// A failure answered at the slot, which it keeps (`failed`).
+    fn fail(slot: Slot, c: *Conn, authenticate: []const u8, failed: *bool) SetupOutcome {
+        failed.* = true;
+        const until: std.Io.Timeout = .{ .deadline = .{ .raw = slot.at, .clock = .awake } };
+        until.sleep(slot.io) catch {};
+        return logonFailure(c, authenticate);
+    }
+};
+
 fn logonFailure(c: *Conn, authenticate: ?[]const u8) SetupOutcome {
     _ = c.srv.stats.logon_failures.fetchAdd(1, .monotonic);
     const user = if (authenticate) |m| ntlm.userName(c.gpa, m) else null;
@@ -1644,6 +1659,42 @@ test "a logon whose slot is past the sign-in deadline goes unchecked and unanswe
     try testing.expectError(error.EndOfStream, logonVia(link, 1, "hal", "daisy", &out));
     const took = start.untilNow(io).raw.toMilliseconds();
     try testing.expect(took >= 400 and took < 3000);
+}
+
+test "a right password whose mechListMIC fails waits for its slot, as a wrong one does" {
+    const gpa = testing.allocator;
+    var t: TestConn = undefined;
+    try t.init();
+    defer t.deinit();
+    try t.host.putUser("hal", "daisy");
+    t.srv.logon_delay = .fromMilliseconds(300);
+    var out = Buf.init(gpa);
+    defer out.deinit();
+    const mech_types = try spnego.mechTypesNtlm(gpa);
+    defer gpa.free(mech_types);
+    const neg = ntlmNegotiate();
+    const init_tok = try clientInit(gpa, mech_types, &neg);
+    defer gpa.free(init_tok);
+    const r1 = try setupRequest(gpa, 0, 0, 0, init_tok);
+    defer gpa.free(r1);
+    _ = try run(&t, r1, &out);
+    const sid = wire.get64(out.items(), 40);
+    const chal = try gpa.dupe(u8, (try spnego.parseClientToken(setupToken(out.items()))).mech_token);
+    defer gpa.free(chal);
+    var key: [16]u8 = undefined;
+    const auth = try ntlmAuthenticate(gpa, chal, "hal", "daisy", &key);
+    defer gpa.free(auth);
+    // The proof is right; the MIC isn't.
+    const bad: [16]u8 = @splat(0x5a);
+    const tok = try spnego.negTokenResp(gpa, .accept_incomplete, false, auth, &bad);
+    defer gpa.free(tok);
+    const r2 = try setupRequest(gpa, 1, sid, 0, tok);
+    defer gpa.free(r2);
+    const start: std.Io.Clock.Timestamp = .now(testing.io, .awake);
+    _ = try run(&t, r2, &out);
+    const took = start.untilNow(testing.io).raw.toMilliseconds();
+    try testing.expectEqual(Status.logon_failure, conn_mod.statusAt(&out, 0));
+    try testing.expect(took >= 250);
 }
 
 test "a session is refused if encryption became required since its logon began" {
