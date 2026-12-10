@@ -4,7 +4,8 @@
 //! where the compiler would accept it.
 //!
 //! It also holds docs/reference.md's Usage block to src/usage.txt, the
-//! text `zsmbd help` prints, so the documented synopsis can't drift.
+//! text `zsmbd help` prints, and README.md's settings and limits tables
+//! to the values the source declares, so the docs can't drift.
 
 const std = @import("std");
 const Io = std.Io;
@@ -174,4 +175,149 @@ test "fencedBlock takes the first block after its heading" {
     const doc = "# x\n\n## Usage\n\ntext\n```\na\n  b\n```\n\n```\nc\n```\n";
     try std.testing.expectEqualStrings("a\n  b\n", fencedBlock(doc, "\n## Usage\n").?);
     try std.testing.expect(fencedBlock(doc, "\n## Other\n") == null);
+}
+
+// ------------------------------------------------- README's checked tables
+
+/// The value of the declaration `const NAME = VALUE;` (or a field default
+/// `NAME: T = VALUE,`) in `src`, as written; null when there's none.
+fn declared(src: []const u8, name: []const u8) ?[]const u8 {
+    var it = std.mem.splitScalar(u8, src, '\n');
+    while (it.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " ");
+        const rest = if (std.mem.startsWith(u8, line, "pub const ")) line["pub const ".len..] else if (std.mem.startsWith(u8, line, "const ")) line["const ".len..] else line;
+        if (!std.mem.startsWith(u8, rest, name)) continue;
+        const after = rest[name.len..];
+        if (after.len == 0 or (after[0] != ' ' and after[0] != ':')) continue;
+        const eq = std.mem.indexOf(u8, after, "= ") orelse continue;
+        const end = std.mem.lastIndexOfAny(u8, after, ";,") orelse continue;
+        return std.mem.trim(u8, after[eq + 2 .. end], " ");
+    }
+    return null;
+}
+
+/// An integer as written in Zig (`16_384`, `16 * 1024`, `.fromMilliseconds(500)`).
+fn number(text: []const u8) !u64 {
+    var t = text;
+    if (std.mem.indexOfScalar(u8, t, '(')) |open| t = t[open + 1 .. std.mem.lastIndexOfScalar(u8, t, ')') orelse return error.NotANumber];
+    var product: u64 = 1;
+    var it = std.mem.splitScalar(u8, t, '*');
+    while (it.next()) |f| {
+        var digits: [32]u8 = undefined;
+        var n: usize = 0;
+        for (std.mem.trim(u8, f, " ")) |ch| if (ch != '_') {
+            if (n == digits.len) return error.NotANumber;
+            digits[n] = ch;
+            n += 1;
+        };
+        product *= std.fmt.parseInt(u64, digits[0..n], 10) catch return error.NotANumber;
+    }
+    return product;
+}
+
+/// `n` as the README writes it: thousands separated by commas.
+fn grouped(buf: []u8, n: u64) ![]const u8 {
+    var plain: [24]u8 = undefined;
+    const s = try std.fmt.bufPrint(&plain, "{d}", .{n});
+    var w: std.Io.Writer = .fixed(buf);
+    for (s, 0..) |ch, i| {
+        if (i > 0 and (s.len - i) % 3 == 0) try w.writeByte(',');
+        try w.writeByte(ch);
+    }
+    return w.buffered();
+}
+
+/// The README's table row whose first cell is `first`.
+fn row(readme: []const u8, first: []const u8) ?[]const u8 {
+    var it = std.mem.splitScalar(u8, readme, '\n');
+    while (it.next()) |l| {
+        if (!std.mem.startsWith(u8, l, "| ")) continue;
+        const cell = std.mem.trim(u8, l[2 .. std.mem.indexOfScalarPos(u8, l, 2, '|') orelse continue], " ");
+        if (std.mem.eql(u8, cell, first)) return l;
+    }
+    return null;
+}
+
+fn expectIn(readme_row: ?[]const u8, what: []const u8, want: []const u8) !void {
+    const r = readme_row orelse {
+        std.debug.print("layering: README.md has no row for {s}\n", .{what});
+        return error.TestUnexpectedResult;
+    };
+    if (std.mem.indexOf(u8, r, want) == null) {
+        std.debug.print("layering: README.md's row for {s} lacks {s}, as the code has it: {s}\n", .{ what, want, r });
+        return error.TestUnexpectedResult;
+    }
+}
+
+const ReadSource = struct {
+    arena: std.mem.Allocator,
+    fn get(r: ReadSource, path: []const u8) ![]const u8 {
+        return Io.Dir.cwd().readFileAlloc(std.testing.io, path, r.arena, .limited(4 * 1024 * 1024));
+    }
+};
+
+test "README's settings table is policy's list of settings and defaults" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const src: ReadSource = .{ .arena = arena_state.allocator() };
+    const readme = try src.get("README.md");
+    const auth = try src.get("src/policy/auth.zig");
+    // Each `.{ .key = "K", ..., .default = D, ... }` line of `settings`.
+    var keys: usize = 0;
+    var it = std.mem.splitScalar(u8, auth, '\n');
+    while (it.next()) |l| {
+        const k = std.mem.indexOf(u8, l, ".key = \"") orelse continue;
+        const d = std.mem.indexOf(u8, l, ".default = ") orelse continue;
+        const key = l[k + 8 ..][0..std.mem.indexOfScalar(u8, l[k + 8 ..], '"').?];
+        const raw = l[d + 11 ..][0..std.mem.indexOfScalar(u8, l[d + 11 ..], ',').?];
+        // A literal, or `yes` or `no`, auth.zig's names for them.
+        const default = if (raw[0] == '"') raw[1 .. raw.len - 1] else raw;
+        keys += 1;
+        var cell: [80]u8 = undefined;
+        const r = row(readme, try std.fmt.bufPrint(&cell, "`{s}`", .{key}));
+        // An empty default is worked out (the host's name), and described.
+        try expectIn(r, key, if (default.len == 0) "" else try std.fmt.bufPrint(cell[40..], "`{s}`", .{default}));
+    }
+    try std.testing.expectEqual(@as(usize, 4), keys);
+}
+
+test "README's limits table is the code's limits" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const src: ReadSource = .{ .arena = arena_state.allocator() };
+    const readme = try src.get("README.md");
+    const server = try src.get("src/smb/server.zig");
+    const files = try src.get("src/smb/files.zig");
+    const web = try src.get("src/web/server.zig");
+    var b: [4][32]u8 = undefined;
+    const value = struct {
+        fn of(text: []const u8, name: []const u8) !u64 {
+            return number(declared(text, name) orelse {
+                std.debug.print("layering: no declaration of {s}\n", .{name});
+                return error.TestUnexpectedResult;
+            });
+        }
+    }.of;
+    const conns = row(readme, "Connections");
+    try expectIn(conns, "connections per host", try std.fmt.bufPrint(&b[0], "{s} per host", .{try grouped(&b[1], try value(server, "max_host_connections"))}));
+    try expectIn(conns, "connections in all", try std.fmt.bufPrint(&b[2], "| {s} |", .{try grouped(&b[3], try value(server, "max_connections"))}));
+    try expectIn(row(readme, "Failed sign-ins"), "the logon delay", try std.fmt.bufPrint(&b[0], "{d} ms", .{try value(server, "logon_delay")}));
+    try expectIn(row(readme, "Open files and folders"), "opens per connection", try std.fmt.bufPrint(&b[0], "({d} to {s})", .{ try value(files, "min_files"), try grouped(&b[1], try value(files, "max_files")) }));
+    const console = row(readme, "Web console connections");
+    try expectIn(console, "console connections per host", try std.fmt.bufPrint(&b[0], "{d} per host", .{try value(web, "max_host_conns")}));
+    try expectIn(console, "console connections in all", try std.fmt.bufPrint(&b[0], "| {d} |", .{try value(web, "max_conns")}));
+    // And the deadlines in the notes below it.
+    try expectIn(readme, "the sign-in deadline", try std.fmt.bufPrint(&b[0], "within {d}\n  seconds", .{try value(server, "default_timeout")}));
+    try expectIn(readme, "the frame rate", try std.fmt.bufPrint(&b[0], "{d} KiB/s", .{try value(server, "min_frame_rate") / 1024}));
+}
+
+test "declared and number read what Zig writes" {
+    const src = "pub const a = 16_384;\nconst b = 16 * 1024;\n    c: Io.Duration = .fromMilliseconds(500),\nconst ab = 1;\n";
+    try std.testing.expectEqual(@as(u64, 16384), try number(declared(src, "a").?));
+    try std.testing.expectEqual(@as(u64, 16384), try number(declared(src, "b").?));
+    try std.testing.expectEqual(@as(u64, 500), try number(declared(src, "c").?));
+    try std.testing.expectEqual(null, declared(src, "d"));
+    var buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("1,024", try grouped(&buf, 1024));
+    try std.testing.expectEqualStrings("16", try grouped(&buf, 16));
 }

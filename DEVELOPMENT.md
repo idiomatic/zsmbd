@@ -42,7 +42,7 @@ accepted as a limit (noted where it applies, with why).
 | [src/](src/) | zsmbd: the CLI and `serve` ([cli.zig](src/cli.zig), [serve.zig](src/serve.zig)), the store, policy, control socket, and web console; [ARCHITECTURE.md](ARCHITECTURE.md) section 3 lists each file |
 | [src/usage.txt](src/usage.txt) | `help`'s text, identical to [docs/reference.md](docs/reference.md)'s Usage block |
 | [src/shared/fuzz.zig](src/shared/fuzz.zig) | The fuzz harness; each target sits beside its parser |
-| [test/layering/](test/layering/layering.zig) | The test holding imports to [ARCHITECTURE.md](ARCHITECTURE.md)'s module dependencies, and the Usage block to `help`'s text |
+| [test/layering/](test/layering/layering.zig) | The test holding imports to [ARCHITECTURE.md](ARCHITECTURE.md)'s module dependencies, the Usage block to `help`'s text, and the README's settings and limits tables to the code |
 | [test/torture/](test/torture/README.md) | `zsmbt`, the protocol test client, and its suites |
 | [test/interop/](test/interop/README.md) | The interoperability tests: Linux's SMB clients against a running zsmbd |
 | [test/clients/](test/clients/README.md) | `zsmbw`, the client workload for macOS and Windows guests |
@@ -228,19 +228,17 @@ and fixed the rest. Still open, all minor:
 ### Documentation audit findings
 
 From the documentation audit of `23f3dfd` (2026-12-10): D6 to D11 are
-fixed, D10 by documenting its split as intended. Still open:
+fixed, D10 by documenting its split as intended; D14 (the README
+repeating the reference) is settled: its settings and limits tables
+stay, checked by a test, and the rest link to the reference. Still open:
 
 * **D12, archives:** the server archive carries the reference,
   SECURITY.md, and the example config, but the README's links to
   developer docs (ARCHITECTURE.md, DEVELOPMENT.md, the library's guide)
   still need the repository.
-* **D14, rules stated twice:** [README.md](README.md) restates reference
-  rules for users (exit codes, setting defaults, file syntax,
-  tightening, pacing, hard links, stopping), as a guide must in part;
-  decide which it keeps.
-* **D15, checked docs:** the reference's Usage block is checked against
-  `help`'s text; proposed besides: its settings and defaults against
-  `auth.settings`, its limits against their constants, its control
+* **D15, checked docs:** the reference's Usage block, and the README's
+  settings and limits tables, are checked against the code; proposed
+  besides: the reference's limits against their constants, its control
   verbs against `control.List`, and
   [examples/zsmbd.conf](examples/zsmbd.conf) loading with its hashes
   matching the passwords it names.

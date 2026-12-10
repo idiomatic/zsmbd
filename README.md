@@ -134,10 +134,9 @@ zsmbd set workgroup HOME
 | `encrypt` | `no` | require encryption for every connection |
 
 **When a change takes effect:** a change that takes access away (a share
-made read-only, moved, or removed, guests turned off, a user removed or
-their password changed or cleared, signing or encryption turned on)
-disconnects the clients it affects, and they reconnect under the new
-rules:
+made read-only, say, or a password changed;
+[the full list](docs/reference.md#serve)) disconnects the clients it
+affects, and they reconnect under the new rules:
 
 ```
 $ zsmbd share photos ro
@@ -424,9 +423,9 @@ cat zsmbd.conf users.conf | zsmbd --config - serve
   `nopasswd`, never a hash.
 - **Adding** a user or share prints `zsmbd: added …`, so a mistyped
   name shows.
-- **Exit codes:** 0 on success, 1 on failure, and 2 for a mistyped
-  command, printing what was wrong and its synopsis. `--help` after a
-  command prints its synopsis.
+- **Help:** `--help` after a command prints its synopsis; a mistyped
+  command says what was wrong. Exit codes are in the
+  [reference](docs/reference.md#cli).
 
 ## Ports and users
 
@@ -463,8 +462,8 @@ zsmbd --config - serve \
   < hal.conf
 ```
 
-- **`--config -`:** reads config-file lines from stdin (at most 1 MiB).
-  Nothing can change them while `serve` runs.
+- **`--config -`:** reads config-file lines from stdin. Nothing can
+  change them while `serve` runs.
 - **`--share 'NAME PATH [OPTION...]'`** (repeatable): a share line
   without its `share`. PATH may be relative. Such a share can't change,
   and can't take a stored share's name.
