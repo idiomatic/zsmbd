@@ -37,6 +37,8 @@ const User = store.User;
 const Source = store.Source;
 
 pub const max_line = 256;
+/// Longest NAME a `share NAME` or `user NAME` request may give, in bytes.
+pub const max_name = 128;
 pub const suffix = ".sock";
 /// Longest socket path accepted (the OS limit is 104 on macOS, 108 on Linux).
 pub const max_path = 100;
@@ -63,7 +65,7 @@ pub fn parse(line: []const u8) ?Request {
     if (std.mem.startsWith(u8, l, "kick ")) return .{ .kick = std.fmt.parseInt(u64, l[5..], 10) catch return null };
     const space = std.mem.indexOfScalar(u8, l, ' ') orelse return null;
     const arg = l[space + 1 ..];
-    if (arg.len == 0 or arg.len > 128) return null;
+    if (arg.len == 0 or arg.len > max_name) return null;
     for (arg) |ch| if (ch < 0x20 or ch == 0x7f) return null;
     if (std.mem.eql(u8, l[0..space], "share")) return .{ .share = arg };
     if (std.mem.eql(u8, l[0..space], "user")) return .{ .user = arg };
@@ -1369,8 +1371,8 @@ test "fuzz: control requests and replies" {
     try @import("../shared/fuzz.zig").run({}, struct {
         fn one(_: void, in: []const u8) !void {
             if (parse(in)) |req| switch (req) {
-                .share => |name| try testing.expect(name.len > 0 and name.len <= 128),
-                .user => |name| try testing.expect(name.len > 0 and name.len <= 128),
+                .share => |name| try testing.expect(name.len > 0 and name.len <= max_name),
+                .user => |name| try testing.expect(name.len > 0 and name.len <= max_name),
                 .settings, .kick, .list => {},
             };
             _ = parseReply(in);

@@ -171,7 +171,7 @@ pub fn defaultServerName(gpa: Allocator) ![]u8 {
     var buf: [std.posix.HOST_NAME_MAX]u8 = undefined;
     const h = std.posix.gethostname(&buf) catch return gpa.dupe(u8, "ZSMBD");
     const short = h[0 .. std.mem.indexOfScalar(u8, h, '.') orelse h.len];
-    const name = try gpa.dupe(u8, short[0..@min(short.len, 15)]);
+    const name = try gpa.dupe(u8, short[0..@min(short.len, names.max_server_name)]);
     for (name) |*ch| ch.* = std.ascii.toUpper(ch.*);
     return name;
 }

@@ -4,7 +4,7 @@ An SMB 3.1.1 file server daemon, with an admin web console, built on libsmbd, an
 
 ## Where each part is specified
 
-* **Behavior** (scope, protocol, resource limits, files, the store and config file, the CLI, `serve`, the control socket, the web console, and status): [docs/reference.md](docs/reference.md); its Usage block is `help`'s text, which [layering.zig](test/layering/layering.zig) holds identical to [src/usage.txt](src/usage.txt); it also checks [README.md](README.md)'s settings and limits tables against the code.
+* **Behavior** (scope, protocol, resource limits, files, the store and config file, the CLI, `serve`, the control socket, the web console, and status): [docs/reference.md](docs/reference.md); its Usage block is `help`'s text, which [layering.zig](test/layering/layering.zig) holds identical to [src/usage.txt](src/usage.txt); it also checks [README.md](README.md)'s tables, the reference's limits and control requests, and [examples/zsmbd.conf](examples/zsmbd.conf) against the code.
 * **Mechanisms:** [ARCHITECTURE.md](ARCHITECTURE.md); its module dependencies (section 3) are what [test/layering/](test/layering/layering.zig) enforces.
 * **Build, tests, CI, and releases:** [ARCHITECTURE.md](ARCHITECTURE.md) section 12 (Rules, then How); commands, test tiers, and fuzzing in [DEVELOPMENT.md](DEVELOPMENT.md).
 * **Trust boundaries, secrets, and parsers of untrusted input:** [SECURITY.md](SECURITY.md).

@@ -9,6 +9,13 @@ const control = @import("control/control.zig");
 const usage = cli.usage;
 pub const version = @import("build_options").version;
 
+/// What test/layering checks the docs against beyond the source's text:
+/// the example config, loaded and its hashes checked.
+pub const docs_check = struct {
+    pub const textconf = @import("store/textconf.zig");
+    pub const crypto = @import("shared/crypto.zig");
+};
+
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     const io = init.io;

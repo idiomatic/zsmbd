@@ -116,9 +116,18 @@ pub fn build(b: *std.Build) void {
 
     // ARCHITECTURE.md's module dependencies: src/'s imports, read from the build root, and
     // read every run (the files aren't inputs the cache would see).
+    // It also loads examples/zsmbd.conf with zsmbd's own parser, built for
+    // this machine (`docs_check` in main.zig).
+    const host_zsmbd = b.createModule(.{
+        .root_source_file = b.path("src/main.zig"),
+        .target = b.graph.host,
+        .link_libc = true,
+    });
+    host_zsmbd.addOptions("build_options", options);
     const layering = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("test/layering/layering.zig"),
         .target = b.graph.host,
+        .imports = &.{.{ .name = "zsmbd", .module = host_zsmbd }},
     }) }));
     layering.setCwd(b.path("."));
     layering.has_side_effects = true;

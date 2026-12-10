@@ -321,3 +321,176 @@ test "declared and number read what Zig writes" {
     try std.testing.expectEqualStrings("1,024", try grouped(&buf, 1024));
     try std.testing.expectEqualStrings("16", try grouped(&buf, 16));
 }
+
+// ------------------------------------------------ the reference's limits
+
+/// One limit as docs/reference.md states it: in the bullet led by `term`
+/// under `section`, the text `before`, the value of `name` in `file`
+/// divided by `unit`, then `after`.
+const Stated = struct {
+    section: []const u8,
+    term: []const u8,
+    before: []const u8,
+    file: []const u8,
+    name: []const u8,
+    unit: u64 = 1,
+    after: []const u8 = "",
+};
+
+const KiB = 1024;
+const MiB = 1024 * 1024;
+
+const stated = [_]Stated{
+    .{ .section = "Resource limits", .term = "Connections", .before = "at most ", .file = "src/smb/server.zig", .name = "max_connections", .after = "," },
+    .{ .section = "Resource limits", .term = "Connections", .before = "and ", .file = "src/smb/server.zig", .name = "max_host_connections", .after = " per IPv4" },
+    .{ .section = "Resource limits", .term = "Connections", .before = "within ", .file = "src/smb/server.zig", .name = "default_timeout", .after = " s of accept" },
+    .{ .section = "Resource limits", .term = "Opens", .before = "(", .file = "src/smb/files.zig", .name = "min_files", .after = " to " },
+    .{ .section = "Resource limits", .term = "Opens", .before = " to ", .file = "src/smb/files.zig", .name = "max_files", .after = ")" },
+    .{ .section = "Resource limits", .term = "Opens", .before = "; ", .file = "src/smb/files.zig", .name = "max_pipes", .after = " pipe opens" },
+    .{ .section = "Resource limits", .term = "Requests", .before = "", .file = "src/smb/files.zig", .name = "max_lock_elements", .after = " lock elements" },
+    .{ .section = "Resource limits", .term = "Requests", .before = ", ", .file = "src/smb/files.zig", .name = "max_open_locks", .after = " locks per open" },
+    .{ .section = "Resource limits", .term = "Requests", .before = "and ", .file = "src/smb/files.zig", .name = "max_node_locks", .after = " per file" },
+    .{ .section = "Resource limits", .term = "Requests", .before = "at most ", .file = "src/smb/files.zig", .name = "max_chunks", .after = " chunks" },
+    .{ .section = "Resource limits", .term = "Requests", .before = "chunks of ", .file = "src/smb/files.zig", .name = "max_chunk_size", .unit = MiB, .after = " MiB" },
+    .{ .section = "Resource limits", .term = "Requests", .before = ", ", .file = "src/smb/files.zig", .name = "max_copy_total", .unit = MiB, .after = " MiB in all" },
+    .{ .section = "Resource limits", .term = "Requests", .before = "rows at most ", .file = "src/smb/server.zig", .name = "max_activity_rows", .unit = KiB, .after = " KiB" },
+    .{ .section = "Resource limits", .term = "Sessions, trees, and notifies", .before = "", .file = "src/smb/handshake.zig", .name = "max_sessions", .after = " sessions" },
+    .{ .section = "Resource limits", .term = "Sessions, trees, and notifies", .before = ", ", .file = "src/smb/handshake.zig", .name = "max_trees", .after = " trees per session" },
+    .{ .section = "Resource limits", .term = "Sessions, trees, and notifies", .before = "and ", .file = "src/smb/conn.zig", .name = "max_notifies", .after = " pending" },
+    .{ .section = "Resource limits", .term = "Frames", .before = "within ", .file = "src/smb/server.zig", .name = "default_timeout", .after = " s plus" },
+    .{ .section = "Resource limits", .term = "Frames", .before = "at ", .file = "src/smb/server.zig", .name = "min_frame_rate", .unit = KiB, .after = " KiB/s" },
+    .{ .section = "Resource limits", .term = "Logons", .before = "one per ", .file = "src/smb/server.zig", .name = "logon_delay", .after = " ms per host" },
+    .{ .section = "Resource limits", .term = "Write watchdog", .before = "over ", .file = "src/shared/timed.zig", .name = "max_unwatched_write", .unit = KiB, .after = " KiB" },
+    .{ .section = "Files", .term = "Confinement", .before = "at most ", .file = "src/smb/vfs.zig", .name = "max_links", .after = ", by zsmbd" },
+    .{ .section = "Files", .term = "Held roots", .before = "at most ", .file = "src/smb/server.zig", .name = "max_roots_per_path", .after = " per root path" },
+    .{ .section = "Store", .term = "Storage", .before = "at most ", .file = "src/main.zig", .name = "max_stdin", .unit = MiB, .after = " MiB" },
+    .{ .section = "Store", .term = "Config file", .before = "At most ", .file = "src/store/textfile.zig", .name = "max_file", .unit = MiB, .after = " MiB" },
+    .{ .section = "Store", .term = "Name rules", .before = "user name is 1 to ", .file = "src/store/names.zig", .name = "max_user_name", .after = " bytes" },
+    .{ .section = "Store", .term = "Name rules", .before = "share name is 1 to ", .file = "src/store/names.zig", .name = "max_share_name", .after = " bytes" },
+    .{ .section = "Store", .term = "Name rules", .before = "comment is at most ", .file = "src/store/names.zig", .name = "max_comment", .after = " bytes" },
+    .{ .section = "Store", .term = "Setting values", .before = "at most ", .file = "src/store/names.zig", .name = "max_setting", .after = " bytes" },
+    .{ .section = "Store", .term = "Setting values", .before = "(`server_name` ", .file = "src/store/names.zig", .name = "max_server_name", .after = ")" },
+    .{ .section = "Store", .term = "Writes", .before = "or past ", .file = "src/store/textfile.zig", .name = "max_links", .after = " is refused" },
+    .{ .section = "CLI", .term = "user", .before = "at most ", .file = "src/cli.zig", .name = "max_password", .after = " bytes" },
+    .{ .section = "Control socket", .term = "Where", .before = "over ", .file = "src/control/control.zig", .name = "max_path", .after = " bytes" },
+    .{ .section = "Control socket", .term = "Requests", .before = "at most ", .file = "src/control/control.zig", .name = "max_line", .after = " bytes" },
+    .{ .section = "Control socket", .term = "Requests", .before = "NAME 1 to ", .file = "src/control/control.zig", .name = "max_name", .after = " bytes" },
+    .{ .section = "Control socket", .term = "Requests", .before = "after ", .file = "src/control/control.zig", .name = "timeout", .after = " s at both ends" },
+    .{ .section = "Control socket", .term = "Replies", .before = "at most ", .file = "src/control/control.zig", .name = "max_list", .unit = MiB, .after = " MiB" },
+    .{ .section = "Web console", .term = "Routes", .before = "at most ", .file = "src/web/server.zig", .name = "max_body", .unit = KiB, .after = " KiB" },
+    .{ .section = "Web console", .term = "Limits", .before = "", .file = "src/web/server.zig", .name = "request_timeout", .after = " s for each request" },
+    .{ .section = "Web console", .term = "Limits", .before = "at most ", .file = "src/web/server.zig", .name = "max_conns", .after = " console connections" },
+    .{ .section = "Web console", .term = "Limits", .before = ", ", .file = "src/web/server.zig", .name = "max_host_conns", .after = " per host" },
+    .{ .section = "Web console", .term = "Sign-in", .before = "lasts ", .file = "src/web/server.zig", .name = "session_ttl_ms", .unit = 60 * 60 * 1000, .after = " hours" },
+};
+
+/// The bullet led by `**term:**` under `## section` of `doc`.
+fn bullet(doc: []const u8, section: []const u8, term: []const u8, buf: []u8) ?[]const u8 {
+    const head = std.fmt.bufPrint(buf, "\n## {s}\n", .{section}) catch return null;
+    const start = std.mem.indexOf(u8, doc, head) orelse return null;
+    const end = std.mem.indexOfPos(u8, doc, start + head.len, "\n## ") orelse doc.len;
+    const lead = std.fmt.bufPrint(buf, "\n* **{s}:**", .{term}) catch return null;
+    const at = std.mem.indexOfPos(u8, doc[0..end], start, lead) orelse return null;
+    const stop = std.mem.indexOfScalarPos(u8, doc, at + 1, '\n') orelse doc.len;
+    return doc[at + 1 .. stop];
+}
+
+test "docs/reference.md's limits are the values the source declares" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const src: ReadSource = .{ .arena = arena_state.allocator() };
+    const doc = try src.get("docs/reference.md");
+    var bad: usize = 0;
+    for (stated) |s| {
+        const text = try src.get(s.file);
+        const raw = declared(text, s.name) orelse {
+            std.debug.print("layering: {s} declares no {s}\n", .{ s.file, s.name });
+            bad += 1;
+            continue;
+        };
+        const v = try number(raw);
+        if (v % s.unit != 0) {
+            std.debug.print("layering: {s}'s {s} ({d}) isn't whole in the reference's unit\n", .{ s.file, s.name, v });
+            bad += 1;
+            continue;
+        }
+        var nb: [32]u8 = undefined;
+        var wb: [128]u8 = undefined;
+        var hb: [128]u8 = undefined;
+        const want = try std.fmt.bufPrint(&wb, "{s}{s}{s}", .{ s.before, try grouped(&nb, v / s.unit), s.after });
+        const b = bullet(doc, s.section, s.term, &hb) orelse {
+            std.debug.print("layering: docs/reference.md has no {s} bullet under {s}\n", .{ s.term, s.section });
+            bad += 1;
+            continue;
+        };
+        if (std.mem.indexOf(u8, b, want) == null) {
+            std.debug.print("layering: docs/reference.md, {s}, {s}: expected \"{s}\" ({s} in {s})\n", .{ s.section, s.term, want, s.name, s.file });
+            bad += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), bad);
+}
+
+// ------------------------------------------- the control socket, the example
+
+test "docs/reference.md's control requests are the ones control.zig parses" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const src: ReadSource = .{ .arena = arena_state.allocator() };
+    const doc = try src.get("docs/reference.md");
+    const control = try src.get("src/control/control.zig");
+    var hb: [128]u8 = undefined;
+    const requests = bullet(doc, "Control socket", "Requests", &hb) orelse return error.TestUnexpectedResult;
+    // `List`'s members, each a `list X` request.
+    const decl = declared(control, "List") orelse return error.TestUnexpectedResult;
+    const open = std.mem.indexOfScalar(u8, decl, '{').?;
+    var lists: usize = 0;
+    var it = std.mem.tokenizeAny(u8, decl[open + 1 .. std.mem.lastIndexOfScalar(u8, decl, '}').?], ", ");
+    var wb: [64]u8 = undefined;
+    while (it.next()) |m| : (lists += 1) {
+        const want = try std.fmt.bufPrint(&wb, "`list {s}`", .{m});
+        if (std.mem.indexOf(u8, requests, want) == null) {
+            std.debug.print("layering: docs/reference.md's control Requests lack {s}\n", .{want});
+            return error.TestUnexpectedResult;
+        }
+    }
+    // As many as the reference names, and the other requests.
+    try std.testing.expectEqual(lists, std.mem.count(u8, requests, "`list "));
+    for ([_][]const u8{ "`share NAME`", "`user NAME`", "`settings`", "`kick ID`" }) |r|
+        try std.testing.expect(std.mem.indexOf(u8, requests, r) != null);
+    const union_at = std.mem.indexOf(u8, control, "pub const Request = union(enum) {").?;
+    const body = control[union_at..std.mem.indexOfPos(u8, control, union_at, "};").?];
+    try std.testing.expectEqual(@as(usize, 5), std.mem.count(u8, body, ",\n"));
+}
+
+test "examples/zsmbd.conf loads, and its hashes are of the passwords it names" {
+    const zsmbd = @import("zsmbd").docs_check;
+    const gpa = std.testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const src: ReadSource = .{ .arena = arena_state.allocator() };
+    const text = try src.get("examples/zsmbd.conf");
+    const conf = try zsmbd.textconf.Conf.fromText(gpa, "examples/zsmbd.conf", text, null);
+    defer conf.close();
+    // Its comment's table: `#   NAME  PASSWORD`, or `no password`.
+    var named: usize = 0;
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |l| {
+        if (!std.mem.startsWith(u8, l, "#   ")) continue;
+        var f = std.mem.tokenizeScalar(u8, l[1..], ' ');
+        const name = f.next() orelse continue;
+        const pw = f.rest();
+        const stored = try conf.ntHash(name);
+        if (std.mem.eql(u8, pw, "no password")) {
+            try std.testing.expectEqual(null, stored);
+        } else {
+            const want = try zsmbd.crypto.ntHash(gpa, pw);
+            if (stored == null or !std.mem.eql(u8, &stored.?, &want)) {
+                std.debug.print("layering: examples/zsmbd.conf's hash for {s} isn't of {s}\n", .{ name, pw });
+                return error.TestUnexpectedResult;
+            }
+        }
+        named += 1;
+    }
+    try std.testing.expect(named >= 2);
+}

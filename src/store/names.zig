@@ -27,6 +27,9 @@ pub const max_user_name = 64;
 pub const max_share_name = 80;
 /// Longest share comment, in bytes.
 pub const max_comment = 256;
+/// Longest text setting value, in bytes; `server_name`'s, a NetBIOS name.
+pub const max_setting = 64;
+pub const max_server_name = 15;
 
 /// A control character (C0, DEL, or C1, U+0080 to U+009F, which a
 /// terminal may take as an escape sequence) or one of `bad`.
@@ -66,7 +69,7 @@ pub fn settingValue(key: []const u8, value: []const u8) Error!void {
         return;
     }
     if (hasBadChar(value, "\\/:*?\"<>|") or !std.unicode.utf8ValidateSlice(value)) return error.InvalidSetting;
-    if (value.len > if (std.mem.eql(u8, key, "server_name")) @as(usize, 15) else 64) return error.InvalidSetting;
+    if (value.len > if (std.mem.eql(u8, key, "server_name")) @as(usize, max_server_name) else max_setting) return error.InvalidSetting;
 }
 
 /// Text from outside (a hand-edited file) formatted as `writeEscaped`
