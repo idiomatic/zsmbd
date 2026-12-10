@@ -264,7 +264,7 @@ is marked Reproduced or Read (from code). None is High.
   a replaced directory stops reloads and fails every write as changed.
   Fix: stamp through `target()`, and take a write's stamp from its own
   descriptor.
-* **R31, a misspelled share field loosens a share** (Reproduced): `PUT
+* **R31, a misspelled share field loosens a share** (Reproduced; fixed): `PUT
   /api/shares` ignores unknown fields and replaces every field, so
   `"readonly":true` saves the share writable and clears its comment.
   Fix: the page sends the five fields, and unknown ones are refused.
@@ -357,9 +357,7 @@ does today):
   ([serve.zig](src/serve.zig), `warnGuest`) covers required signing
   but not `encrypt yes`, which refuses guests too.
 * **D8, exit codes** and **D9, ephemeral shares in the CLI:** fixed.
-* **D10, console and permission denied:** lists treat a socket that
-  refuses permission as no `serve` and show the file, while activity
-  and kick answer 502.
+* **D10, console and permission denied:** kept as it is, and documented: only `serve` knows activity, while the file is a true list.
 * **D11, long passwords:** fixed (at most 1,023 bytes, said so).
 * **D12, archives:** a release archive carries [README.md](README.md)
   but not what its links reach ([docs/reference.md](docs/reference.md),

@@ -654,8 +654,10 @@ pub const Admin = struct {
     }
 
     fn putShare(a: *Admin, req: *http.Server.Request, arena: Allocator, body: []const u8) !void {
-        const in = std.json.parseFromSliceLeaky(ShareIn, arena, body, .{ .ignore_unknown_fields = true }) catch
-            return respondError(req, .bad_request, "expected {\"name\",\"path\",...}");
+        // Every field replaces the share's, so an unknown one (a misspelled
+        // `read_only`) is refused rather than leave the share writable.
+        const in = std.json.parseFromSliceLeaky(ShareIn, arena, body, .{}) catch
+            return respondError(req, .bad_request, "expected {\"name\",\"path\",\"comment\",\"read_only\",\"guest_ok\"} and no other fields");
         auth.validateShareName(in.name) catch |e| return respondError(req, .bad_request, auth.describe(e));
         auth.validateSharePath(arena, in.path) catch |e| return respondError(req, .bad_request, auth.describe(e));
         auth.validateComment(in.comment) catch |e| return respondError(req, .bad_request, auth.describe(e));
@@ -1260,6 +1262,12 @@ test "the console refuses a change that wouldn't reach serve, and answers every 
     var t: TestConsole = undefined;
     try t.init();
     defer t.deinit();
+
+    // A misspelled share field is refused, not ignored: every field
+    // replaces the share's, so `read_only` would quietly become false.
+    const typo = try t.request("PUT", "/api/shares", "{\"name\":\"docs\",\"path\":\"/tmp\",\"readonly\":true}");
+    try std.testing.expectEqualStrings("HTTP/1.1 400", &typo.status);
+    try std.testing.expect(std.mem.indexOf(u8, typo.body, "no other fields") != null);
 
     // serve reads another file: a user written to the console's would
     // never sign in.

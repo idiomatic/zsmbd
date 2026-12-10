@@ -209,7 +209,10 @@ async function saveShare(share, field, box) {
   boxes.forEach((b) => (b.disabled = true));
   let r;
   try {
-    r = await api("PUT", "/api/shares", { ...share, [field]: box.checked });
+    // The share's own fields: the server refuses any other, so a typo
+    // can't silently loosen a share.
+    const { name, path, comment, read_only, guest_ok } = share;
+    r = await api("PUT", "/api/shares", { name, path, comment, read_only, guest_ok, [field]: box.checked });
   } catch (e) {
     box.checked = !box.checked;
     boxes.forEach((b) => (b.disabled = false));
