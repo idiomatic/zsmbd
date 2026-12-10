@@ -6,7 +6,7 @@ An SMB 3.1.1 file server daemon, with an admin web console, built on libsmbd, an
 
 * **Behavior** (scope, protocol, resource limits, files, the store and config file, the CLI, `serve`, the control socket, the web console, and status): [docs/reference.md](docs/reference.md); its Usage block is `help`'s text, which [layering.zig](test/layering/layering.zig) holds identical to [src/usage.txt](src/usage.txt).
 * **Mechanisms:** [ARCHITECTURE.md](ARCHITECTURE.md); its module dependencies (section 3) are what [test/layering/](test/layering/layering.zig) enforces.
-* **Build, tests, CI, and releases:** [ARCHITECTURE.md](ARCHITECTURE.md) section 12 (Rules, then How), which also gives the commands and test tiers.
+* **Build, tests, CI, and releases:** [ARCHITECTURE.md](ARCHITECTURE.md) section 12 (Rules, then How); commands, test tiers, and fuzzing in [DEVELOPMENT.md](DEVELOPMENT.md).
 * **Trust boundaries, secrets, and parsers of untrusted input:** [SECURITY.md](SECURITY.md).
 * **The library:** [libsmbd's guide](src/smb/README.md), whose Contract section is binding; the C header [include/smbd.h](include/smbd.h).
 * **Test tools:** [zsmbt](test/torture/README.md), [zsmbw](test/clients/README.md), and the [interoperability tests](test/interop/README.md).
@@ -25,5 +25,5 @@ An SMB 3.1.1 file server daemon, with an admin web console, built on libsmbd, an
 
 ## Agent hazards
 
-* **Test passwords:** `zsmbw client` exposes its password (in `mount_smbfs`'s URL on macOS, in PowerShell script-block logging on Windows), so use test-only passwords ([ARCHITECTURE.md](ARCHITECTURE.md) section 12).
+* **Test passwords:** `zsmbw client` exposes its password (in `mount_smbfs`'s URL on macOS, in PowerShell script-block logging on Windows), so use test-only passwords ([test/clients/](test/clients/README.md)).
 * **Port 445:** `serve` as root listens on `0.0.0.0:445`; run tests as a user, on `:4450`, or in a VM.

@@ -1345,15 +1345,10 @@ Build targets: macOS and Linux on x86_64 and aarch64.
 * **Package:** [build.zig.zon](build.zig.zon)'s `.paths` is what embedders fetch; it carries [LICENSE](LICENSE) and [CaseFolding.txt](src/shared/CaseFolding.txt), kept beside [shared/fold.zig](src/shared/fold.zig), which embeds it.
 * **Version:** semantic, in [build.zig.zon](build.zig.zon) only (code reads `build_options.version`; `zsmbd --version` prints it); releases get a [CHANGELOG.md](CHANGELOG.md) section and a `vX.Y.Z` tag.
 * **Hardware AES:** release builds name a CPU with hardware AES (`-Dcpu`, per target in [ci.yml](.github/workflows/ci.yml)), and `serve` warns when a build has none; x86_64 Linux also gets `-compat` archives (baseline `x86_64`, software AES), as Zig's AES needs AVX.
-* **Local files:** local config files, logs, and test shares go in `var/` (git-ignored).
-* **Specifications:** copied to [docs/specifications/](docs/specifications/) and indexed in its [README.md](docs/specifications/README.md), as are the code's own data files, which stay beside their code.
 * **Layering test:** [test/layering/](test/layering/layering.zig) (in `zig build test`) checks every `@import` (found by Zig's tokenizer, escapes decoded), refuses named modules but `std`, `builtin`, and `build_options`, and refuses symlinks under [src/](src/); it also holds [docs/reference.md](docs/reference.md)'s Usage block identical to [src/usage.txt](src/usage.txt), `help`'s text.
 * **Untrusted input:** mapped, with secrets, in [SECURITY.md](SECURITY.md); each new parser of it gets a fuzz target ([src/shared/fuzz.zig](src/shared/fuzz.zig)) and a row there. A fuzz target lives in one test binary: a `shared/` one in a file only [smbd.zig](src/smbd.zig) imports (like [shared/wire_fuzz.zig](src/shared/wire_fuzz.zig)); zsmbd's tests don't reach `serve`.
 * **zsmbt:** `zig build torture` makes the protocol test client ([test/torture/](test/torture/README.md)); it imports only [smb/proto.zig](src/smb/proto.zig) and [shared/crypto.zig](src/shared/crypto.zig) (and through it [shared/wire.zig](src/shared/wire.zig)); its self-tests run in `zig build test`. `zsmbt --server zig-out/bin/zsmbd` tests a `zsmbd` of its own; `--target` requires `--profile` (zsmbd, samba, windows).
-* **zsmbw:** `zig build clients` makes the client workload ([test/clients/](test/clients/README.md)) for aarch64 and x86_64 macOS and Windows guests (`zig-out/clients/TARGET/`, ReleaseSafe; libc only on macOS) and the host (`zig-out/bin/zsmbw`); it imports only `std`, and its unit tests run in `zig build test`. No shell or PowerShell scripts run in a guest.
-* **zsmbw commands:** `seed RW_DIR RO_DIR` makes the fixture on the server host; `run RW_ROOT RO_ROOT` checks the guest's SMB client through file APIs (`PASS`, `FAIL`, or `SKIP` per step; exit 1 on a failure, 2 on a usage error).
-* **zsmbw client:** `client HOST [--expect signed|encrypted] [--user NAME] [--port N]` (defaults signed, hal, 4450; macOS and Windows only, else a usage error) mounts `pub` and `ro` (macOS `mount_smbfs`; Windows `New-SmbMapping` through PowerShell on stdin), checks the dialect and signing or encryption, runs the OS's copy tools and the steps, and unmounts, also after a failure. The password is one line of stdin; HOST, NAME, and the password must be UTF-8 (else a usage error, or exit 1 for the password).
-* **Limit:** the test password is exposed: on macOS in `mount_smbfs`'s URL argument (no other way in), on Windows in PowerShell script-block logging where a policy enables it (Base64); use test-only passwords.
+* **zsmbw:** `zig build clients` makes the client workload ([test/clients/](test/clients/README.md), which gives its commands and limits) for aarch64 and x86_64 macOS and Windows guests (`zig-out/clients/TARGET/`, ReleaseSafe; libc only on macOS) and the host (`zig-out/bin/zsmbw`); it imports only `std`, and its unit tests run in `zig build test`. No shell or PowerShell scripts run in a guest.
 * **CI:** [.github/workflows/ci.yml](.github/workflows/ci.yml) runs Fedora, Alpine, and macOS builds and tests, type checks, fuzzing, Linux interoperability tests ([test/interop/](test/interop/README.md)), `zsmbt`, and a host built against this checkout fetched as a package ([test/package/](test/package/build.zig), [.github/package.sh](.github/package.sh)). Documentation-only branch pushes (`**.md`, `docs/**`) are skipped; tags and pull requests always build.
 * **Pinning:** actions by commit, Zig by SHA-256 on every runner ([.github/zig.sh](.github/zig.sh) compares it and refuses a pin that isn't 64 lowercase hex digits), and every container image by digest; no checkout keeps credentials, and the token is read-only outside the release job.
 * **Releases:** a `vX.Y.Z` tag builds, on each platform's own runner ([.github/dist.sh](.github/dist.sh)), a `zsmbd` archive (the server) and a `zsmbd-dev` archive (libsmbd and [smbd.h](include/smbd.h)), and publishes a GitHub Release with its [CHANGELOG.md](CHANGELOG.md) section and build provenance.
@@ -1363,40 +1358,10 @@ Build targets: macOS and Linux on x86_64 and aarch64.
 
 - **Version:** `@import("build_options").version`, from
   [build.zig.zon](build.zig.zon).
-- **Unit tests** cover every component, notably: MD4, AES-CCM (against
-  `std`'s 13-byte-nonce CCM), and MS-NLMP 4.2.4 NTLMv2 vectors; store
-  edits and broken files; file commands against a temporary directory
-  (locks, path escapes, limits, symlinks, renames moving other handles,
-  hard links across shares, swaps, out of memory at every allocation);
-  path resolution and folding against
-  [CaseFolding.txt](src/shared/CaseFolding.txt); the request loop
-  (frames, compounds, credits, the fail-closed signature check,
-  deadlines); the handshake against an in-test NTLMv2 client; the
-  activity JSON byte for byte; the control socket (a live listener,
-  stalled peers, root's owner trust); `serve --user`; the console API;
-  and the lifecycle (`start`, `stop`, per-host counting).
-  libsmbd's tests (all of `smb/` and `shared/`) build from
-  [src/smbd.zig](src/smbd.zig) in their own binary, against an
-  in-memory `TestHost`.
-- **C test:** [test/c/smoke.c](test/c/smoke.c): a C host; NEGOTIATE
-  over TCP and an adopted socket pair; a tightening `smbd_set_config`
-  logging on the caller's thread; and a second server after the shared
-  `Io` was freed.
-- **Fuzzing:** [src/shared/fuzz.zig](src/shared/fuzz.zig), one target per
-  parser in [SECURITY.md](SECURITY.md). `zig build test` runs seeds plus
-  400 deterministic mutations each; `--fuzz=N` adds coverage-guided
-  fuzzing. CI runs 100K per push and up to 20M weekly (5 hours), keeping
-  crashing inputs.
+- **Tests:** what each tier covers, and the commands, are in
+  [DEVELOPMENT.md](DEVELOPMENT.md#test-tiers).
 - **Type checks:** `zig build check` reuses the real build steps without
   running, so Linux-only paths are checked from a Mac.
-- **`zsmbt`** ([test/torture](test/torture/README.md)) has its own
-  encoders, so it can't share the server's mistakes. Suites: `negotiate`,
-  `session`, `tcon`, `create`, `readwrite`, `dir`, `info`, `rename`,
-  `lock`, `copychunk`, `notify`.
-- **Interoperability:** `smbclient` and `mount -t cifs` in
-  [test/interop](test/interop/README.md), in a privileged CI container;
-  `zsmbw` ([test/clients](test/clients/README.md)) uses Win32 and libc
-  calls where the exact error matters.
 - **CI:** the macOS job builds [test/package](test/package/build.zig) from
   [build.zig.zon](build.zig.zon)'s `.paths` alone
   ([.github/package.sh](.github/package.sh)). [.github/zig.sh](.github/zig.sh)

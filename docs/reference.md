@@ -86,9 +86,12 @@ a link when it starts.
 * **Signing:** AES-GMAC when the client's SIGNING_CAPABILITIES context (MS-SMB2 2.2.3.1.7) lists it before AES-CMAC, else AES-CMAC (also without the context); a list with neither gets `STATUS_SMB_NO_SIGNING_ALGORITHM_OVERLAP`; no HMAC-SHA256. Interim responses go unsigned (MS-SMB2 3.3.4.2), which also keeps a GMAC nonce from repeating (§7.3, §7.4).
 * **Authentication:** SPNEGO with NTLMv2 only; no Kerberos (§7.4).
 * **Guests:** anonymous sessions can neither sign nor encrypt, so guest shares work only with `signing_required` and `encrypt` both `no`; while signing is required, `serve` and share changes warn about each one (§7.4).
-* **Locks:** byte-range locks never wait: a conflicting LOCK is refused at once with `STATUS_LOCK_NOT_GRANTED`, all or nothing, whether or not it asked to fail immediately (§7.6).
+* **Locks:** byte-range locks never wait: a conflicting LOCK is refused at once with `STATUS_LOCK_NOT_GRANTED`, all or nothing, whether or not it asked to fail immediately; they bind SMB clients only, not the host's own processes (§7.6).
 * **Not supported:** SMB before 3.1.1, oplocks and leases, multichannel, DFS, named streams, durable handles, and Windows ACLs.
 * **Limit:** a CANCEL is verified only when flagged signed (MS-SMB2 3.3.5.16), so an on-path attacker can end a pending CHANGE_NOTIFY, forcing a re-list; refusing unsigned ones left clients waiting forever.
+* **Limit:** AES nonces are random, not counters (11 bytes for CCM, 12 for GCM, per message): a repeat under one key is negligible, not impossible.
+* **Limit:** each pending CHANGE_NOTIFY keeps a copy of its session's signing or encryption key until it completes, which may be after a LOGOFF wiped the session's own (until the handle's CLOSE or the connection's end).
+* **Limit:** the NTLM AUTHENTICATE MIC (MS-NLMP 3.2.5.1.2) is verified only when the client says it sent one (MsvAvFlags); otherwise SPNEGO's mechListMIC and the preauthentication-bound keys cover tampering.
 
 ## Resource limits
 * **Connections:** at most 1,024, and 256 per IPv4 address or IPv6 /64; one that hasn't signed in (or, anonymously, reached a share other than IPC$) within 60 s of accept is dropped (§7.2).
@@ -101,6 +104,9 @@ a link when it starts.
 * **Limit:** failed logons are paced per host, so a host flooding failures delays a real user's behind the same NAT; pacing per user would let one guess at every user's password at once.
 * **Limit:** with Linux's 1,048,576 descriptors, the server-wide cap bounds descriptors more than memory: about a million opens at a few hundred bytes each.
 * **Limit:** on Linux, while all of TCP is short of memory (`tcp_mem`), a write of up to 2 KiB can block past its deadline; watching every write would cost each small reply a task hand-off.
+* **Limit:** a write left unwatched, for want of a task, to a client that stops reading blocks its connection (and its write lock) until the client leaves or is kicked.
+* **Limit:** sessions in progress don't expire: a connection keeps up to 64, each at most 2 KiB, while it sends a frame a minute; the connection caps bound the total.
+* **Limit:** directory work for signed-in users is linear but unbounded by a cache: a wildcard of up to 1,024 bytes costs its length times each name's, per entry, and a missed lookup lists the directory for other spellings.
 
 ## Files
 * **Confinement:** each share is confined to its real path: `..` and stream names are refused, symlinks are followed only inside the share (at most 40, by zsmbd, never the kernel), and every operation walks its path a component at a time through descriptors, beneath the share root's descriptor held from TREE_CONNECT (one per directory, counted against the server-wide opens) (§7.7).
@@ -139,6 +145,7 @@ a link when it starts.
 * **Modes and owners:** an edit keeps the file's mode, at most 0600, and, in a directory whose links aren't trusted, clears group and others' write; a new file is 0600; only a write makes a missing directory. As root, a file in a root-owned directory no group or others can write keeps its owner (new files are root's); elsewhere it gets the directory's owner and group, so `serve --user NAME`'s files stay NAME's (§4).
 * **Limit:** in a root-owned, group-writable directory (`root:GROUP 2770`), a root edit leaves the config file `root:GROUP` 0600, which `serve --user NAME` can't read, so its next start exits 1; give NAME the directory.
 * **Limit:** keeping a config in version control keeps its NT hashes there too; serve one from stdin (`--config -`) to keep them out.
+* **Limit:** two processes writing the config file at once can lose one's change.
 
 ## CLI
 * **Commands as records:** `zsmbd KIND NAME [FIELD...]` reads as the config file's line of that kind, same words, same order, so a line of the file runs as a command (but for a hash, never in argv). Synopses are in [Usage](#usage).
@@ -160,6 +167,7 @@ a link when it starts.
 * **Tightening changes:** share, user, and settings changes that tighten disconnect the affected connections: read-only on, guests off, a moved or deleted share, a user without an SMB password or with a changed one (an overlapping logon checks the hash again), `signing_required` on (connections whose NEGOTIATE didn't require signing), or `encrypt` on (every session). Relaxing changes apply to new connections (§6, §8).
 * **Limit:** when NAME can't write the socket's directory, the socket stays behind at stop and the next start replaces it; on musl, NAME comes from `/etc/passwd` and `/etc/group` only (no NSS).
 * **Limit:** a stored share that later takes an ephemeral share's name (a hand edit, or the CLI, which can't see ephemeral shares) is left out of `serve`'s lists until it restarts.
+* **Limit:** a root `serve` without `--user` handles requests as root: SMB parsing runs as root, file access inside a share is root's (files with another hard link refused), a share may be `/`, and the console's token then amounts to root on the host; bind port 445 as a user instead with `setcap cap_net_bind_service` or systemd's `AmbientCapabilities`, or use `--user`.
 
 ## Control socket
 * **Where:** a Unix socket beside `serve`'s config file (`FILE.sock`; none for an in-memory store); `--socket PATH|none` overrides; a path over 100 bytes disables it (`serve` warns) (§8).
@@ -184,7 +192,9 @@ a link when it starts.
 * **Requests:** every POST, PUT, and DELETE must send `X-Zsmbd: 1`; no CORS; a loopback console (127/8, `::1`, IPv4-mapped 127/8) answers only to loopback `Host` names.
 * **Limit:** the console manages only a file; a store `serve` keeps in memory is out of reach, and changes to it are refused.
 * **Limit:** the per-host cap does nothing on loopback: a local user can hold all 64 connections, reconnecting at least every 30 s.
-* **Limit:** whoever holds the token is the administrator; no per-person accounts or roles.
+* **Limit:** whoever holds the token is the administrator; no per-person accounts or roles. It is printed to the terminal that started `zsmbd web` (a service manager's journal, perhaps) and lasts until it exits; restart `zsmbd web` to retire it.
+* **Limit:** no TLS: off loopback, the sign-in token, session tokens, and SMB passwords cross plain HTTP; tunnel to a loopback console instead.
+* **Limit:** off loopback, any `Host` is answered, so a DNS-rebinding page reaches the console as same-origin, but without a token it can't sign in.
 
 ## Status
 * **Status:** built, but for the rest of the browser UI; results in [ARCHITECTURE.md](../ARCHITECTURE.md) §13. macOS 27.2 and Windows 11 clients are checked in VMs with `zsmbw` ([test/clients/](../test/clients/README.md)), and Finder and Explorer by hand. Next: the browser UI.

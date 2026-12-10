@@ -1,12 +1,19 @@
-# zsmbd development plans
+# Development
 
-Unbuilt work: Open is intended; Not planned awaits a reason. Built
-work is documented beside its code
-([test/torture](test/torture/README.md),
-[test/interop](test/interop/README.md),
-[src/smb/README.md](src/smb/README.md)), its state in
-[ARCHITECTURE.md](ARCHITECTURE.md) section 13; a built plan moves
-there.
+How to work on zsmbd, for contributors and agents: building and testing,
+the routine reviews and their findings, and plans not yet built.
+[docs/reference.md](docs/reference.md) specifies what zsmbd does, and
+[AGENTS.md](AGENTS.md) maps the docs for agents; [README.md](README.md)
+explains it for users, and [ARCHITECTURE.md](ARCHITECTURE.md) explains
+how it works and holds the build and test rules (section 12) and
+results (section 13). A plan moves into those docs when it's built.
+
+## Requirements
+
+* **Zig:** 0.17.1 or later ([build.zig.zon](build.zig.zon)'s
+  `minimum_zig_version`; CI pins 0.17.1)
+* **Host:** Linux or macOS
+* **Dependencies:** none outside the project, but libc
 
 ## Routine
 
@@ -22,10 +29,138 @@ accepted as a limit (noted where it applies, with why).
 | Interoperability | Current macOS (`mount_smbfs`) and Windows (mapped drives) clients in VMs, running `zsmbw client` ([test/clients](test/clients/README.md)), and Finder and Explorer by hand, with captures; [test/interop](test/interop/README.md) covers Linux in CI; `zsmbt` under `--profile samba` and `--profile windows` against those servers | 2026-12-08 (macOS 27.2, Windows 11: `zsmbw` and `serve --user` as root at `67de542`; Finder and Explorer by hand) | `633ee8f` |
 | Performance baseline | Sequential read and write throughput (signed and encrypted), metadata-heavy work (Finder listings, `git status`, `rsync`), server-side copies, and latency by connection count, from Linux and macOS clients; profile the hot paths; record the numbers here ([Performance baseline](#performance-baseline)) | 2026-12-07 (Linux and macOS clients; no Finder) | `d8b36fb` |
 | Crash consistency | Kill `serve` at many points (mid-write, mid-rename, during a config-file rewrite, with delete-on-close pending); check the store, the text files, and the shares afterward, and that clients reconnect | Never | |
-| Fuzzing campaign | Long ReleaseSafe `--fuzz` runs of every target ([SECURITY.md](SECURITY.md#fuzzing)), on macOS and Linux, beyond CI's weekly 5 hours; triage and fix what's found | Never | |
+| Fuzzing campaign | Long ReleaseSafe `--fuzz` runs of every target ([Fuzzing](#fuzzing)), on macOS and Linux, beyond CI's weekly 5 hours; triage and fix what's found | Never | |
 | Spec traceability | Each [docs/reference.md](docs/reference.md) line to the code that implements it and a test that checks it; behavior with no line | Never | |
 | libsmbd API review | The public surface embedders use (Humboldt first), in Zig and in [smbd.h](include/smbd.h): minimal, consistent, documented, and stable enough for 1.0 | Never | |
 | Screenshots | The web console, for the README | Never | |
+
+## Layout
+
+| Path | Contents |
+|---|---|
+| [src/smb/](src/smb/README.md) | libsmbd, the SMB server, with [src/smbd.zig](src/smbd.zig) its Zig root and [src/smbd_c.zig](src/smbd_c.zig) its C interface ([include/smbd.h](include/smbd.h)) |
+| [src/](src/) | zsmbd: the CLI and `serve` ([cli.zig](src/cli.zig), [serve.zig](src/serve.zig)), the store, policy, control socket, and web console; [ARCHITECTURE.md](ARCHITECTURE.md) section 3 lists each file |
+| [src/usage.txt](src/usage.txt) | `help`'s text, identical to [docs/reference.md](docs/reference.md)'s Usage block |
+| [src/shared/fuzz.zig](src/shared/fuzz.zig) | The fuzz harness; each target sits beside its parser |
+| [test/layering/](test/layering/layering.zig) | The test holding imports to [ARCHITECTURE.md](ARCHITECTURE.md)'s module dependencies, and the Usage block to `help`'s text |
+| [test/torture/](test/torture/README.md) | `zsmbt`, the protocol test client, and its suites |
+| [test/interop/](test/interop/README.md) | The interoperability tests: Linux's SMB clients against a running zsmbd |
+| [test/clients/](test/clients/README.md) | `zsmbw`, the client workload for macOS and Windows guests |
+| [test/c/](test/c/smoke.c) | The C test of libsmbd's interface |
+| [test/package/](test/package/build.zig) | A host built against this checkout fetched as a package |
+| [.github/](.github/workflows/ci.yml) | CI ([ci.yml](.github/workflows/ci.yml)), Zig pinned by SHA-256 ([zig.sh](.github/zig.sh)), the package check ([package.sh](.github/package.sh)), and release archives ([dist.sh](.github/dist.sh)) |
+| [examples/](examples/zsmbd.conf) | An example config file |
+| [docs/specifications/](docs/specifications/README.md) | Copies of the external specifications, indexed in its [README.md](docs/specifications/README.md) |
+
+## Building and testing
+
+```sh
+zig build               # zig-out/bin/zsmbd
+zig build test          # unit, layering, C, zsmbt and
+                        # zsmbw self-tests
+zig build check -Dtarget=x86_64-linux-gnu
+                        # type-check for another target
+zig build lib           # libsmbd.a, the shared library,
+                        # and smbd.h
+zig build torture       # zig-out/bin/zsmbt
+zig-out/bin/zsmbt --server zig-out/bin/zsmbd
+zig build clients       # zsmbw for macOS and Windows
+sudo sh test/interop/run.sh   # Linux only
+zig build run -- help   # zsmbd with arguments
+zig fmt build.zig src test
+```
+
+Local config files, logs, and test shares go in `var/` (git-ignored).
+Cross-compile for a Linux test machine with
+`-Dtarget=aarch64-linux-musl` (or `-gnu`) and `--prefix`.
+
+## Fuzzing
+
+Every parser of untrusted input has a target, listed in
+[SECURITY.md](SECURITY.md), on the harness in
+[src/shared/fuzz.zig](src/shared/fuzz.zig). `zig build test` runs each
+on its seeds and 400 deterministic mutations, so CI catches regressions
+reproducibly. `zig build test --fuzz=1M` adds Zig's coverage-guided
+fuzzer, which saves crashing inputs in `.zig-cache/f/` and needs
+`.zig-cache/tmp` (run `zig build test` first); it takes several GB, so
+long runs belong in CI (100K per push, up to 20M weekly) or a VM.
+
+Bugs fuzzing found, since fixed:
+
+- An integer overflow in the RPC parser on an auth length longer than
+  the fragment, and unbounded stub growth from fragments without the
+  last flag.
+- A process-wide panic on WRITE, READ, or set-size offsets of 2^63 or
+  more.
+- Exponential time in the wildcard matcher (found while writing its
+  target).
+- Edits to `zsmbd.conf` that did nothing when a key appeared twice or
+  also in a `[global]` section.
+
+## Test tiers
+
+1. **`zig build test`**, no root: unit tests of every component, notably
+   MD4, AES-CCM (against `std`'s 13-byte-nonce CCM), and MS-NLMP 4.2.4
+   NTLMv2 vectors; store edits and broken files; file commands against a
+   temporary directory (locks, path escapes, limits, symlinks, renames
+   moving other handles, hard links across shares, swaps, out of memory
+   at every allocation); path resolution and folding against
+   [CaseFolding.txt](src/shared/CaseFolding.txt); the request loop
+   (frames, compounds, credits, the fail-closed signature check,
+   deadlines); the handshake against an in-test NTLMv2 client; the
+   activity JSON byte for byte; the control socket (a live listener,
+   stalled peers, root's owner trust); `serve --user`; the console API;
+   and the lifecycle. libsmbd's tests (all of `smb/` and `shared/`)
+   build from [src/smbd.zig](src/smbd.zig) in their own binary, against
+   an in-memory `TestHost`. Also the fuzz targets' fixed inputs, the
+   [layering test](test/layering/layering.zig), `zsmbt`'s and `zsmbw`'s
+   self-tests, and the C test, [smoke.c](test/c/smoke.c): a C host,
+   NEGOTIATE over TCP and an adopted socket pair, a tightening
+   `smbd_set_config` logging on the caller's thread, and a second server
+   after the shared `Io` was freed.
+2. **Protocol tests:** [`zsmbt`](test/torture/README.md) against a
+   zsmbd of its own, unprivileged on loopback
+   (`zsmbt --server zig-out/bin/zsmbd`), with its own encoders, so it
+   can't share the server's mistakes; `--target` with `--profile samba`
+   or `windows` judges another server.
+3. **Linux clients:** [test/interop](test/interop/README.md), as root
+   on Fedora or Alpine (`smbclient`, `mount -t cifs`, the CLI, and the
+   console against a real `serve`); in a Linux container on a Mac, give
+   it `--cap-add ALL` and at most 1 GB of memory.
+4. **macOS and Windows clients:** [`zsmbw client`](test/clients/README.md)
+   in terrarium VMs, Win32 and libc calls where the exact error matters,
+   and Finder and Explorer by hand.
+
+**CI** ([ci.yml](.github/workflows/ci.yml)) runs tiers 1 to 3 on Fedora
+and Alpine (x86_64 and aarch64) and tiers 1 and 2 on macOS, plus type
+checks, fuzzing, and the package check; tier 4 stays manual.
+
+Unverified: SMB crypto against published vectors beyond AES-CMAC's
+known answers (AES-GMAC is checked against `std`'s AES-GCM, whose tag it
+is); key derivation, signing, and encryption are checked against in-test
+clients, real clients (Linux, macOS, Windows; macOS 15's keys verified
+independently from a capture), and `zsmbt`.
+
+## Releases
+
+Bump [build.zig.zon](build.zig.zon)'s version, rename
+[CHANGELOG.md](CHANGELOG.md)'s Unreleased section to it, and tag
+`vX.Y.Z` on `main`; CI's release job builds and publishes the archives
+([ARCHITECTURE.md](ARCHITECTURE.md) section 12).
+
+## Reviewing changes
+
+- Every read of client data goes through `wire.slice` or checks its
+  length first; no `@intCast` of a client value without a range check.
+- Every client path goes through `vfs.normalize`, then `vfs.resolve`;
+  every later operation on a stored host path goes through `vfs.entryOf`
+  and its parent's descriptor, never a path the kernel walks.
+- New parsers of untrusted input get a fuzz target
+  ([shared/fuzz.zig](src/shared/fuzz.zig)) and a row in
+  [SECURITY.md](SECURITY.md).
+- No lock is held across socket I/O
+  ([ARCHITECTURE.md](ARCHITECTURE.md) section 9).
+- Secrets never reach logs, URLs, or error messages.
 
 ## Open
 
@@ -104,10 +239,9 @@ does today):
   reference rules for users (exit codes, setting defaults, file syntax,
   tightening, pacing, hard links, stopping);
   [ARCHITECTURE.md](ARCHITECTURE.md) restates the Store's modes, reads,
-  and writes, AGENTS.md's local-files rule, zsmbw's synopsis, and the
-  layering test, version rule, and fuzzing twice each;
-  [SECURITY.md](SECURITY.md)'s known gaps repeat `Limit:` lines. Decide
-  which copy each keeps.
+  and writes, and the layering test and version rule twice each. Decide
+  which copy each keeps. (SECURITY.md's known gaps became `Limit:` lines,
+  and zsmbw's synopsis and the local-files rule left ARCHITECTURE.md.)
 * **D15, checked docs:** the reference's Usage block is now checked
   against `help`'s text. Proposed besides: the reference's settings and defaults against `auth.settings`, its limits against
   their constants, its control verbs against `control.List`, and
