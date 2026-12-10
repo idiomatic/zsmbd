@@ -227,9 +227,6 @@ test "validation" {
     try std.testing.expectError(error.ReservedShareName, validateShareName("Global"));
     try std.testing.expectError(error.InvalidShareName, validateShareName(" docs"));
     try std.testing.expectError(error.InvalidShareName, validateShareName("docs "));
-    try std.testing.expectError(error.InvalidUserName, validateUserName(" admin"));
-    try std.testing.expectError(error.InvalidUserName, validateUserName("#hal"));
-    try std.testing.expectError(error.InvalidUserName, validateUserName(";hal"));
     try validateUserName("hal#9000");
     try std.testing.expectError(error.InvalidPath, validateSharePath(std.testing.allocator, "/tmp "));
     // Booleans are written yes or no, whatever spelling was given.

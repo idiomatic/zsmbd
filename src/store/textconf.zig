@@ -981,6 +981,21 @@ test "records from text in memory, as --config - gives them" {
     try testing.expectStringStartsWith(p.text(), "stdin:1: an NT hash");
 }
 
+test "user names with colons, a leading # or ;, or edge spaces read back" {
+    const c = try Conf.fromText(testing.allocator, "stdin",
+        \\user " hal:9000 " 00112233445566778899aabbccddeeff
+        \\user #art 00112233445566778899aabbccddeeff
+        \\user ;skynet
+        \\
+    , null);
+    defer c.close();
+    try testing.expect((try c.ntHash(" hal:9000 ")) != null);
+    try testing.expect((try c.ntHash("#art")) != null);
+    try testing.expect((try c.findUser(testing.allocator, "hal:9000")) == null);
+    const u = (try c.findUser(testing.allocator, ";skynet")).?;
+    defer testing.allocator.free(u.name);
+}
+
 test "errors name their line" {
     const saved = quiet();
     defer testing.log_level = saved;
