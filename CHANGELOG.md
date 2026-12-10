@@ -14,7 +14,7 @@ the version lives in [build.zig.zon](build.zig.zon), and each release is tagged 
 - `zsmbd set` shows the default server name upper-cased, as clients see it.
 - The control socket's `list sources` answers one line: the config file's path, `memory`, or `stdin`.
 - The web console changes a user without asking `serve` for its users, since none is ephemeral now; it still checks that `serve` reads the same file.
-- README rewritten for readers: install, quick start, files, live changes, the web console, and running as a service, each in its own section; protocol and storage internals are left to [AGENTS.md](AGENTS.md).
+- README rewritten for end users: a quick start from download to a connected client, everyday tasks, the web console, running as a service, choosing an archive, and the config file, with the command reference, security, and status after; protocol and storage internals are left to [AGENTS.md](AGENTS.md).
 
 ### Fixed
 - Reading a file that holds NT hashes no longer leaves unwiped copies behind: it is read into one buffer of its size, not one that grew.

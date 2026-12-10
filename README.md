@@ -2,413 +2,163 @@
 
 [![CI](https://github.com/idiomatic/zsmbd/actions/workflows/ci.yml/badge.svg)](https://github.com/idiomatic/zsmbd/actions/workflows/ci.yml)
 
-zsmbd is a small SMB 3.1.1 file server for Linux and macOS, written in
-Zig. One binary holds the server, a command-line tool, and an admin web
-console. It has four settings, and their defaults work. Its state is one
-plain-text file you can edit by hand.
+zsmbd shares folders from a Linux or macOS machine with Macs, Windows
+PCs, and Linux machines over SMB, the protocol their file managers
+already speak. It's one small program with no dependencies: you name a
+folder, add a user, and start it. Everything it knows lives in one text
+file you can read and edit.
 
-> **Use at your own risk; not for production yet.** zsmbd is written in
-> Zig 0.17, a language not yet at 1.0, and much of its code was written
-> by AI.
+> **USE AT YOUR OWN RISK &mdash; DO NOT USE IN PRODUCTION YET**
+>
+> This is largely written in a pre-1.0 language: Zig 0.17.
 
-## Status
-
-zsmbd is early, but it serves real clients:
-
-- **Linux:** `smbclient` and the kernel's CIFS client pass automated
-  [interoperability tests](test/interop/README.md).
-- **macOS 27.2 and Windows 11:** a test client checks each one's file
-  APIs in a VM ([test/clients](test/clients/README.md)); Finder and
-  Explorer map, browse, and edit shares, checked by hand.
-- **CI:** builds and tests on Fedora and Alpine (x86_64 and aarch64) and
-  macOS, and fuzzes the parsers.
-- **Web console:** minimal so far; a fuller one is next.
-
-[ARCHITECTURE.md](ARCHITECTURE.md) section 13 has the details.
-
-## Features
-
-- **SMB 3.1.1 only:** signing required by default (AES-GMAC or
-  AES-CMAC), with optional encryption (AES-128-GCM or AES-128-CCM).
-- **Local users:** NTLMv2 sign-in; no domain or Kerberos.
-- **Confined shares:** `..` is refused, and symlinks are followed only
-  inside the share. Deleting or renaming a symlink acts on the link, as
-  Windows and Samba do.
-- **Plain-text state:** one file of settings, users, and shares, a
-  record per line, that you can edit and diff; or memory alone for a
-  single run.
-- **Live changes:** the CLI and console tell a running server of each
-  change, and a change that tightens access drops the connections it
-  shuts out.
-- **Web console:** on localhost, signed in to with a link.
-- **libsmbd:** the server as a library for Zig or C
-  ([src/smb/README.md](src/smb/README.md)).
-
-**Not supported:** SMB 1, 2, and 3.0; oplocks and leases; multichannel;
-DFS; named streams; durable handles; and Windows ACLs.
-
-## Install
-
-### Download
-
-Each [release](https://github.com/idiomatic/zsmbd/releases) has two
-archives per platform, which need only libc:
-
-- **`zsmbd-VERSION-PLATFORM.tar.gz`:** the server, `bin/zsmbd`.
-- **`zsmbd-dev-VERSION-PLATFORM.tar.gz`:** libsmbd for C (`lib/` and
-  [include/smbd.h](include/smbd.h)).
-
-| Platform | For |
-|---|---|
-| `x86_64-linux-gnu` | glibc 2.34 or later, with AES-NI and AVX |
-| `x86_64-linux-gnu-compat` | glibc 2.34 or later, any x86_64 CPU |
-| `aarch64-linux-gnu` | glibc 2.34 or later |
-| `x86_64-linux-musl` | Alpine, with AES-NI and AVX |
-| `x86_64-linux-musl-compat` | Alpine, any x86_64 CPU |
-| `aarch64-linux-musl` | Alpine |
-| `aarch64-macos` | macOS 13 or later, Apple silicon |
-| `x86_64-macos` | macOS 13 or later, Intel |
-
-On x86_64 Linux, check `/proc/cpuinfo` for the `aes` and `avx` flags
-(Sandy Bridge, Bulldozer, and later have them). Without them (Atom-class
-NAS chips such as Goldmont and Tremont), pick `-compat`: it runs on any
-x86_64 CPU, but its software crypto makes signing and encryption slow.
-The aarch64 Linux archives need the Crypto Extension, which the
-Raspberry Pi 4 lacks; on such CPUs, build from source.
-
-Each archive has signed build provenance:
-
-```bash
-gh attestation verify ARCHIVE \
-  --repo idiomatic/zsmbd
-```
-
-`SHA256SUMS` shows an archive is intact, but isn't itself attested, so
-it doesn't show where the archive was built.
-
-### Build from source
-
-Building needs [Zig](https://ziglang.org/) 0.17.1 or later, and nothing
-else:
-
-```bash
-zig build
-```
-
-This makes `zig-out/bin/zsmbd`. `zig build lib` makes libsmbd for C
-(`zig-out/lib` and `zig-out/include/smbd.h`), and `zig build test` runs
-the tests.
-
-A native build uses the CPU's AES instructions. When cross-compiling
-with `-Dtarget`, also name a CPU that has them (see the
-[libsmbd guide](src/smb/README.md#performance)); otherwise signing and
-encryption run many times slower, and `serve` warns at start.
+> **USE AT YOUR OWN RISK &mdash; DO NOT USE IN PRODUCTION YET**
+>
+> Significant portions of this code have been authored by AI.
 
 ## Quick start
 
-Add a share, add a user with a password (typed on stdin), and start the
-server:
+**1. Get zsmbd.** Download the archive for your system from the
+[releases page](https://github.com/idiomatic/zsmbd/releases) (see
+[Which archive](#which-archive)), then install the program:
 
 ```bash
-zsmbd --config zsmbd.conf share data /srv/data
-zsmbd --config zsmbd.conf user hal passwd
-sudo zsmbd --config zsmbd.conf serve
+tar -xzf zsmbd-VERSION-PLATFORM.tar.gz
+sudo install zsmbd-VERSION-PLATFORM/bin/zsmbd \
+  /usr/local/bin/
 ```
 
-`--config` names the file of settings, users, and shares, which is made
-on its first change. As root, `serve` listens on
-port 445; to drop root once the port is bound, see
-[Running as a service](#running-as-a-service). Run by another user, it
-listens on 4450, and `--smb PORT` picks another.
-
-For the [web console](#web-console), run `web` with the same file in a
-second terminal. It listens on `127.0.0.1:8445` and prints a sign-in
-link:
+**2. Share a folder, and add yourself as a user.** The last command
+asks for the password clients will sign in with:
 
 ```bash
-zsmbd --config zsmbd.conf web 8445
+mkdir -p ~/Shared
+zsmbd --config zsmbd.conf share files ~/Shared
+zsmbd --config zsmbd.conf user "$USER" passwd
 ```
 
-Then connect from a client (on port 4450, macOS takes
-`smb://HOST:4450/data`):
+`zsmbd.conf` is made on the first change; keep it, since it holds the
+shares, users, and settings.
 
-| Client | Command |
+**3. Start the server.** It needs root only to open SMB's port, 445,
+and then runs as you:
+
+```bash
+sudo zsmbd --config zsmbd.conf serve --user "$USER"
+```
+
+**4. Connect** from another machine, with the server's name or address
+as HOST:
+
+| Client | How |
 |---|---|
-| macOS | Finder: Go ▸ Connect to Server ▸ `smb://HOST/data`, or `mount_smbfs //hal@HOST/data ~/mnt` |
-| Linux | `sudo mount -t cifs //HOST/data /mnt -o username=hal,vers=3.1.1` |
-| Windows | `net use Z: \\HOST\data /user:hal` |
+| macOS | Finder ▸ Go ▸ Connect to Server ▸ `smb://HOST/files` |
+| Windows | File Explorer ▸ `\\HOST\files`, or `net use Z: \\HOST\files /user:NAME` |
+| Linux | `sudo mount -t cifs //HOST/files /mnt -o username=NAME,vers=3.1.1` |
 
-## Command line
+Ctrl-C stops the server. To start it at boot, see
+[Run it as a service](#run-it-as-a-service).
 
-A command reads as a line of the [config file](#files), with the same
-words in the same order: `zsmbd share docs /srv/docs ro` writes
-`share docs /srv/docs ro`.
+## Everyday tasks
 
-```
-usage: zsmbd [--config FILE|-] [--socket PATH]
-             <command>
-       zsmbd --version
+Every command takes `--config zsmbd.conf`; it's left out below. A
+command reads like the line it writes in that file, and a running
+server picks up each change at once.
 
-  serve [--smb [ADDR:]PORT]
-          default: 0.0.0.0:445 (0.0.0.0:4450 as user)
-        [--share 'NAME PATH [OPTION...]']
-          ephemeral
-        [--user NAME]
-          as root: run as NAME once its ports
-          are bound
-  set [KEY [VALUE]]
-      show the settings, or one; or set one
-  user [NAME]
-      list the users; show one, or add it
-  user NAME passwd|nopasswd
-      set its SMB password (prompted), or
-      clear it; adds a missing user
-  user NAME del      delete it
-  share [NAME]       list the shares, or show one
-  share NAME [PATH] [OPTION...]
-      add it (PATH needed), or change it
-  share NAME del     delete it
-  web [ADDR:]PORT
-      run the admin web console (ADDR: 127.0.0.1)
-      until stopped; prints its sign-in link
-  hash [LOGIN]
-      hash an SMB password; with LOGIN, print
-      a config-file user line
-  help
+**Shares:**
+
+```bash
+zsmbd share photos /srv/photos       # add
+zsmbd share photos ro                # read-only
+zsmbd share photos rw                # writable
+zsmbd share photos comment="Family"  # describe
+zsmbd share photos /mnt/disk2/photos # move
+zsmbd share photos del               # stop sharing
+zsmbd share                          # list
 ```
 
-- **Shares:** OPTIONs are `ro` or `rw`, `guest` or `noguest`, and
-  `comment=TEXT`, each at most once. A change sets only what it gives,
-  so `zsmbd share docs guest` leaves `docs` read-only if it was;
-  `comment=` clears the comment. PATH, which must be absolute, is the
-  field right after NAME that starts with `/`, and adding a share needs
-  it.
-- **Users:** `passwd` reads the password from stdin, one line,
-  unechoed at a terminal; only an empty one is refused. A user has an
-  SMB password, stored as its NT hash, or none, and then can't sign in.
-- **Lists:** `zsmbd set`, `zsmbd user`, and `zsmbd share` print config-file
-  lines. Users show `passwd` or `nopasswd`, never a hash, and
-  ephemeral shares are commented out:
+**Users:**
 
-  ```
-  $ zsmbd --config zsmbd.conf user
-  user art nopasswd
-  user hal passwd
-  ```
+```bash
+zsmbd user art passwd                # add, or set
+zsmbd user art nopasswd              # can't sign in
+zsmbd user art del                   # remove
+zsmbd user                           # list
+```
 
-- **Adding:** `zsmbd: added user NAME` (or share) goes to stderr, so a
-  mistyped name shows.
-- **File:** `user`, `share`, `set`, and `web` need `--config FILE`;
-  `--config -` works only with `serve`. `hash` opens no file.
-- **Exit codes:** 0 on success; 2 for a mistyped command (an unknown
-  field, an extra argument, a listen address that isn't an IP address)
-  or a missing `--config`, printing the command's synopsis; 1 for any
-  other failure.
-- **From 0.4:** until 1.0, 0.4's verbs aren't taken as names:
-  `zsmbd user list` and `zsmbd share add docs /srv` are usage errors
-  naming the new form, as is `zsmbd get`. A user or share that has one
-  of those names (`list`, `add`, `del`, `passwd`, `nopasswd`,
-  `comment`, `readonly`, `readwrite`, `guest`, or `noguest`) can't be
-  managed from the CLI until then; use the console or the file.
+Passwords are typed when asked, never put on the command line. Anyone
+signed in can reach every share; a read-only share is read-only for
+everyone.
 
-### Settings
+**Guests:** `zsmbd share pub guest` lets people in without signing in,
+but only once signing is turned off (`zsmbd set signing_required no`),
+since guests can't sign. Turn it off only on a network you trust.
 
-| Key | Default | Meaning |
+**Settings:**
+
+```bash
+zsmbd set                            # show all
+zsmbd set encrypt yes                # encrypt everything
+zsmbd set workgroup HOME
+```
+
+| Setting | Default | Meaning |
 |---|---|---|
-| `server_name` | host name up to its first dot, upper-cased, at most 15 characters | NetBIOS-style server name |
-| `workgroup` | `WORKGROUP` | workgroup name |
-| `signing_required` | `yes` | require signed SMB messages |
-| `encrypt` | `no` | require encryption for every session |
+| `server_name` | the host name, upper-cased, up to its first dot, at most 15 characters | the name clients see |
+| `workgroup` | `WORKGROUP` | the workgroup clients see |
+| `signing_required` | `yes` | require signed messages (tamper-proof) |
+| `encrypt` | `no` | require encryption for every connection |
 
-```bash
-zsmbd --config zsmbd.conf set encrypt yes
-```
-
-Booleans are written `yes` or `no`; `true`/`false`, `on`/`off`, and
-`1`/`0` are read too. A change made with `set` or the console applies at
-once; a hand edit applies when `serve` next restarts or reloads its
-settings.
-
-Anonymous clients can't sign, so guest shares admit them only when
-`signing_required` is `no`. Otherwise guests reach only `IPC$`, and
-zsmbd warns about each guest share.
-
-## Files
-
-Settings, users, and shares live in the config file, `--config FILE`,
-which has no default; a missing file reads as empty and is made on the
-first change. Without `--config`, `serve` keeps them in memory, for
-that run only, and says so at start. Its records, one per line
-([example](examples/zsmbd.conf)):
+**When a change takes effect:** a change that takes access away (a share
+made read-only or removed, guests turned off, a password changed or
+cleared, signing or encryption turned on) disconnects the clients it
+affects, and they reconnect under the new rules:
 
 ```
-# zsmbd
-set workgroup HOME
-set encrypt yes
-
-user hal 942ebbe1a8d15349adc17914761007a3
-user art
-
-share data /srv/data comment="Team files"
-share docs "/srv/Team Docs" ro guest
-```
-
-- **`set KEY VALUE`:** one of the four [settings](#settings).
-- **`user NAME [NT_HASH]`:** the SMB password's NT hash as 32 hex
-  digits; without one, the user can't sign in.
-- **`share NAME PATH [ro] [guest] [comment=TEXT]`:** PATH absolute;
-  without `ro`, writable; `guest` admits guests.
-- **Fields:** separated by spaces or tabs; `"…"` quotes one that holds
-  spaces, with `\"` and `\\` its only escapes. Whole lines starting
-  with `#` are comments, which zsmbd's own edits keep, as they keep the
-  order and every record they don't change.
-
-To add a user from another machine, hash the password there and append
-the line (`hash` without a name prints the hash alone):
-
-```bash
-zsmbd hash hal >> zsmbd.conf
-```
-
-**Hand edits** apply without a restart (settings excepted) and are
-checked by the CLI's rules: valid names, absolute share paths, no
-control characters. A file that breaks one is reported as
-`FILE:LINE: rule`, and changes are refused until it's fixed. A share's
-directory may not exist yet; clients can connect once it does.
-
-**Safe writes:** zsmbd writes a new file, syncs it, and swaps it in, so
-a crash leaves the old file or the new one. It refuses to overwrite a
-file that changed since it read it (try again), and follows a symlink to
-the file only where another user couldn't have planted it. The file is
-kept at mode 0600 or tighter, since NT hashes are password-equivalent.
-
-**Limit:** a config file kept in version control keeps its hashes there
-too; to keep them out, serve one [from stdin](#serving-from-stdin-and-ephemeral-shares).
-
-**From 0.4:** 0.4 kept settings and shares in an INI file and users in
-a file of their own; 0.5 refuses them, pointing to the
-[changelog](CHANGELOG.md)'s conversion.
-
-## Changes while serve runs
-
-The CLI and the console tell a running `serve` of every change through
-its control socket, beside its config file (`zsmbd.conf.sock` for
-`--config zsmbd.conf`). So give them the same file (or `--socket`)
-that `serve` was given.
-
-A change that tightens access drops the connections it shuts out, and
-each client reconnects under the new rules:
-
-- a share made read-only, closed to guests, moved, or deleted;
-- a user's password changed or removed (only sessions that signed in
-  with the old one);
-- `signing_required` turned on (clients that connected without it);
-- `encrypt` turned on (every session).
-
-```
-$ zsmbd --config zsmbd.conf share docs ro
-zsmbd: docs: 1 connection dropped; each
+$ zsmbd share photos ro
+zsmbd: photos: 1 connection dropped; each
 reconnects under the new rules
 ```
 
-A change that relaxes access drops no one: clients see it when they
-next connect (for example, after unmounting and mounting the share
-again).
+A change that gives access reaches a client when it next connects (for
+example, after unmounting and mounting again).
 
-If a running `serve` reads another file, the change is refused (exit
-1), since it wouldn't reach the server:
+## The web console
 
-```
-zsmbd: the running serve reads its config from
-/etc/zsmbd.conf, not /srv/zsmbd.conf, so this
-change wouldn't reach it; use the --config
-file it was given, or stop it first
-```
-
-If a running `serve` answers but can't be asked properly (a garbled
-reply, or a socket another user owns), nothing changes. If it can't
-apply a saved change (it can't read its file, say), the CLI warns but
-exits 0, as the file was written:
-
-```
-zsmbd: warning: the change is saved, but
-the running server didn't apply it: it can't
-read its files: cannot read
-/var/lib/zsmbd/zsmbd.conf: AccessDenied
-```
-
-With no `serve` running, changes go to the file, and the CLI says
-nothing about a server. `zsmbd user` and `zsmbd share` list a running
-`serve`'s users and shares, else the file's.
-
-`--socket PATH` moves the socket, and `--socket none` turns it off. A
-socket path over 100 bytes turns it off with a warning, so give
-`--socket` a shorter one. A `serve` without a config file has no socket
-unless given one.
-
-## Web console
+A small admin page in your browser, run beside the server:
 
 ```bash
 zsmbd --config zsmbd.conf web 8445
 ```
 
-The console runs apart from `serve`, in the foreground until Ctrl-C or
-SIGTERM. A bare port listens on `127.0.0.1`; there is no default port.
-Each run prints a sign-in link with a new random token:
+It prints a sign-in link, `http://127.0.0.1:8445/#token=…`; open it on
+the same machine. The page shows the shares, with switches for
+read-only and guests, and sets users' passwords. It stops with Ctrl-C,
+and each run prints a new link.
 
+It listens only on this machine, and without TLS. To use it from
+elsewhere, tunnel to it (`ssh -L 8445:127.0.0.1:8445 HOST`), then open
+the link there.
+
+## Run it as a service
+
+To start zsmbd at boot, run it from your system's service manager.
+Each example keeps its file in a directory a `zsmbd` user owns
+(`/var/lib/zsmbd`; on macOS, `/usr/local/var/zsmbd`), and runs the
+server as that user, never root, once its port is open. Add shares and
+users with the same `--config` path:
+
+```bash
+sudo zsmbd --config /var/lib/zsmbd/zsmbd.conf \
+  share files /srv/files
 ```
-  Web console: sign in at
-  http://127.0.0.1:8445/#token=TOKEN
-```
 
-- **Sign-in:** the token rides in the link's fragment, which the browser
-  never sends to the server; the page trades it for a session, good for
-  12 hours and extended on use, and removes it from the address bar.
-  The session is kept for that tab only, with no cookies, so a new tab
-  signs in again with the link. Restart `zsmbd web` for a new link.
-- **Shares:** turn read-only and guest access on or off. Turning on
-  read-only, or off guests, asks first, giving the number of connections
-  it will drop.
-- **Users:** set a user's SMB password, which also adds a new user. The
-  JSON API under `/api/` also clears passwords and deletes users.
-- **Live view:** while `serve` runs, the console shows its shares and
-  users, and its JSON API gives the live activity and can disconnect a
-  client. With no `serve`, it shows its file and no activity.
-
-Like the CLI, the console edits the file and tells `serve`; it refuses
-to change [ephemeral](#serving-from-stdin-and-ephemeral-shares) shares
-and anything a running `serve` wouldn't read.
-
-**Limit:** the console manages only a file, so it can't manage a store
-that `serve` keeps in memory (run without `--config`, or with
-`--config -`).
-
-## Running as a service
-
-A root `serve` handles every request, and so every client's file
-access, as root, and warns at start. There are two ways around that:
-
-- **`serve --user NAME`:** started as root, `serve` binds the port,
-  then runs as NAME, with NAME's groups, before handling any request.
-  Files clients create are NAME's. This works on Linux and macOS.
-- **Start as the user:** on Linux, with the capability to bind ports
-  below 1024; on macOS, any user may bind port 445 on `0.0.0.0`
-  (though not on one address). Either way, give `--smb 445`, since a
-  user's default port is 4450.
-
-In both cases, NAME must be able to read the config file, else `serve`
-exits 1. Keep it in a directory NAME owns; root's CLI and console then
-leave the file they write there to NAME. NAME is a user name, not a number;
-an unknown user exits 1, as does `--user` from anyone but root naming
-another user, and naming yourself does nothing.
-
-The examples below keep the file in `/var/lib/zsmbd` (on macOS,
-`/usr/local/var/zsmbd`) and the binary in `/usr/local/bin`.
+That user must be able to read the files it shares, and owns the files
+clients create.
 
 ### systemd (Fedora, Debian, Ubuntu)
 
-Make a system user, `zsmbd`, that owns `/var/lib/zsmbd`, then use
-`--user`:
+Make a system user `zsmbd` that owns `/var/lib/zsmbd`, then:
 
 ```ini
 [Service]
@@ -417,8 +167,8 @@ ExecStart=/usr/local/bin/zsmbd \
   serve --user zsmbd
 ```
 
-Or start as the user, with the capability to bind port 445; systemd
-makes the user's `/var/lib/zsmbd` itself:
+Or start as that user, with the right to open port 445; systemd makes
+`/var/lib/zsmbd` itself:
 
 ```ini
 [Service]
@@ -469,8 +219,8 @@ rc-service zsmbd start
 
 ### launchd (macOS)
 
-On macOS, run zsmbd as the user who should own the shared files
-(`hal` here). Make its directory:
+On macOS, run zsmbd as the user who owns the shared files (`hal` here),
+which may open port 445 without root. Make its directory:
 
 ```bash
 sudo install -d -o hal -g staff -m 700 \
@@ -509,101 +259,267 @@ mode 644:
 </plist>
 ```
 
-Then start it, now and at boot (`launchctl bootout system/zsmbd` stops
-it):
+Then start it, now and at boot (`sudo launchctl bootout system/zsmbd`
+stops it):
 
 ```bash
 sudo launchctl bootstrap system \
   /Library/LaunchDaemons/zsmbd.plist
 ```
 
-**Limit:** macOS guards some folders (Desktop, Documents, Downloads,
-and removable and network volumes): the first time a client reaches a
-share in one, macOS asks on the server's screen whether zsmbd may, and
-the client waits until someone answers. Share folders elsewhere (such
-as `/Users/Shared`), or grant zsmbd Full Disk Access in System Settings
-▸ Privacy & Security.
+**Folders macOS guards:** the first time a client opens a share in
+Desktop, Documents, Downloads, or a removable or network volume, macOS
+asks on the server's screen whether zsmbd may, and the client waits
+until someone answers. Share folders elsewhere (`/Users/Shared`, say),
+or give zsmbd Full Disk Access in System Settings ▸ Privacy & Security.
 
-### Elsewhere
+### Other systems
 
-Without systemd, `sudo setcap cap_net_bind_service=+ep
-/usr/local/bin/zsmbd` lets every user who runs it bind port 445;
-installing a new binary clears it.
+`sudo setcap cap_net_bind_service=+ep /usr/local/bin/zsmbd` lets any
+user run `zsmbd … serve --smb 445` without root; installing a new
+binary clears it. Or start it as root with `serve --user NAME`, as in
+the quick start.
 
-### Stopping
+## Which archive
 
-SIGTERM or SIGINT (Ctrl-C) stops `serve` cleanly, exiting 0: it drops
-its clients, closing their files (so files marked for deletion go),
-and removes its socket. A second signal ends it at once. `zsmbd web`
-stops the same way.
+Each [release](https://github.com/idiomatic/zsmbd/releases) has a
+`zsmbd-VERSION-PLATFORM.tar.gz` per platform, needing only the system's
+C library:
 
-**Limit:** when NAME can't write the socket's directory, the socket is
-left behind at stop; the next start replaces it.
+| PLATFORM | For |
+|---|---|
+| `aarch64-macos` | macOS 13 or later, Apple silicon |
+| `x86_64-macos` | macOS 13 or later, Intel |
+| `x86_64-linux-gnu` | Fedora, Debian, Ubuntu, and other glibc 2.34+ systems, on x86_64 |
+| `aarch64-linux-gnu` | the same, on 64-bit ARM |
+| `x86_64-linux-musl` | Alpine on x86_64 |
+| `aarch64-linux-musl` | Alpine on 64-bit ARM |
+| `x86_64-linux-gnu-compat`, `x86_64-linux-musl-compat` | older or low-power x86_64 CPUs (below) |
 
-**Limit:** musl builds look NAME up only in `/etc/passwd` and
-`/etc/group`, not through NSS (LDAP, for one).
+- **Older x86_64 CPUs:** the standard x86_64 archives need AES-NI and
+  AVX (Sandy Bridge, Bulldozer, and later; `aes` and `avx` in
+  `/proc/cpuinfo`). Atom-class NAS chips (Goldmont, Tremont) lack AVX:
+  use `-compat`, which runs anywhere but signs and encrypts slowly.
+- **64-bit ARM:** the Linux archives need the Crypto Extension, which
+  the Raspberry Pi 4 lacks; there, [build from source](#build-from-source).
+- **Checking a download:** `SHA256SUMS` lists each archive's checksum,
+  and `gh attestation verify ARCHIVE --repo idiomatic/zsmbd` shows it
+  was built by this project's CI.
+- **Developers:** `zsmbd-dev-VERSION-PLATFORM.tar.gz` holds libsmbd,
+  the server as a C library ([include/smbd.h](include/smbd.h)).
 
-## Serving from stdin and ephemeral shares
+### Build from source
 
-For demos, tests, CI, and containers, `serve` takes its records on
-stdin, and shares on its command line, which live in memory and vanish
-when it stops:
+With [Zig](https://ziglang.org/) 0.17.1 or later, and nothing else:
+
+```bash
+zig build
+```
+
+This makes `zig-out/bin/zsmbd`, for the CPU it's built on. When
+cross-compiling with `-Dtarget`, also name a CPU with AES instructions
+(see the [libsmbd guide](src/smb/README.md#performance)), or signing
+and encryption run many times slower; `serve` warns about such a build.
+
+## The config file
+
+`--config FILE` names it; it's made on the first change, mode 0600,
+since it holds password hashes. Each line is one setting, user, or
+share, as the commands write them ([example](examples/zsmbd.conf)):
+
+```
+# zsmbd
+set workgroup HOME
+set encrypt yes
+
+user hal 942ebbe1a8d15349adc17914761007a3
+user art
+
+share data /srv/data comment="Team files"
+share docs "/srv/Team Docs" ro guest
+```
+
+- **`set KEY VALUE`:** one of the four [settings](#everyday-tasks).
+- **`user NAME [NT_HASH]`:** the password's hash, 32 hex digits;
+  without one, the user can't sign in.
+- **`share NAME PATH [OPTION...]`:** PATH is absolute. OPTIONs, each
+  at most once: `ro` or `rw` (the default), `guest` or `noguest` (the
+  default), and `comment=TEXT`.
+- **Spelling:** fields are separated by spaces; quote one that holds
+  spaces (`"…"`, with `\"` and `\\` inside). Lines starting with `#`
+  are comments.
+
+You may edit it by hand while the server runs: it notices, and checks
+each line as the commands would, reporting a bad one as `FILE:LINE`
+and refusing changes until it's fixed. zsmbd's own edits keep your
+comments and order.
+
+**A user from another machine:** run `zsmbd hash NAME` there; it asks
+for the password and prints the line to add, so the password never
+travels:
+
+```bash
+zsmbd hash hal >> zsmbd.conf
+```
+
+**Version control:** the file holds password hashes, which are as good
+as passwords. To keep a config in a repository without them, keep the
+`user` lines in a private file of their own, and serve both
+[from stdin](#serving-from-stdin-and-temporary-shares):
+
+```bash
+cat zsmbd.conf users.conf | zsmbd --config - serve
+```
+
+## Reference
+
+### Commands
+
+```
+usage: zsmbd [--config FILE|-] [--socket PATH]
+             <command>
+       zsmbd --version
+
+  serve [--smb [ADDR:]PORT]
+          default: 0.0.0.0:445 (0.0.0.0:4450 as user)
+        [--share 'NAME PATH [OPTION...]']
+          ephemeral
+        [--user NAME]
+          as root: run as NAME once its ports
+          are bound
+  set [KEY [VALUE]]
+      show the settings, or one; or set one
+  user [NAME]
+      list the users; show one, or add it
+  user NAME passwd|nopasswd
+      set its SMB password (prompted), or
+      clear it; adds a missing user
+  user NAME del      delete it
+  share [NAME]       list the shares, or show one
+  share NAME [PATH] [OPTION...]
+      add it (PATH needed), or change it
+  share NAME del     delete it
+  web [ADDR:]PORT
+      run the admin web console (ADDR: 127.0.0.1)
+      until stopped; prints its sign-in link
+  hash [LOGIN]
+      hash an SMB password; with LOGIN, print
+      a config-file user line
+  help
+```
+
+- **Changes:** a share command sets only what it gives, so
+  `zsmbd share docs guest` leaves `docs` read-only if it was; adding a
+  share needs PATH, the field after NAME that starts with `/`.
+- **Lists** print config-file lines. Users show `passwd` or
+  `nopasswd`, never a hash.
+- **Adding** a user or share prints `zsmbd: added …`, so a mistyped
+  name shows.
+- **Exit codes:** 0 on success, 1 on failure, and 2 for a mistyped
+  command, printing its synopsis.
+
+### Ports and users
+
+As root, `serve` listens on port 445, the one clients use; otherwise on
+4450, which macOS reaches as `smb://HOST:4450/files` and Linux with
+`-o port=4450`, but Windows can't easily. `--smb [ADDR:]PORT` picks
+another.
+
+A root `serve` without `--user` handles every request as root, and
+warns. `--user NAME` (a name, not a number) opens the port as root,
+then runs as NAME before handling any request; NAME must be able to
+read the config file, else `serve` exits 1. Keep it in a directory NAME
+owns: root's commands then leave the file NAME's.
+
+### How commands reach the server
+
+The commands and the console edit the config file, then tell a running
+server through a socket beside it (`zsmbd.conf.sock`), so give them the
+same `--config` as the server. If the server reads another file, a
+command refuses to change this one, since the server wouldn't see it.
+With no server running, changes wait in the file. `--socket PATH` moves
+the socket, and `--socket none` turns it off.
+
+### Serving from stdin, and temporary shares
+
+For demos, tests, CI, and containers, `serve` can take its config on
+stdin, and shares on its command line, all kept in memory until it
+stops:
 
 ```bash
 zsmbd hash hal > hal.conf
 zsmbd --config - serve \
-  --share 'docs /srv/docs ro guest comment="Team"' \
+  --share 'docs /srv/docs ro comment="Team"' \
   < hal.conf
 ```
 
-- **`--config -`:** reads config-file lines from stdin (at most 1 MiB):
-  the settings, users, and shares, in memory. No flag takes passwords,
-  since they'd show in the process list.
-- **`--share 'NAME PATH [OPTION...]'`** (repeatable): an ephemeral
-  share, given as a share line without its `share`, quoted as in the
-  file. PATH is always second, and may be relative to where `serve`
-  starts.
+- **`--config -`:** reads config-file lines from stdin (at most 1 MiB).
+  Nothing can change them while `serve` runs.
+- **`--share 'NAME PATH [OPTION...]'`** (repeatable): a share line
+  without its `share`. PATH may be relative. Such a share can't change,
+  and can't take a stored share's name.
 
-Nothing can change them while `serve` runs. `zsmbd share` and the
-console show ephemeral shares, marked so. A `--share` can't take a
-stored share's name; `serve` exits 1 if it does.
+Without `--config`, `serve` starts empty and keeps everything in
+memory.
+
+### Stopping
+
+Ctrl-C or SIGTERM stops `serve`: it disconnects its clients (closing
+their files, so files deleted while open go) and exits 0. A second
+signal ends it at once. `zsmbd web` stops the same way.
 
 ## Security
 
-- **NT hashes** are password-equivalent: zsmbd keeps the config file at
-  mode 0600 or tighter, warns when others can read it, and wipes every
-  copy of its text it held.
-- **Root:** a root `serve` without
-  [`--user`](#running-as-a-service) handles requests as root, and warns.
-  As root it won't open a file with more than one hard link, since a
-  local user could have linked one in from elsewhere on the volume;
-  `--user` serves them.
+- **Passwords:** clients sign in with NTLMv2; the config file keeps
+  each password's NT hash, which is as good as the password, so the
+  file stays mode 0600 and zsmbd warns when others can read it.
+- **Signing** is required by default, so a client and zsmbd each know
+  the other's messages weren't altered; `encrypt yes` hides them too.
 - **Password guessing:** failed sign-ins are answered at most one per
-  500 ms per host (an IPv4 address or IPv6 /64), however many
-  connections it opens.
-- **Web console:** localhost only by default, and without TLS. It
-  carries SMB passwords, so reach it remotely through an SSH tunnel
-  (`ssh -L 8445:127.0.0.1:8445 HOST`) or a TLS proxy. Its sign-in link
-  is as good as a password until `zsmbd web` stops.
+  500 ms per client host, however many connections it opens.
+- **Shares stay shut:** a client can't reach outside a share, and
+  links inside it lead only within it.
+- **Root:** run the server with `--user` or as a service user, not as
+  root. As root, it refuses files with more than one hard link, since
+  a local user could have linked in one they can't read.
+- **Web console:** only on this machine by default; its sign-in link is
+  as good as a password until `zsmbd web` stops.
 
-[SECURITY.md](SECURITY.md) maps untrusted input and secrets, and
-[AGENTS.md](AGENTS.md) lists each accepted limit and why.
+[SECURITY.md](SECURITY.md) maps what zsmbd trusts and how it guards the
+rest.
 
-## Documentation
+## Status
 
+zsmbd is early, but it serves real clients:
+
+- **Linux:** `smbclient` and the kernel's client pass automated
+  [interoperability tests](test/interop/README.md).
+- **macOS 27.2 and Windows 11:** a test client checks each in a VM
+  ([test/clients](test/clients/README.md)), and Finder and File
+  Explorer browse and edit shares, checked by hand.
+- **CI** builds and tests on Fedora, Alpine, and macOS, and fuzzes the
+  parsers.
+
+**Not supported:** SMB 1, 2, and 3.0 (only 3.1.1); domains and
+Kerberos; per-file permissions (Windows ACLs); oplocks and leases;
+multichannel; DFS; named streams; and durable handles.
+
+## For developers
+
+- [src/smb/README.md](src/smb/README.md): libsmbd, the server as a
+  library for Zig or C.
 - [AGENTS.md](AGENTS.md): requirements, limits, and decisions.
 - [ARCHITECTURE.md](ARCHITECTURE.md): design, modules, and status.
 - [DEVELOPMENT.md](DEVELOPMENT.md): plans not yet built.
 - [SECURITY.md](SECURITY.md): attack surface and secrets.
 - [CHANGELOG.md](CHANGELOG.md): changes by version.
-- [src/smb/README.md](src/smb/README.md): libsmbd, the embeddable
-  server.
 - [test/interop](test/interop/README.md),
   [test/clients](test/clients/README.md), and
-  [test/torture](test/torture/README.md): Linux, macOS, and Windows
-  client tests, and protocol tests.
-- [docs/specifications](docs/specifications/README.md): protocol
+  [test/torture](test/torture/README.md): client and protocol tests.
+- [docs/specifications](docs/specifications/README.md): the protocol
   specifications.
+
+`zig build test` runs the tests; `zig build lib` makes libsmbd for C.
 
 ## How it was made
 
