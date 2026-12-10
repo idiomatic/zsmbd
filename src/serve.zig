@@ -93,13 +93,11 @@ pub fn run(c: *Cli) !void {
 /// when it already is (a no-op). Exit 2 for a NAME of the wrong form, else
 /// exit 1 (an unknown user, or another user without root).
 fn dropTarget(name: []const u8, buf: []u8) !?runas.Account {
-    runas.checkName(name) catch |e| {
-        switch (e) {
-            error.Empty => std.debug.print("zsmbd: --user: give a user name\n", .{}),
-            // 0.3's `--user LOGIN:PASSWORD` was a sign-in, not who to run as.
-            error.Login => std.debug.print("zsmbd: --user NAME names the account serve runs as; SMB logins are `user` lines in the --config file\n", .{}),
-        }
-        return error.Usage;
+    runas.checkName(name) catch |e| switch (e) {
+        error.Empty => {
+            std.debug.print("zsmbd: --user: give a user name\n", .{});
+            return error.Usage;
+        },
     };
     const z = std.fmt.bufPrintSentinel(buf, "{s}", .{name}, 0) catch {
         std.debug.print("zsmbd: --user: no such user {s}\n", .{name});

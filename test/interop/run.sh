@@ -519,14 +519,6 @@ as_user_needs_root() {
     [ "$st" -eq 1 ] && echo "$out" | grep -q -- "--user needs root"
 }
 
-# 0.3's --user LOGIN:PASSWORD is a usage error, with a hint.
-as_user_login_refused() {
-    out=$(timeout -k 5 $LIMIT "$BIN" serve --user hal:secret </dev/null 2>&1)
-    st=$?
-    echo "$out"
-    [ "$st" -eq 2 ] && echo "$out" | grep -q -- "SMB logins are \`user\` lines in the --config file"
-}
-
 # ---------------------------------------------------------------- run
 
 mkdir -p "$W/data" "$W/ro" "$W/pub" "$W/mnt" "$W/local"
@@ -637,7 +629,6 @@ printf 'share data "%s"\n' "$U/data" >"$U/zsmbd.conf"
 grep '^user ' "$W/zsmbd.conf" >>"$U/zsmbd.conf"
 chown "$AS" "$U/zsmbd.conf"
 chmod 600 "$U/zsmbd.conf"
-t as-user-login-refused as_user_login_refused
 t as-user-needs-root as_user_needs_root
 t as-user-unreadable-config-fails as_user_unreadable_config_fails
 start_as_user

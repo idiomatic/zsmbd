@@ -19,15 +19,11 @@ pub const Account = struct {
 pub const NameError = error{
     /// An empty NAME.
     Empty,
-    /// NAME has a colon: 0.3's `serve --user LOGIN:PASSWORD`, an SMB
-    /// login, which 0.4 moved to a users file and 0.5 to the config file.
-    Login,
 };
 
 /// Checks the form of NAME before any lookup.
 pub fn checkName(name: []const u8) NameError!void {
     if (name.len == 0) return error.Empty;
-    if (std.mem.indexOfScalar(u8, name, ':') != null) return error.Login;
 }
 
 /// The account named `name`, from the system's user database; null when
@@ -79,12 +75,10 @@ pub fn verify(a: Account) error{NotDropped}!void {
     if (a.uid != 0 and std.c.setuid(0) == 0) return error.NotDropped;
 }
 
-test "NAME is a user name, not 0.3's LOGIN:PASSWORD" {
+test "NAME is a user name" {
     try checkName("nobody");
     try checkName("hal9000");
     try std.testing.expectError(error.Empty, checkName(""));
-    try std.testing.expectError(error.Login, checkName("hal:secret"));
-    try std.testing.expectError(error.Login, checkName(":"));
 }
 
 test "only root becomes another user; naming oneself is a no-op" {
