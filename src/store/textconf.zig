@@ -33,6 +33,7 @@ const Share = types.Share;
 const User = types.User;
 const Change = types.Change;
 const names = @import("names.zig");
+const fold = @import("../shared/fold.zig");
 const Problem = tf.Problem;
 
 pub const UserRec = struct {
@@ -119,6 +120,69 @@ const Parsed = struct {
         }
         errdefer copy.free(gpa);
         try p.shares.append(gpa, copy);
+    }
+};
+
+/// Hashing that matches each kind's name rule: setting keys exactly, user
+/// names ASCII case-insensitively, share names under Unicode simple case
+/// folding (`names.sameShare`).
+const UserCtx = struct {
+    pub fn hash(_: UserCtx, s: []const u8) u64 {
+        var h: std.hash.Wyhash = .init(0);
+        for (s) |c| h.update(&.{std.ascii.toLower(c)});
+        return h.final();
+    }
+    pub fn eql(_: UserCtx, a: []const u8, b: []const u8) bool {
+        return std.ascii.eqlIgnoreCase(a, b);
+    }
+};
+
+const ShareCtx = struct {
+    pub fn hash(_: ShareCtx, s: []const u8) u64 {
+        var h: std.hash.Wyhash = .init(0);
+        var it: fold.Units = .{ .s = s };
+        while (it.next()) |u| h.update(std.mem.asBytes(&u));
+        return h.final();
+    }
+    pub fn eql(_: ShareCtx, a: []const u8, b: []const u8) bool {
+        return names.sameShare(a, b);
+    }
+};
+
+/// Each entry of a `Parsed` by its name, so finding every line's entry
+/// costs the file's length, not its square (a file of many records would
+/// otherwise stall whoever edits or loads it). Keys borrow the entries'
+/// strings; rebuild it after the entries change.
+const Index = struct {
+    settings: std.StringHashMapUnmanaged(usize) = .empty,
+    users: std.HashMapUnmanaged([]const u8, usize, UserCtx, std.hash_map.default_max_load_percentage) = .empty,
+    shares: std.HashMapUnmanaged([]const u8, usize, ShareCtx, std.hash_map.default_max_load_percentage) = .empty,
+
+    fn of(gpa: Allocator, p: *const Parsed) Allocator.Error!Index {
+        var ix: Index = .{};
+        errdefer ix.deinit(gpa);
+        try ix.settings.ensureTotalCapacity(gpa, @intCast(p.settings.items.len));
+        try ix.users.ensureTotalCapacity(gpa, @intCast(p.users.items.len));
+        try ix.shares.ensureTotalCapacity(gpa, @intCast(p.shares.items.len));
+        for (p.settings.items, 0..) |x, i| ix.settings.putAssumeCapacity(x.key, i);
+        for (p.users.items, 0..) |x, i| ix.users.putAssumeCapacity(x.name, i);
+        for (p.shares.items, 0..) |x, i| ix.shares.putAssumeCapacity(x.name, i);
+        return ix;
+    }
+
+    fn deinit(ix: *Index, gpa: Allocator) void {
+        ix.settings.deinit(gpa);
+        ix.users.deinit(gpa);
+        ix.shares.deinit(gpa);
+    }
+
+    /// The entry a record line of `rec`'s kind and name stands for.
+    fn find(ix: *const Index, rec: Record) ?usize {
+        return switch (rec) {
+            .set => |x| ix.settings.get(x.key),
+            .user => |u| ix.users.get(u.name),
+            .share => |x| ix.shares.get(x.name),
+        };
     }
 };
 
@@ -645,6 +709,9 @@ fn longestLine(text: []const u8) usize {
 fn parse(gpa: Allocator, prob: ?*Problem, file: []const u8, text: []const u8) Error!Parsed {
     var p: Parsed = .{};
     errdefer p.deinit(gpa);
+    // Duplicates are found through it, keyed by the names `p` holds.
+    var ix: Index = .{};
+    defer ix.deinit(gpa);
     // Fields are decoded here; it may hold a hash, so it's wiped.
     const scratch = try gpa.alloc(u8, longestLine(text));
     defer freeSecret(gpa, scratch);
@@ -653,18 +720,31 @@ fn parse(gpa: Allocator, prob: ?*Problem, file: []const u8, text: []const u8) Er
     while (it.next()) |raw| {
         n += 1;
         const rec = try parseLine(prob, file, n, raw, scratch) orelse continue;
+        if (ix.find(rec) != null) return switch (rec) {
+            .set => |x| fail(prob, "{s}:{d}: setting {s} appears twice", .{ file, n, x.key }),
+            .user => |u| fail(prob, "{s}:{d}: user {s} appears twice", .{ file, n, u.name }),
+            .share => |x| fail(prob, "{s}:{d}: share {s} appears twice", .{ file, n, x.name }),
+        };
         switch (rec) {
-            .set => |s| {
-                if (p.findSetting(s.key) != null) return fail(prob, "{s}:{d}: setting {s} appears twice", .{ file, n, s.key });
-                try p.putSetting(gpa, s.key, s.value);
+            .set => |x| {
+                try ix.settings.ensureUnusedCapacity(gpa, 1);
+                try p.settings.ensureUnusedCapacity(gpa, 1);
+                const key = try gpa.dupe(u8, x.key);
+                errdefer gpa.free(key);
+                const value = try gpa.dupe(u8, x.value);
+                p.settings.appendAssumeCapacity(.{ .key = key, .value = value });
+                ix.settings.putAssumeCapacity(key, p.settings.items.len - 1);
             },
             .user => |u| {
-                if (p.findUser(u.name) != null) return fail(prob, "{s}:{d}: user {s} appears twice", .{ file, n, u.name });
                 try p.addUser(gpa, u.name, u.nt_hash);
+                try ix.users.put(gpa, p.users.items[p.users.items.len - 1].name, p.users.items.len - 1);
             },
-            .share => |s| {
-                if (p.findShare(s.name) != null) return fail(prob, "{s}:{d}: share {s} appears twice", .{ file, n, s.name });
-                try p.putShare(gpa, s);
+            .share => |x| {
+                try p.shares.ensureUnusedCapacity(gpa, 1);
+                var copy = try x.dupe(gpa);
+                copy.ephemeral = false;
+                p.shares.appendAssumeCapacity(copy);
+                try ix.shares.put(gpa, copy.name, p.shares.items.len - 1);
             },
         }
     }
@@ -687,16 +767,6 @@ fn count(p: *const Parsed, kind: Kind) usize {
         .set => p.settings.items.len,
         .user => p.users.items.len,
         .share => p.shares.items.len,
-    };
-}
-
-/// The entry of `p` that a record line of `rec`'s kind and name stands
-/// for, if any.
-fn entryFor(p: *const Parsed, rec: Record) ?usize {
-    return switch (rec) {
-        .set => |s| p.findSetting(s.key),
-        .user => |u| p.findUser(u.name),
-        .share => |s| p.findShare(s.name),
     };
 }
 
@@ -740,6 +810,11 @@ fn render(gpa: Allocator, text: []const u8, p: *const Parsed) Error![]u8 {
     }
     const scratch = try gpa.alloc(u8, longestLine(body));
     defer freeSecret(gpa, scratch);
+    var ix: Index = try .of(gpa, p);
+    defer ix.deinit(gpa);
+    // Each line, so a walk back over comments reads none twice.
+    const lines = try gpa.alloc([]const u8, nlines);
+    defer gpa.free(lines);
 
     // Which entry each line stands for, and where each kind is.
     var first: [3]?usize = @splat(null);
@@ -748,13 +823,14 @@ fn render(gpa: Allocator, text: []const u8, p: *const Parsed) Error![]u8 {
     var i: usize = 0;
     while (it.next()) |raw| : (i += 1) {
         if (text.len == 0) break;
+        lines[i] = raw;
         // The text was parsed before, so a line that doesn't is kept as is.
         const rec = (parseLine(null, "", i + 1, raw, scratch) catch null) orelse continue;
         const k = @backingInt(std.meta.activeTag(rec));
         info[i].kind = std.meta.activeTag(rec);
         if (first[k] == null) first[k] = i;
         last[k] = i;
-        const e = entryFor(p, rec) orelse continue;
+        const e = ix.find(rec) orelse continue;
         if (written[k][e]) continue;
         written[k][e] = true;
         info[i].entry = e;
@@ -770,7 +846,7 @@ fn render(gpa: Allocator, text: []const u8, p: *const Parsed) Error![]u8 {
         anchor[ki] = if (last[ki]) |l| .{ .after = l } else blk: {
             for (ki + 1..3) |later| if (first[later]) |f| {
                 var a = f;
-                while (a > 0 and isNoteComment(lineAt(body, a - 1))) a -= 1;
+                while (a > 0 and isNoteComment(lines[a - 1])) a -= 1;
                 break :blk .{ .before = a };
             };
             break :blk .end;
@@ -819,14 +895,6 @@ fn render(gpa: Allocator, text: []const u8, p: *const Parsed) Error![]u8 {
 fn isNoteComment(line: []const u8) bool {
     const t = std.mem.trim(u8, line, " \t\r");
     return t.len > 0 and t[0] == '#';
-}
-
-/// Line `n` (from 0) of `body`.
-fn lineAt(body: []const u8, n: usize) []const u8 {
-    var it = std.mem.splitScalar(u8, body, '\n');
-    var i: usize = 0;
-    while (it.next()) |l| : (i += 1) if (i == n) return l;
-    return "";
 }
 
 fn hasNew(k: Kind, written: *const [3][]bool) bool {
@@ -1156,9 +1224,11 @@ test "fuzz: config parsing and editing" {
             try testing.expectEqual(next.settings.items.len, back.settings.items.len);
             try testing.expectEqual(next.users.items.len, back.users.items.len);
             try testing.expectEqual(next.shares.items.len, back.shares.items.len);
+            var ix: Index = try .of(gpa, &back);
+            defer ix.deinit(gpa);
             for (std.enums.values(Kind)) |k| for (0..count(&next, k)) |e| {
                 const want = entry(&next, k, e);
-                const i = entryFor(&back, want).?;
+                const i = ix.find(want).?;
                 try testing.expect(sameRecord(want, entry(&back, k, i)));
             };
             // Editing nothing leaves the text as it was.
@@ -1203,7 +1273,8 @@ const GrowthCheck = struct {
 
     fn alloc(ctx: *anyopaque, len: usize, a: std.mem.Alignment, ret: usize) ?[*]u8 {
         const w: *GrowthCheck = @ptrCast(@alignCast(ctx));
-        if (len >= w.big) w.count += 1;
+        // Text is bytes; the index's maps and the line list are aligned wider.
+        if (len >= w.big and a == .@"1") w.count += 1;
         return w.child.rawAlloc(len, a, ret);
     }
 
@@ -1234,4 +1305,26 @@ test "a rewrite's buffer never grows, so it leaves no copy of a hash behind" {
         // The working buffer and the result: nothing in between.
         try testing.expectEqual(@as(usize, 2), w.count);
     }
+}
+
+test "loading and editing take time in proportion to the file, not its square" {
+    // 20,000 users, 20,000 comment lines above the first share, and 5,000
+    // shares: a quadratic step here took tens of seconds.
+    const gpa = std.heap.smp_allocator;
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(gpa);
+    for (0..20_000) |i| try text.print(gpa, "user u{d}\n", .{i});
+    for (0..20_000) |i| try text.print(gpa, "# note {d}\n", .{i});
+    for (0..5_000) |i| try text.print(gpa, "share s{d} /srv\n", .{i});
+    const start = Io.Clock.awake.now(testing.io);
+    var p = try parse(gpa, null, "big", text.items);
+    defer p.deinit(gpa);
+    try p.putSetting(gpa, "workgroup", "HOME");
+    const out = try render(gpa, text.items, &p);
+    defer freeSecret(gpa, out);
+    const ms = start.durationTo(Io.Clock.awake.now(testing.io)).toMilliseconds();
+    try testing.expectEqual(@as(usize, 20_000), p.users.items.len);
+    try testing.expect(std.mem.startsWith(u8, out, "set workgroup HOME\n\nuser u0\n"));
+    // Linear work takes well under a second, even in a Debug build.
+    try testing.expect(ms < 5_000);
 }

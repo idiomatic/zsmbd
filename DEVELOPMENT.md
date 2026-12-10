@@ -188,7 +188,7 @@ is marked Reproduced or Read (from code). None is High.
 
 **Medium**
 
-* **R19, quadratic config work** (Reproduced): `render` finds each
+* **R19, quadratic config work** (Reproduced; fixed): `render` finds each
   comment line above a later kind's first record with `lineAt`, which
   rescans the body ([textconf.zig](src/store/textconf.zig), `render`,
   `lineAt`), and `parse` checks duplicates with a linear `findUser`,
