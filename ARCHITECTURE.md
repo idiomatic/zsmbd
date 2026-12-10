@@ -6,7 +6,7 @@ plain-text files, or memory for the run.
 
 This document covers how it's built: processes, modules, data, and the
 security decisions behind them. Plans are in
-[DEVELOPMENT.md](DEVELOPMENT.md), requirements in [AGENTS.md](AGENTS.md).
+[DEVELOPMENT.md](DEVELOPMENT.md), requirements in [docs/reference.md](docs/reference.md).
 "MS-SMB2 x.y" refers to Microsoft's SMB2/3 protocol specification.
 
 ---
@@ -157,8 +157,9 @@ docs/
 
 ### Module dependencies
 
-Dependencies point one way; top-level files count as `cli` or `smbd`, as
-[AGENTS.md](AGENTS.md)'s Layering says.
+Dependencies point one way; top-level files count as `cli` or `smbd`.
+
+* **Layering:** components ([src/](src/) folders) depend one way: main → cli → web, control, policy, smbd; web → control, policy; policy → store → shared; control → store; smbd (`smb/`) → shared only. Arrows are transitive; [serve.zig](src/serve.zig), [runas.zig](src/runas.zig), and [shutdown.zig](src/shutdown.zig) sit with cli, [smbd.zig](src/smbd.zig) and [smbd_c.zig](src/smbd_c.zig) with smbd.
 
 ```
 main ──► cli ──┬──► web ──┬──► control ──► store
@@ -194,7 +195,7 @@ store ──► shared
   [conn.zig](src/smb/conn.zig) form a cycle inside it.
 
 [test/layering/layering.zig](test/layering/layering.zig) enforces these
-arrows ([AGENTS.md](AGENTS.md)'s Layering test); it refuses other
+arrows (the Layering test in section 12); it refuses other
 named modules because one added in [build.zig](build.zig) would hide
 what it reaches.
 
@@ -251,7 +252,7 @@ nothing reaches them, since the CLI and console change only files.
 
 ### The config file: [`textconf.zig`](src/store/textconf.zig)
 
-One record per line (`set`, `user`, `share`), as [AGENTS.md](AGENTS.md)
+One record per line (`set`, `user`, `share`), as [docs/reference.md](docs/reference.md)
 Store specifies; until 0.5, users lived in a file of their own, and
 settings and shares in an INI file, whose lines the parser recognizes
 to point to the conversion. A missing file starts empty; only a write
@@ -291,7 +292,7 @@ creates its directory. Example: [examples/zsmbd.conf](examples/zsmbd.conf).
   goes through a symbolic link in DIR, which another user can write").
   So NAME under `serve --user NAME` can't redirect root's writes; a link
   to a missing file and a 41st link are refused too.
-- **Modes and owners:** per [AGENTS.md](AGENTS.md) Store: an existing file's mode is
+- **Modes and owners:** per [docs/reference.md](docs/reference.md) Store: an existing file's mode is
   masked to 0600, and in an untrusted directory group and others'
   write are cleared. As root, a file in a trusted root-owned directory
   keeps its owner; elsewhere it takes the directory's owner and group,
@@ -341,7 +342,7 @@ checked, for the CLI and web API alike; both report with `auth.describe`.
   no more guesses than the slots allow (a prompt answer would mark a
   correct guess). `logon_slots` holds 1,024 hosts; beyond, a failure waits 500 ms
   on its own connection.
-- **Limit:** see AGENTS.md Resource limits (NAT).
+- **Limit:** see docs/reference.md Resource limits (NAT).
 
 ---
 
@@ -446,7 +447,7 @@ file, other clients' included; POSIX lacks them, so the server keeps a
   `unlinkat`; a name changed meanwhile is walked under the lock
   (`removeName`). A refused open changes nothing. A delete through a link
   removes the link whatever its target's read-only attribute; the rest of
-  the read-only rules are in AGENTS.md Files. A delete-on-close handle closing while others remain
+  the read-only rules are in docs/reference.md Files. A delete-on-close handle closing while others remain
   hands its path to the node (`handOver`), so no allocation is needed.
 - **Locks:** `(offset, length, exclusive, owner)`; overlap compares
   inclusive last bytes, so a range ending at 2^64 − 1 conflicts. LOCK
@@ -531,7 +532,7 @@ SESSION_SETUP, and TREE_CONNECT are in
 [handshake.zig](src/smb/handshake.zig). Anything before NEGOTIATE, or a
 second or compounded NEGOTIATE, closes the connection.
 
-**Limits** (AGENTS.md Resource limits): `Server.max_connections` and
+**Limits** (docs/reference.md Resource limits): `Server.max_connections` and
 `max_host_connections` (by `HostKey`) close excess connections at once. A
 frame buffer grows only as payload arrives; at most 64 sessions per
 connection, and 1 KiB each of NTLM NEGOTIATE and SPNEGO mechTypes kept
@@ -554,7 +555,7 @@ if it completes as the watchdog fires; smaller ones fit BSD's 2,048-byte
 send low-water mark (Linux's inferred) once `poll` reports room. A write
 timeout also ends the connection's read. The console and
 control socket share this writer. `writeFrame` logs a failed write once,
-with its cause. **Limit:** see AGENTS.md Resource limits.
+with its cause. **Limit:** see docs/reference.md Resource limits.
 
 **Signing and sealing:**
 - **Verify:** signing sessions' requests, and any flagged signed, need a
@@ -574,7 +575,7 @@ with its cause. **Limit:** see AGENTS.md Resource limits.
   plain CANCEL is ignored.
 - **CANCEL:** finds its target by async or message ID on the connection,
   whatever session it names (MS-SMB2 3.3.5.16); a plain one can't end a
-  sealed notify. **Limit:** unsigned CANCEL, in AGENTS.md Protocol.
+  sealed notify. **Limit:** unsigned CANCEL, in docs/reference.md Protocol.
 - **Early errors** (a related first request, an inherited failure, a low
   credit charge, the chain or copy limit): signed when the
   request verifies under its named session, or the chain's (`earlySigner`,
@@ -628,7 +629,7 @@ Contexts (`parseContexts`):
 - **Encryption:** AES-128-GCM, else -CCM (no 256-bit); none in common
   names cipher 0, and the session is refused under `encrypt`.
 - **Signing:** `pickSigning` takes the client's first of GMAC and CMAC,
-  answered in a SIGNING context (rule in AGENTS.md Protocol);
+  answered in a SIGNING context (rule in docs/reference.md Protocol);
   `Negotiated.sign_alg` goes to `Session.sign_alg`, `Signer`, and
   `SignKey`.
 - **Others:** compression, RDMA, transport, and netname are ignored; a
@@ -671,7 +672,7 @@ derives the keys.
   key-exchange key, used only with sign or seal, must be 16 bytes and is
   RC4-decrypted with the base key. The proof is tried against the domain
   as sent, upper-cased, and empty, in constant time.
-- **Anonymous:** empty user and responses (AGENTS.md Protocol).
+- **Anonymous:** empty user and responses (docs/reference.md Protocol).
 - **Failures:** counted in `logon_failures`, logged, answered vaguely
   after pacing (section 5); the session is removed.
 - **Wiping:** session key copies, RC4 states, MIC keys, and reply key
@@ -711,7 +712,7 @@ requests on authenticated sessions; a client whose SESSION_SETUP requires
 signing gets a signing session too. `encrypt` sets
 `SMB2_SESSION_FLAG_ENCRYPT_DATA` on every session.
 
-`setConfig` and `staleOnSettings` apply AGENTS.md serve's Tightening
+`setConfig` and `staleOnSettings` apply docs/reference.md serve's Tightening
 changes. NEGOTIATE records its rule under the server lock
 (`negotiateSigning`), so a concurrent `setConfig` comes first or finds the
 connection; `admitSession` records a finished logon, refusing an unsealed
@@ -768,7 +769,7 @@ SET_INFO over [vfs.zig](src/smb/vfs.zig) and the node table.
   report a change to the parent if `modified`. `files.Opens` is an array
   map, so the last three close in one pass (`closeIf`).
 
-Limits (values in AGENTS.md Resource limits) refuse with
+Limits (values in docs/reference.md Resource limits) refuse with
 `STATUS_INSUFFICIENT_RESOURCES`:
 
 | Limit | Where |
@@ -786,7 +787,7 @@ covers listeners, the host's descriptors, and brief ones (CREATE,
 listing, copy), so `accept` keeps working. `serve` raises the limit
 (section 2); an embedder, before the first open.
 
-- **Limit:** renames through a path no other open shares (AGENTS.md
+- **Limit:** renames through a path no other open shares (docs/reference.md
   Files).
 - **Limit:** a lock check and the I/O it allows take the server lock
   separately, so a lock taken between doesn't stop it; locks are advisory
@@ -922,7 +923,7 @@ Linux and macOS:
   match any normalization and case, so each file has one host path and
   path comparisons (renames, pending deletes, `Moves`) see all its opens;
   `shareRoot` does the same. **Limit:** Linux casefolding directories keep
-  the client's spelling (AGENTS.md Files).
+  the client's spelling (docs/reference.md Files).
 - **Symlinks:** read by zsmbd (`readlinkat`) and resolved against the
   link's physical directory (`linkTarget`): a leading `..` lexically, a
   later one physically by the walk (`Walk.up`), as the kernel does.
@@ -955,10 +956,10 @@ Per directory, the walk costs an `lstat`, an `openat`, and a `close`
 saved, as its descriptor is held from TREE_CONNECT.
 
 - **Limit:** absolute link targets must spell the root canonically, as
-  compared as text (AGENTS.md Files).
-- **Limit:** descriptors follow files moved out of the share (AGENTS.md
+  compared as text (docs/reference.md Files).
+- **Limit:** descriptors follow files moved out of the share (docs/reference.md
   Files).
-- **Limit:** simple case folding versus NTFS's upcase table (AGENTS.md
+- **Limit:** simple case folding versus NTFS's upcase table (docs/reference.md
   Files); the Ångström sign and `å` also differ.
 
 The rest of [vfs.zig](src/smb/vfs.zig):
@@ -969,7 +970,7 @@ The rest of [vfs.zig](src/smb/vfs.zig):
   (Linux completes an interrupted close; a retry could close another
   thread's descriptor). `status` maps errors to NTSTATUS. `listDir`
   reports a `readdir` error rather than a short list. **Limit:** these
-  bypass `std.Io` (AGENTS.md Files).
+  bypass `std.Io` (docs/reference.md Files).
 - **Times:** [proto.zig](src/smb/proto.zig) converts Unix and NT times
   (100 ns since 1601), saturating out-of-range ones.
 - **Attributes:** directory, read-only (no owner write bit), hidden
@@ -987,7 +988,7 @@ one link (`Server.refusesLinked`: `geteuid()` at each open, unless a test
 sets `refuse_linked`; `serve --user` serves them). `attachFile` checks
 the opened descriptor's `fstat` before truncating or anything else,
 answering `STATUS_ACCESS_DENIED`; directories are exempt. **Limit:**
-in-share hard links too (AGENTS.md Files).
+in-share hard links too (docs/reference.md Files).
 
 ### 7.8 Share browsing: [`rpc.zig`](src/smb/rpc.zig)
 
@@ -1037,7 +1038,7 @@ Clients list shares through DCE/RPC on `IPC$`'s `srvsvc` pipe.
   is exactly one `<script>`); inline styles, `data:` images, same-origin
   `fetch`, no framing.
 
-**Limit:** the per-host cap does nothing on loopback (AGENTS.md Web
+**Limit:** the per-host cap does nothing on loopback (docs/reference.md Web
 console).
 
 ### Security model
@@ -1072,7 +1073,7 @@ console).
 | `GET`, `PUT /api/settings` | All settings with defaults and help text; update any subset in one rewrite. |
 
 Failures carry the CLI's messages: 400 for validation, else the codes in
-AGENTS.md Web console (500's text from
+docs/reference.md Web console (500's text from
 `Db.problem`). A catch-all in `handle` answers unknown routes. The Set
 SMB password form prefixes errors with "Password not set: ".
 
@@ -1169,7 +1170,7 @@ also revokes access held.
   kick for embedders; zsmbd passes `.none`.
 
 **Limit:** the console can't manage a part `serve` keeps in memory
-(AGENTS.md Web console).
+(docs/reference.md Web console).
 
 ### Control socket: [`control/control.zig`](src/control/control.zig)
 
@@ -1240,7 +1241,7 @@ only it knows.
 - **Lifetime.** One request at a time in an `std.Io` task;
   `Listener.stop` cancels it after the request in progress, removes the
   file, closes the socket, and frees the listener.
-- **Limit:** a socket `serve --user` leaves behind (AGENTS.md serve) is
+- **Limit:** a socket `serve --user` leaves behind (docs/reference.md serve) is
   replaced at the next start, since connecting is refused.
 - **CLI.** `share`, `user`, and `set` check `list sources` first (exit 1
   on a refusal, adding "--socket none skips asking" when `serve`
@@ -1337,8 +1338,28 @@ Build targets: macOS and Linux on x86_64 and aarch64.
 
 ## 12. Build and test
 
-Commands and CI rules are in [AGENTS.md](AGENTS.md) (Build; CI and
-releases); this section adds what they cover and how.
+### Rules
+
+* **Steps:** `zig build` makes `zsmbd`; `zig build lib` makes libsmbd for C (`libsmbd.a`, the shared library, [smbd.h](include/smbd.h)); `zig build test` runs zsmbd's and libsmbd's unit tests (separate binaries) and the C test, [test/c/smoke.c](test/c/smoke.c).
+* **Type checks:** `zig build check -Dtarget=T` (`x86_64-linux-gnu`, `aarch64-linux-gnu`, and in CI `x86_64-macos`) compiles and links, without running, `zsmbd`, the zsmbd, libsmbd, and `zsmbw` test binaries, `zsmbt`, `libsmbd.a`, and `zsmbw` for T and its four guest targets.
+* **Package:** [build.zig.zon](build.zig.zon)'s `.paths` is what embedders fetch; it carries [LICENSE](LICENSE) and [CaseFolding.txt](src/shared/CaseFolding.txt), kept beside [shared/fold.zig](src/shared/fold.zig), which embeds it.
+* **Version:** semantic, in [build.zig.zon](build.zig.zon) only (code reads `build_options.version`; `zsmbd --version` prints it); releases get a [CHANGELOG.md](CHANGELOG.md) section and a `vX.Y.Z` tag.
+* **Hardware AES:** release builds name a CPU with hardware AES (`-Dcpu`, per target in [ci.yml](.github/workflows/ci.yml)), and `serve` warns when a build has none; x86_64 Linux also gets `-compat` archives (baseline `x86_64`, software AES), as Zig's AES needs AVX.
+* **Local files:** local config files, logs, and test shares go in `var/` (git-ignored).
+* **Specifications:** copied to [docs/specifications/](docs/specifications/) and indexed in its [README.md](docs/specifications/README.md), as are the code's own data files, which stay beside their code.
+* **Layering test:** [test/layering/](test/layering/layering.zig) (in `zig build test`) checks every `@import` (found by Zig's tokenizer, escapes decoded), refuses named modules but `std`, `builtin`, and `build_options`, and refuses symlinks under [src/](src/).
+* **Untrusted input:** mapped, with secrets, in [SECURITY.md](SECURITY.md); each new parser of it gets a fuzz target ([src/shared/fuzz.zig](src/shared/fuzz.zig)) and a row there. A fuzz target lives in one test binary: a `shared/` one in a file only [smbd.zig](src/smbd.zig) imports (like [shared/wire_fuzz.zig](src/shared/wire_fuzz.zig)); zsmbd's tests don't reach `serve`.
+* **zsmbt:** `zig build torture` makes the protocol test client ([test/torture/](test/torture/README.md)); it imports only [smb/proto.zig](src/smb/proto.zig), [shared/crypto.zig](src/shared/crypto.zig), and [shared/wire.zig](src/shared/wire.zig); its self-tests run in `zig build test`. `zsmbt --server zig-out/bin/zsmbd` tests a `zsmbd` of its own; `--target` requires `--profile` (zsmbd, samba, windows).
+* **zsmbw:** `zig build clients` makes the client workload ([test/clients/](test/clients/README.md)) for aarch64 and x86_64 macOS and Windows guests (`zig-out/clients/TARGET/`, ReleaseSafe; libc only on macOS) and the host (`zig-out/bin/zsmbw`); it imports only `std`, and its unit tests run in `zig build test`. No shell or PowerShell scripts run in a guest.
+* **zsmbw commands:** `seed RW_DIR RO_DIR` makes the fixture on the server host; `run RW_ROOT RO_ROOT` checks the guest's SMB client through file APIs (`PASS`, `FAIL`, or `SKIP` per step; exit 1 on a failure, 2 on a usage error).
+* **zsmbw client:** `client HOST [--expect signed|encrypted] [--user NAME] [--port N]` (defaults signed, hal, 4450; macOS and Windows only, else a usage error) mounts `pub` and `ro` (macOS `mount_smbfs`; Windows `New-SmbMapping` through PowerShell on stdin), checks the dialect and signing or encryption, runs the OS's copy tools and the steps, and unmounts, also after a failure. The password is one line of stdin; HOST, NAME, and the password must be UTF-8 (else a usage error, or exit 1 for the password).
+* **Limit:** the test password is exposed: on macOS in `mount_smbfs`'s URL argument (no other way in), on Windows in PowerShell script-block logging where a policy enables it (Base64); use test-only passwords.
+* **CI:** [.github/workflows/ci.yml](.github/workflows/ci.yml) runs Fedora, Alpine, and macOS builds and tests, type checks, fuzzing, Linux interoperability tests ([test/interop/](test/interop/README.md)), `zsmbt`, and a host built against this checkout fetched as a package ([test/package/](test/package/build.zig), [.github/package.sh](.github/package.sh)). Documentation-only branch pushes (`**.md`, `docs/**`) are skipped; tags and pull requests always build.
+* **Pinning:** actions by commit, Zig by SHA-256 on every runner ([.github/zig.sh](.github/zig.sh) compares it and refuses a pin that isn't 64 lowercase hex digits), and every container image by digest; no checkout keeps credentials, and the token is read-only outside the release job.
+* **Releases:** a `vX.Y.Z` tag builds, on each platform's own runner ([.github/dist.sh](.github/dist.sh)), a `zsmbd` archive (the server) and a `zsmbd-dev` archive (libsmbd and [smbd.h](include/smbd.h)), and publishes a GitHub Release with its [CHANGELOG.md](CHANGELOG.md) section and build provenance.
+* **Release gate:** a `tag` job first refuses a tag not on `main` (`refs/remotes/origin/main`), not naming [build.zig.zon](build.zig.zon)'s version, or without a [CHANGELOG.md](CHANGELOG.md) section, so nothing builds or is attested. The release job takes only the eight dist artifacts, exactly two archives each (16), before attesting them; `SHA256SUMS` isn't attested.
+
+### How
 
 - **Version:** `@import("build_options").version`, from
   [build.zig.zon](build.zig.zon).

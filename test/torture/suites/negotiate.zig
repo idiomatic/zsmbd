@@ -10,12 +10,12 @@ const St = proto.Status;
 pub const tests = [_]h.Test{
     .{ .name = "negotiate.basic", .spec = "MS-SMB2 3.3.5.4", .run = basic },
     .{ .name = "negotiate.picks-311", .spec = "MS-SMB2 3.3.5.4", .run = picks311 },
-    .{ .name = "negotiate.no-311", .spec = "AGENTS.md: no older dialect", .run = no311 },
+    .{ .name = "negotiate.no-311", .spec = "docs/reference.md: no older dialect", .run = no311 },
     .{ .name = "negotiate.no-dialects", .spec = "MS-SMB2 3.3.5.4", .run = noDialects },
     .{ .name = "negotiate.no-preauth-context", .spec = "MS-SMB2 3.3.5.4", .run = noPreauth },
     .{ .name = "negotiate.preauth-context-twice", .spec = "MS-SMB2 3.3.5.4", .run = preauthTwice },
     .{ .name = "negotiate.preauth-no-overlap", .spec = "MS-SMB2 3.3.5.4", .run = preauthNoOverlap },
-    .{ .name = "negotiate.signing-no-overlap", .spec = "AGENTS.md: AES-CMAC only", .run = signingNoOverlap },
+    .{ .name = "negotiate.signing-no-overlap", .spec = "docs/reference.md: AES-CMAC only", .run = signingNoOverlap },
     .{ .name = "negotiate.repeated", .spec = "MS-SMB2 3.3.5.4", .run = repeated },
     .{ .name = "negotiate.smb1-upgrade", .spec = "MS-SMB2 3.3.5.3.1", .run = smb1Upgrade },
 };

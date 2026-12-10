@@ -14,7 +14,8 @@ the version lives in [build.zig.zon](build.zig.zon), and each release is tagged 
 - `zsmbd set` shows the default server name upper-cased, as clients see it.
 - The control socket's `list sources` answers one line: the config file's path, `memory`, or `stdin`.
 - The web console changes a user without asking `serve` for its users, since none is ephemeral now; it still checks that `serve` reads the same file.
-- README rewritten for end users: a quick start from download to a connected client, everyday tasks, the web console, running as a service, choosing an archive, and the config file, with the command reference, security, and status after; protocol and storage internals are left to [AGENTS.md](AGENTS.md).
+- README rewritten for end users: a quick start from download to a connected client, everyday tasks, the web console, running as a service, choosing an archive, and the config file, with the command reference, security, and status after; protocol and storage internals are left to [docs/reference.md](docs/reference.md) and [ARCHITECTURE.md](ARCHITECTURE.md).
+- The reference moved from AGENTS.md to [docs/reference.md](docs/reference.md), word for word: scope, protocol, limits, files, store, CLI, `serve`, control socket, and web console, with every `Limit:` line; build and CI rules joined ARCHITECTURE.md section 12, libsmbd's contract its guide, and AGENTS.md is now a map of the docs for agents.
 
 ### Removed
 - The hint for 0.3's `serve --user LOGIN:PASSWORD`: a NAME with a colon is now looked up like any other, and isn't found.

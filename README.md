@@ -508,7 +508,8 @@ multichannel; DFS; named streams; and durable handles.
 
 - [src/smb/README.md](src/smb/README.md): libsmbd, the server as a
   library for Zig or C.
-- [AGENTS.md](AGENTS.md): requirements, limits, and decisions.
+- [docs/reference.md](docs/reference.md): what zsmbd does, completely: requirements, limits, and decisions.
+- [AGENTS.md](AGENTS.md): a map of the docs, for agents.
 - [ARCHITECTURE.md](ARCHITECTURE.md): design, modules, and status.
 - [DEVELOPMENT.md](DEVELOPMENT.md): plans not yet built.
 - [SECURITY.md](SECURITY.md): attack surface and secrets.

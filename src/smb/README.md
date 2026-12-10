@@ -10,6 +10,12 @@ The library is [src/smbd.zig](../smbd.zig) (the `smbd` module), this
 directory, and [src/shared/](../shared/); it links only libc. Its design
 is in [ARCHITECTURE.md](../../ARCHITECTURE.md) section 6, "Embedding".
 
+## Contract
+
+* **Stores nothing:** its host supplies shares, NT hashes, and the log (`Host`) and pushes settings (`setConfig`); nothing in `smb/` calls `std.log`. `start`, `adopt`, `stop`, and `wait` bound its life; `stop` returns once every connection (an `Io.Group` task) has ended.
+* **C interface:** [src/smbd_c.zig](../smbd_c.zig) and the hand-written [include/smbd.h](../../include/smbd.h): an opaque `smbd_server`; callbacks that copy in (`smbd_shares_add`), so no memory crosses the boundary; activity as JSON (`smbd_activity_json`, an accepted exception to native types); negative `SMBD_E*` codes (`smbd_set_config` returns the connections it dropped); event kinds to the `log` callback as strings (`smb`, `auth`, `tree`, `share`, `user`; Zig hosts get `smbd.EventKind`); `malloc`ed memory; one refcounted `std.Io.Threaded` per process. Unstable before 1.0.
+* **Relaxing kicks:** libsmbd keeps relaxing-change kicks (`reconcileShare`'s `kick`, `SMBD_KICK_*`) for embedders; zsmbd doesn't use them.
+
 ## Using it
 
 Depend on zsmbd (package name `smbd_agentic`) in the host's
@@ -297,4 +303,4 @@ listeners, the host, and brief opens.
 Only POSIX directories on Linux and macOS can be served; there is no
 pluggable file system. Not supported: Kerberos, SMB before 3.1.1, oplocks
 and leases, multichannel, DFS, named streams, durable handles, and Windows
-ACLs (see [AGENTS.md](../../AGENTS.md)).
+ACLs (see [docs/reference.md](../../docs/reference.md)).

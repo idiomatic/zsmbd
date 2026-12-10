@@ -2000,7 +2000,7 @@ const Moves = struct {
     /// `from`: looked up in `from`'s directory when only their last names
     /// differ, as host paths built from the names on disk (macOS) always
     /// do. Otherwise, as only in a Linux casefolding directory, `p` is
-    /// walked, under the server lock (a `Limit:` in AGENTS.md).
+    /// walked, under the server lock (a `Limit:` in docs/reference.md).
     fn gone(from: vfs.Entry, old: []const u8, p: [:0]const u8) bool {
         if (!std.mem.eql(u8, vfs.dirname(p), vfs.dirname(old))) return vfs.absent(p);
         const name = p[p.len - vfs.basename(p).len ..];

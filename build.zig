@@ -114,7 +114,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(zsmbw_tests).step);
     test_step.dependOn(&b.addRunArtifact(c_test).step);
 
-    // AGENTS.md's layering: src/'s imports, read from the build root, and
+    // ARCHITECTURE.md's module dependencies: src/'s imports, read from the build root, and
     // read every run (the files aren't inputs the cache would see).
     const layering = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("test/layering/layering.zig"),

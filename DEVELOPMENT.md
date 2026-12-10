@@ -17,13 +17,13 @@ accepted as a limit (noted where it applies, with why).
 | Task | Scope | Last done | Commit |
 |---|---|---|---|
 | Security review | Untrusted SMB clients (before and after signing in), share confinement and symlink races, authentication and crypto, resource limits, the web console, the control socket, secrets at rest, and the CI and release supply chain | 2026-12-08 | `831ddef` |
-| Code review | libsmbd and zsmbd: correctness, clarity, and conformance to [AGENTS.md](AGENTS.md) and the [specifications](docs/specifications/README.md) | 2026-12-08 | `831ddef` |
-| Documentation audit | Every document against current behavior and [AGENTS.md](AGENTS.md) | 2026-12-07 | `d8b36fb` |
+| Code review | libsmbd and zsmbd: correctness, clarity, and conformance to [docs/reference.md](docs/reference.md) and the [specifications](docs/specifications/README.md) | 2026-12-08 | `831ddef` |
+| Documentation audit | Every document against current behavior and [docs/reference.md](docs/reference.md) | 2026-12-07 | `d8b36fb` |
 | Interoperability | Current macOS (`mount_smbfs`) and Windows (mapped drives) clients in VMs, running `zsmbw client` ([test/clients](test/clients/README.md)), and Finder and Explorer by hand, with captures; [test/interop](test/interop/README.md) covers Linux in CI; `zsmbt` under `--profile samba` and `--profile windows` against those servers | 2026-12-08 (macOS 27.2, Windows 11: `zsmbw` and `serve --user` as root at `67de542`; Finder and Explorer by hand) | `633ee8f` |
 | Performance baseline | Sequential read and write throughput (signed and encrypted), metadata-heavy work (Finder listings, `git status`, `rsync`), server-side copies, and latency by connection count, from Linux and macOS clients; profile the hot paths; record the numbers here ([Performance baseline](#performance-baseline)) | 2026-12-07 (Linux and macOS clients; no Finder) | `d8b36fb` |
 | Crash consistency | Kill `serve` at many points (mid-write, mid-rename, during a config-file rewrite, with delete-on-close pending); check the store, the text files, and the shares afterward, and that clients reconnect | Never | |
 | Fuzzing campaign | Long ReleaseSafe `--fuzz` runs of every target ([SECURITY.md](SECURITY.md#fuzzing)), on macOS and Linux, beyond CI's weekly 5 hours; triage and fix what's found | Never | |
-| Spec traceability | Each [AGENTS.md](AGENTS.md) line to the code that implements it and a test that checks it; behavior with no line | Never | |
+| Spec traceability | Each [docs/reference.md](docs/reference.md) line to the code that implements it and a test that checks it; behavior with no line | Never | |
 | libsmbd API review | The public surface embedders use (Humboldt first), in Zig and in [smbd.h](include/smbd.h): minimal, consistent, documented, and stable enough for 1.0 | Never | |
 | Screenshots | The web console, for the README | Never | |
 
@@ -39,7 +39,7 @@ Reproduced or Read (from code).
 R1 to R7, R10 to R12, and R14 to R18 are fixed; R8 (macOS ACLs), R9 (a
 pending delete through a link blocks its target), and R13 (a
 group-writable root store directory) are accepted as `Limit:` lines in
-[AGENTS.md](AGENTS.md). Of the notes, interims are now unsigned under
+[docs/reference.md](docs/reference.md). Of the notes, interims are now unsigned under
 either algorithm, and the misplaced doc comments, `answerFrame`'s
 comment, `O_NOCTTY`, the srvsvc lookup's folding, the Type checks line,
 LICENSE in `.paths`, and tests for `releaseRoot` and `attachFile`'s kind
@@ -59,7 +59,7 @@ check are done. Still open, all minor:
   expression; `package.sh` packs the working tree, not `git archive`;
   macOS's mount URL buffer can still grow for a one-character host;
   release builds take the distros' current `tar`, `gzip`, and `gcc`,
-  which AGENTS.md doesn't say.
+  which docs/reference.md doesn't say.
 * **Tests:** the activity rows' wipes, `Notify.wipe`, and the activity
   view's skipping of duplicate session rows are untested; the
   activity-cost test counts calls to its hook, not work; zsmbt runs its
@@ -160,7 +160,7 @@ Findings:
 
 * **P1. The share-root walk dominated small requests**: `openStrict`
   from `/` at every CREATE. Fixed by holding a descriptor per share root
-  (AGENTS.md Confinement). Measured alternately against the build before,
+  (docs/reference.md Confinement). Measured alternately against the build before,
   two runs each, Linux signed: one connection's `stat` 255 µs before and
   207 µs after; 8 connections' 13,076 per s before and 17,961 after;
   creating 1,000 files 1.23 to 3.72 s before and 0.48 to 0.67 after; a
@@ -180,7 +180,7 @@ Findings:
   change it either.
 * **P3. Signing was slower than encryption**: from macOS, signed
   transfers ran at about 60% of encrypted ones (AES-CMAC against
-  AES-GCM). Fixed by negotiating AES-GMAC signing (AGENTS.md Signing),
+  AES-GCM). Fixed by negotiating AES-GMAC signing (docs/reference.md Signing),
   which macOS 27.2 and Windows 11 both choose. Measured alternately
   against the build before, macOS signed, 1 GiB: write 159 and 156 MiB/s
   before, 233 and 268 after; read 165 and 161 before, 277 and 314 after.
@@ -195,7 +195,7 @@ Findings:
 ### Hard-link override
 
 A server running as root refuses files with more than one hard link
-([AGENTS.md](AGENTS.md), Hard links as root), which also shuts out
+([docs/reference.md](docs/reference.md), Hard links as root), which also shuts out
 hard-link backups and `git clone --local` inside a share. Add a switch
 that lets an administrator who trusts every local user who can write the
 share's volume open them anyway. Undecided: a per-share option in the
@@ -645,7 +645,7 @@ needs external libraries.
 * In `test/crypto-xcheck/` with its own `build.zig`, never
   linked into `zsmbd` or `zsmbt`, and kept out of releases. Its
   references are an exception to the one-external-library rule;
-  record it in [AGENTS.md](AGENTS.md) when built.
+  record it in [docs/reference.md](docs/reference.md) when built.
 * References: OpenSSL `libcrypto` (MD4 through the legacy provider),
   the RustCrypto crates (reading a vector file), and optionally Python
   `cryptography`; `smbclient` as an end-to-end oracle for NTLMv2 and

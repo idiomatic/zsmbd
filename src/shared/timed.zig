@@ -65,7 +65,7 @@ pub const Reader = struct {
 /// 2,048 bytes; Linux reports room only with at least a third of the
 /// buffer free). On Linux it can still block while all of TCP is short of
 /// memory (`tcp_mem`), which poll doesn't report: an accepted limit
-/// (AGENTS.md, Write watchdog), since a watchdog for every write would
+/// (docs/reference.md, Write watchdog), since a watchdog for every write would
 /// cost each small reply a task hand-off, and the host is in trouble
 /// already.
 pub const max_unwatched_write = 2048;

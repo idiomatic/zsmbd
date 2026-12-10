@@ -1,4 +1,4 @@
-//! Enforces AGENTS.md's layering: each component (a folder of src/) may
+//! Enforces ARCHITECTURE.md's module dependencies: each component (a folder of src/) may
 //! import only those its arrows reach. Run by `zig build test` from the
 //! build root; it reads src/ as text, so a backward import fails here even
 //! where the compiler would accept it.
@@ -105,7 +105,7 @@ test "each component imports only what the layering allows" {
         defer arena_state.deinit();
         const text = try src.readFileAlloc(io, e.path, arena_state.allocator(), .limited(4 * 1024 * 1024));
         if (try check(arena_state.allocator(), e.path, text)) |v| {
-            std.debug.print("layering: src/{s}:{d}: @import(\"{f}\") goes against AGENTS.md's dependency arrows\n", .{ v.file, v.line, std.zig.fmtString(v.import) });
+            std.debug.print("layering: src/{s}:{d}: @import(\"{f}\") goes against ARCHITECTURE.md's dependency arrows\n", .{ v.file, v.line, std.zig.fmtString(v.import) });
             bad += 1;
         }
     }
