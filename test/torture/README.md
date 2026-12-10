@@ -35,6 +35,10 @@ frames. The exit status is 1 on any failure, 2 on a usage error.
 
 ## Suites
 
+Each test names what it checks (`zsmbt --list` prints it, and a failure
+repeats it): an MS-SMB2 section, and, for zsmbd's own choices, the
+reference line, as `docs/reference.md, Section, Term`.
+
 | Suite | Covers |
 |---|---|
 | `negotiate` | Dialect choice, 3.1.1 required, the contexts (missing, repeated, no overlap), a repeated NEGOTIATE, the SMB1 upgrade |

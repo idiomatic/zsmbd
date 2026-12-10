@@ -25,7 +25,7 @@ pub const tests = [_]h.Test{
     .{ .name = "lock.close-releases", .spec = "MS-SMB2 3.3.5.10", .run = closeReleases },
     .{ .name = "lock.other-connection", .spec = "MS-SMB2 3.3.5.14.2", .run = otherConnection },
     .{ .name = "lock.logoff-releases", .spec = "MS-SMB2 3.3.5.6", .run = logoffReleases },
-    .{ .name = "lock.blocking-refused", .spec = "MS-SMB2 3.3.5.14.2", .run = blockingRefused },
+    .{ .name = "lock.blocking-refused", .spec = "MS-SMB2 3.3.5.14.2; docs/reference.md, Protocol, Locks", .run = blockingRefused },
     .{ .name = "lock.directory", .spec = "MS-SMB2 3.3.5.14", .run = directory },
     .{ .name = "lock.closed-handle", .spec = "MS-SMB2 3.3.5.14", .run = closedHandle },
 };

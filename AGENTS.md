@@ -20,6 +20,7 @@ An SMB 3.1.1 file server daemon, with an admin web console, built on libsmbd, an
 * **Code blocks:** Markdown code blocks are at most 60 columns wide (a Claude desktop app bug).
 * **Docs:** keep [docs/reference.md](docs/reference.md), [README.md](README.md), [ARCHITECTURE.md](ARCHITECTURE.md), [CHANGELOG.md](CHANGELOG.md), [DEVELOPMENT.md](DEVELOPMENT.md), and [SECURITY.md](SECURITY.md) current with each change, and this file's map when a part moves.
 * **Local files:** local config files, logs, and test shares go in `var/` (git-ignored).
+* **Citations:** a test of zsmbd's own choices names the reference line it checks, as `docs/reference.md, Section, Term`, beside any MS-SMB2 section.
 * **Specifications:** copied to [docs/specifications/](docs/specifications/) and indexed in its [README.md](docs/specifications/README.md), as are the code's own data files, which stay beside their code.
 
 ## Agent hazards

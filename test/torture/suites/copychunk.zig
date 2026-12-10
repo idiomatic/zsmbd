@@ -20,7 +20,7 @@ pub const tests = [_]h.Test{
     .{ .name = "copychunk.closed-source", .spec = "MS-SMB2 3.3.5.15.6", .run = closedSource },
     .{ .name = "copychunk.other-session", .spec = "MS-SMB2 3.3.5.15.6", .run = otherSession },
     .{ .name = "copychunk.across-shares", .spec = "MS-SMB2 3.3.5.15.6", .run = acrossShares },
-    .{ .name = "copychunk.limits", .spec = "MS-SMB2 3.3.5.15.6.2", .run = limits },
+    .{ .name = "copychunk.limits", .spec = "MS-SMB2 3.3.5.15.6.2; docs/reference.md, Resource limits, Requests", .run = limits },
     .{ .name = "copychunk.short-output", .spec = "MS-SMB2 3.3.5.15.6", .run = shortOutput },
 };
 

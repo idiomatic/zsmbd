@@ -15,7 +15,7 @@ pub const tests = [_]h.Test{
     .{ .name = "session.logoff", .spec = "MS-SMB2 3.3.5.6", .run = logoff },
     .{ .name = "session.no-session", .spec = "MS-SMB2 3.3.5.2.9", .run = noSession },
     .{ .name = "session.foreign-session-id", .spec = "MS-SMB2 3.3.5.2.9", .run = foreignSessionId },
-    .{ .name = "session.unsigned-request", .spec = "MS-SMB2 3.3.5.2.4", .run = unsignedRequest },
+    .{ .name = "session.unsigned-request", .spec = "MS-SMB2 3.3.5.2.4; docs/reference.md, Protocol, Dialect", .run = unsignedRequest },
     .{ .name = "session.bad-signature", .spec = "MS-SMB2 3.3.5.2.4", .run = badSignature },
     .{ .name = "session.gmac-signing", .spec = "MS-SMB2 3.1.4.1, 3.3.5.4", .run = gmacSigning },
 };
