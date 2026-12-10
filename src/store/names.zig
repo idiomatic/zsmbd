@@ -36,12 +36,6 @@ pub fn hasBadChar(s: []const u8, bad: []const u8) bool {
     return false;
 }
 
-/// The plain-text files trim spaces around fields and names, so a name
-/// with them would read back as a different one.
-fn spaceAtEdge(s: []const u8) bool {
-    return s.len > 0 and (s[0] == ' ' or s[s.len - 1] == ' ');
-}
-
 /// Whether `s` holds a control character, which nothing the store keeps
 /// may (setting values included): it would reach a terminal or split a line.
 pub fn hasControl(s: []const u8) bool {
@@ -110,9 +104,8 @@ pub fn userName(name: []const u8) Error!void {
 pub fn shareName(name: []const u8) Error!void {
     if (name.len == 0 or name.len > max_share_name or hasBadChar(name, "\\/:*?\"<>|") or !std.unicode.utf8ValidateSlice(name))
         return error.InvalidShareName;
-    if (spaceAtEdge(name)) return error.InvalidShareName;
-    // `[global]` holds a configuration file's settings.
-    if (sameShare(name, "IPC$") or sameShare(name, "global")) return error.ReservedShareName;
+    // The pipe share every client connects to.
+    if (sameShare(name, "IPC$")) return error.ReservedShareName;
 }
 
 /// Whether share names `a` and `b` name one share: equal under Unicode
@@ -126,21 +119,20 @@ pub fn comment(text: []const u8) Error!void {
     if (text.len > max_comment or hasBadChar(text, "") or !std.unicode.utf8ValidateSlice(text)) return error.InvalidComment;
 }
 
-/// An absolute path without control characters or a space at its end;
-/// it need not exist.
+/// An absolute path without control characters; it need not exist.
 pub fn sharePath(path: []const u8) Error!void {
     if (path.len == 0 or path[0] != '/') return error.PathNotAbsolute;
-    if (hasBadChar(path, "") or spaceAtEdge(path)) return error.InvalidPath;
+    if (hasBadChar(path, "")) return error.InvalidPath;
 }
 
 /// What each rule says, for messages.
 pub fn describe(e: Error) []const u8 {
     return switch (e) {
         error.InvalidUserName => "user names are 1-64 characters, and may not contain \\ / @ \" or control characters",
-        error.InvalidShareName => "share names are 1-80 characters, may not contain \\ / : * ? \" < > | or control characters, or start or end with a space",
-        error.ReservedShareName => "IPC$ and global are reserved",
+        error.InvalidShareName => "share names are 1-80 characters, may not contain \\ / : * ? \" < > | or control characters",
+        error.ReservedShareName => "IPC$ is reserved",
         error.PathNotAbsolute => "the share path must be absolute",
-        error.InvalidPath => "the share path may not contain control characters or end with a space",
+        error.InvalidPath => "the share path may not contain control characters",
         error.InvalidComment => "share comments are at most 256 characters, without control characters",
     };
 }
@@ -153,7 +145,9 @@ test "names" {
     try userName(" hal:9000 ");
     try shareName("Public Files");
     try t.expectError(error.InvalidShareName, shareName("a\x1bb"));
-    try t.expectError(error.ReservedShareName, shareName("Global"));
+    try shareName("Global");
+    try shareName(" docs ");
+    try sharePath("/srv/docs ");
     try comment("Team # files");
     try t.expectError(error.InvalidComment, comment("a\tb"));
     try sharePath("/srv/no/such/dir");

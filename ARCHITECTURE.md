@@ -323,13 +323,12 @@ checked, for the CLI and web API alike; both report with `auth.describe`.
   Absent or empty means default. `serverSettings` checks all four for
   `Server.setConfig`: a bad one is logged, so `serve` won't start and a
   reload keeps the old settings.
-- **Names** ([store/names.zig](src/store/names.zig)). Users: 1–64 bytes
-  of UTF-8 without `\ / : @ "` or controls, not starting with `#` or `;`.
-  Shares: 1–80 bytes without Windows-illegal characters; `IPC$` and
-  `global` reserved; folding-equal names are one (`names.sameShare`,
-  [fold.zig](src/shared/fold.zig)). No leading or trailing space, since
-  the files trim them.
-- **Share paths:** absolute, no trailing space, an existing directory
+- **Names** ([store/names.zig](src/store/names.zig)), as
+  [docs/reference.md](docs/reference.md) Store gives them; the config
+  file quotes a field with spaces, so a name may start or end with one.
+  Folding-equal share names are one (`names.sameShare`,
+  [fold.zig](src/shared/fold.zig)).
+- **Share paths:** absolute, an existing directory
   when added; TREE_CONNECT checks again (section 7.5).
 - **Login timing.** An unknown user is checked against a stand-in hash,
   so timing hides which names exist. Pacing: `Server.logonWait` takes the

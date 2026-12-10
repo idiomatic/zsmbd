@@ -223,12 +223,7 @@ test "validation" {
     try validateShareName("Public Files");
     try std.testing.expectError(error.ReservedShareName, validateShareName("ipc$"));
     try std.testing.expectError(error.InvalidShareName, validateShareName("a/b"));
-    // Names the config file would read back differently.
-    try std.testing.expectError(error.ReservedShareName, validateShareName("Global"));
-    try std.testing.expectError(error.InvalidShareName, validateShareName(" docs"));
-    try std.testing.expectError(error.InvalidShareName, validateShareName("docs "));
     try validateUserName("hal#9000");
-    try std.testing.expectError(error.InvalidPath, validateSharePath(std.testing.allocator, "/tmp "));
     // Booleans are written yes or no, whatever spelling was given.
     try std.testing.expectEqualStrings("yes", try normalizeSetting("encrypt", "YES"));
     try std.testing.expectEqualStrings("yes", try normalizeSetting("encrypt", "true"));

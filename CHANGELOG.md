@@ -22,6 +22,7 @@ the version lives in [build.zig.zon](build.zig.zon), and each release is tagged 
 ### Removed
 - The hint for 0.3's `serve --user LOGIN:PASSWORD`: a NAME with a colon is now looked up like any other, and isn't found.
 - 0.4's users-file rules for user names: a name may now hold `:`, start with `#` or `;`, or start or end with a space.
+- 0.4's rules for shares: `global` is no longer reserved, and a share name or path may start or end with a space.
 
 ### Fixed
 - Reading a file that holds NT hashes no longer leaves unwiped copies behind: it is read into one buffer of its size, not one that grew.

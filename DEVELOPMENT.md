@@ -100,10 +100,6 @@ does today):
 * **D12, archives:** a release archive carries [README.md](README.md)
   but not what its links reach ([docs/reference.md](docs/reference.md),
   [SECURITY.md](SECURITY.md), [examples/zsmbd.conf](examples/zsmbd.conf)).
-* **D13, 0.4's share-name rules:** `global` is reserved because INI's
-  `[global]` held settings, and share names can't start or end with a
-  space because the old files trimmed fields; the config file has
-  neither problem now.
 * **D14, rules stated twice:** [README.md](README.md) restates
   reference rules for users (exit codes, setting defaults, file syntax,
   tightening, pacing, hard links, stopping);

@@ -1016,7 +1016,7 @@ test "errors name their line" {
         .{ "share data /srv comment=a comment=b\n", "c:1: `comment=`: repeats" },
         .{ "share data /srv readonly\n", "c:1: `readonly`: unknown share option" },
         .{ "share data srv\n", "c:1: the share path must be absolute" },
-        .{ "share IPC$ /srv\n", "c:1: IPC$ and global are reserved" },
+        .{ "share IPC$ /srv\n", "c:1: IPC$ is reserved" },
         .{ "share data /srv comment=\"a\tb\"\n", "c:1: `comment=`: share comments are" },
         .{ "share \u{212A}ey /srv\nshare key /srv\n", "c:2: share key appears twice" },
         .{ "share a /b ro guest comment=x y\n", "c:1: too many fields" },
@@ -1063,7 +1063,7 @@ test "an entry the file can't hold is refused, and nothing changes" {
     const c = try Conf.open(testing.allocator, testing.io, try tmpPath(&tmp, &buf, "zsmbd.conf"), null);
     defer c.close();
     try c.putShare(.{ .name = "docs", .path = "/srv" });
-    try testing.expectError(error.Store, c.putShare(.{ .name = "global", .path = "/tmp" }));
+    try testing.expectError(error.Store, c.putShare(.{ .name = "ipc$", .path = "/tmp" }));
     try testing.expectError(error.Store, c.putShare(.{ .name = "bad", .path = "/a\nb" }));
     try testing.expectError(error.Store, c.setSettings(&.{ .{ .key = "workgroup", .value = "AWAY" }, .{ .key = "bad key", .value = "x" } }));
     const shares = try c.listShares(testing.allocator);
