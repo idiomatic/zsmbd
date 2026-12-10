@@ -187,12 +187,8 @@ is accepted as two `Limit:` lines, as a cache would miss hand edits.
 The round before, of `831ddef`, left R8, R9, and R13 as `Limit:` lines
 and fixed the rest. Still open, all minor:
 
-* **Code:** `textfile.trim` is dead, and `tf.wipeFree` and
-  `textconf.freeSecret` duplicate each other; `Db.from_stdin` repeats
-  the `Location` tag; an in-memory store's messages say `settings:N:`;
-  `auth.putUser` looks up and writes under two lock holds; the CLI's
-  `tell` takes a verb string, an empty name meaning `settings`;
-  `runas.NameError` has one member; activity rows' growth and removal
+* **Code:** `auth.putUser` looks up and writes under two lock holds;
+  activity rows' growth and removal
   re-implement `secret.zig` ([server.zig](src/smb/server.zig),
   `Watch.append`, `freeRows`); attribute changes by path skip the
   hard-link check; a share change can match more shares than its own

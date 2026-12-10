@@ -530,10 +530,6 @@ pub fn wipeFree(gpa: Allocator, b: []u8) void {
     gpa.free(b);
 }
 
-pub fn trim(s: []const u8) []const u8 {
-    return std.mem.trim(u8, s, " \t\r");
-}
-
 // ---------------------------------------------------------------- test helpers
 
 const testing = std.testing;

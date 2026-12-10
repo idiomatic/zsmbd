@@ -57,6 +57,18 @@ pub const List = enum { users, shares, activity, sources };
 /// Longest `list` reply accepted, lines included.
 pub const max_list = 1024 * 1024;
 
+/// `req` as its request line, without the newline, in `buf`: what
+/// `parse` reads back. A NAME too long for a line doesn't fit.
+pub fn requestLine(buf: []u8, req: Request) error{NoSpaceLeft}![]const u8 {
+    return switch (req) {
+        .share => |n| std.fmt.bufPrint(buf, "share {s}", .{n}),
+        .user => |n| std.fmt.bufPrint(buf, "user {s}", .{n}),
+        .settings => std.fmt.bufPrint(buf, "settings", .{}),
+        .kick => |id| std.fmt.bufPrint(buf, "kick {d}", .{id}),
+        .list => |what| std.fmt.bufPrint(buf, "list {t}", .{what}),
+    };
+}
+
 /// One request line, without its newline; null when it isn't a command.
 pub fn parse(line: []const u8) ?Request {
     const l = std.mem.trimEnd(u8, line, "\r");
@@ -665,7 +677,15 @@ fn isCancel(cause: ?anyerror) bool {
 /// Sends `line` to the server at `path` and waits (briefly) for its reply.
 /// Text in the result lives in `buf`, which should hold `reply_max` bytes.
 /// Only a cancel of the calling task is an error.
-pub fn notify(io: Io, path: []const u8, line: []const u8, buf: []u8) error{Canceled}!Result {
+pub fn notify(io: Io, path: []const u8, req: Request, buf: []u8) error{Canceled}!Result {
+    var lb: [max_line]u8 = undefined;
+    const line = requestLine(&lb, req) catch return .{ .failed = "the request is too long" };
+    return notifyLine(io, path, line, buf);
+}
+
+/// `notify` with a request line as written (tests send ones no `Request`
+/// makes).
+fn notifyLine(io: Io, path: []const u8, line: []const u8, buf: []u8) error{Canceled}!Result {
     const stream = switch (try dial(io, path)) {
         .stream => |s| s,
         .no_server => return .no_server,
@@ -1032,7 +1052,7 @@ test "a client reaches a listening server; stale sockets are replaced" {
 
     var nb: [reply_max]u8 = undefined;
     // Nobody listening.
-    try testing.expect((try notify(testing.io, path, "settings", &nb)) == .no_server);
+    try testing.expect((try notifyLine(testing.io, path, "settings", &nb)) == .no_server);
 
     var c: Count = .{};
     const l = try Listener.start(testing.allocator, testing.io, path, c.hooks(), null);
@@ -1040,12 +1060,12 @@ test "a client reaches a listening server; stale sockets are replaced" {
     const st = try tmp.dir.statFile(testing.io, "c.sock", .{});
     try testing.expectEqual(@as(std.posix.mode_t, 0o600), st.permissions.toMode() & 0o777);
 
-    try testing.expectEqual(@as(usize, 2), (try notify(testing.io, path, "share docs", &nb)).done);
+    try testing.expectEqual(@as(usize, 2), (try notifyLine(testing.io, path, "share docs", &nb)).done);
     try testing.expectEqualStrings("docs", c.last[0..c.last_len]);
-    try testing.expectEqual(@as(usize, 1), (try notify(testing.io, path, "user art", &nb)).done);
-    try testing.expectEqual(@as(usize, 3), (try notify(testing.io, path, "settings", &nb)).done);
-    try testing.expect((try notify(testing.io, path, "reboot", &nb)) == .refused);
-    try testing.expectEqual(@as(usize, 1), (try notify(testing.io, path, "kick 7", &nb)).done);
+    try testing.expectEqual(@as(usize, 1), (try notifyLine(testing.io, path, "user art", &nb)).done);
+    try testing.expectEqual(@as(usize, 3), (try notifyLine(testing.io, path, "settings", &nb)).done);
+    try testing.expect((try notifyLine(testing.io, path, "reboot", &nb)) == .refused);
+    try testing.expectEqual(@as(usize, 1), (try notifyLine(testing.io, path, "kick 7", &nb)).done);
     const users = (try fetchList(testing.io, testing.allocator, path, .users, &nb)).lines;
     defer testing.allocator.free(users);
     try testing.expectEqualStrings("hal\tpassword\nart\tno password\n", users);
@@ -1093,7 +1113,7 @@ test "a socket made for another user is theirs, made where they can't redirect i
     try testing.expectEqual(@as(std.posix.mode_t, 0o600), st.mode);
     // Served at its name, and nothing left beside it.
     var nb: [reply_max]u8 = undefined;
-    try testing.expectEqual(@as(usize, 3), (try notify(testing.io, path, "settings", &nb)).done);
+    try testing.expectEqual(@as(usize, 3), (try notifyLine(testing.io, path, "settings", &nb)).done);
     var listed = try tmp.dir.openDir(testing.io, ".", .{ .iterate = true });
     defer listed.close(testing.io);
     var it = listed.iterate();
@@ -1114,7 +1134,7 @@ test "a change serve can't apply is reported, not counted as applied" {
     var nb: [reply_max]u8 = undefined;
     // Why, from the store, escaped: it names a file, which may hold anything.
     const why = "it can't read its config file: cannot read /var/lib/\\x1b[2Jzsmbd/zsmbd.conf: AccessDenied";
-    const r = try notify(testing.io, path, "user hal", &nb);
+    const r = try notifyLine(testing.io, path, "user hal", &nb);
     try testing.expectEqualStrings(why, r.refused);
     // A list it can't make is an answer too, not a failure to ask.
     try testing.expectEqualStrings(why, (try fetchList(testing.io, testing.allocator, path, .users, &nb)).refused);
@@ -1135,7 +1155,7 @@ test "a reply's text is shown escaped, and list lines with control characters ar
     var server = try (try net.UnixAddress.init(path)).listen(testing.io, .{});
     defer server.deinit(testing.io);
     var nb: [reply_max]u8 = undefined;
-    var told = try testing.io.concurrent(notify, .{ testing.io, path, "settings", &nb });
+    var told = try testing.io.concurrent(notify, .{ testing.io, path, Request.settings, &nb });
     const held = try server.accept(testing.io);
     defer held.close(testing.io);
     var wbuf: [64]u8 = undefined;
@@ -1169,7 +1189,7 @@ test "a socket made for another user binds at the longest path allowed" {
     const l = try Listener.start(testing.allocator, testing.io, path, c.hooks(), owner);
     defer l.stop();
     var nb: [reply_max]u8 = undefined;
-    try testing.expectEqual(@as(usize, 3), (try notify(testing.io, path, "settings", &nb)).done);
+    try testing.expectEqual(@as(usize, 3), (try notifyLine(testing.io, path, "settings", &nb)).done);
 }
 
 test "a silent client times out, and the server goes on serving" {
@@ -1192,7 +1212,7 @@ test "a silent client times out, and the server goes on serving" {
     try testing.expectEqualStrings("err bad request\n", got);
 
     var nb: [reply_max]u8 = undefined;
-    try testing.expectEqual(@as(usize, 3), (try notify(testing.io, path, "settings", &nb)).done);
+    try testing.expectEqual(@as(usize, 3), (try notifyLine(testing.io, path, "settings", &nb)).done);
     try testing.expectEqual(@as(usize, 1), c.reloads);
 }
 
@@ -1219,7 +1239,7 @@ test "a client that stops reading a long reply is cut off at the timeout" {
     const start: Io.Clock.Timestamp = .now(testing.io, .awake);
     var nb: [reply_max]u8 = undefined;
     while (start.untilNow(testing.io).raw.toSeconds() < 8) {
-        switch (try notify(testing.io, path, "settings", &nb)) {
+        switch (try notifyLine(testing.io, path, "settings", &nb)) {
             .done => |n| {
                 try testing.expectEqual(@as(usize, 3), n);
                 return;
@@ -1241,7 +1261,7 @@ test "a client gives up on a server that never answers" {
     defer server.deinit(testing.io);
 
     var nb: [reply_max]u8 = undefined;
-    var told = try testing.io.concurrent(notify, .{ testing.io, path, "settings", &nb });
+    var told = try testing.io.concurrent(notify, .{ testing.io, path, Request.settings, &nb });
     const held = try server.accept(testing.io);
     defer held.close(testing.io);
     try testing.expectEqualStrings("no reply (timed out?)", (try told.await(testing.io)).failed);
@@ -1264,7 +1284,7 @@ test "a canceled client stops at once rather than report a failure" {
     defer server.deinit(testing.io);
 
     var nb: [reply_max]u8 = undefined;
-    var told = try testing.io.concurrent(notify, .{ testing.io, path, "settings", &nb });
+    var told = try testing.io.concurrent(notify, .{ testing.io, path, Request.settings, &nb });
     const held = try server.accept(testing.io);
     defer held.close(testing.io);
     try testing.expectError(error.Canceled, told.cancel(testing.io));
@@ -1389,4 +1409,12 @@ test "fuzz: control requests and replies" {
             };
         }
     }.one, &.{ "share docs", "share Team files", "user hal\r", "settings", "list users", "list sources", "kick 12", "ok 12\n", "err nope", "list 3\n", "docs\t/srv\tread-only\t# Team", "hal\tno password", "/etc/zsmbd.conf", "stdin" });
+}
+
+test "a request line reads back as the request" {
+    var buf: [max_line]u8 = undefined;
+    for ([_]Request{ .{ .share = "Team Docs" }, .{ .user = "hal" }, .settings, .{ .kick = 42 }, .{ .list = .sources } }) |req| {
+        const back = parse(try requestLine(&buf, req)).?;
+        try testing.expectEqualDeep(req, back);
+    }
 }

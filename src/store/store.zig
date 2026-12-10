@@ -36,8 +36,8 @@ pub const parseBool = names.parseBool;
 pub const Db = struct {
     gpa: Allocator,
     conf: *textconf.Conf,
-    /// Whether the in-memory records came from stdin (`--config -`).
-    from_stdin: bool = false,
+    /// Where the store is, as `openAt` was told.
+    where: std.meta.Tag(Location) = .memory,
     ephemeral: ephemeral.Ephemeral = .{},
     /// The last problem's message (guarded by `mutex`); on the heap, so the
     /// file's pointer to it survives the Db's moves.
@@ -63,7 +63,7 @@ pub const Db = struct {
             .file => |p| try textconf.Conf.open(gpa, io, p, last),
             .stdin => |text| try textconf.Conf.fromText(gpa, "stdin", text, last),
         };
-        return .{ .gpa = gpa, .conf = conf, .from_stdin = loc == .stdin, .io = io, .last_problem = last };
+        return .{ .gpa = gpa, .conf = conf, .where = loc, .io = io, .last_problem = last };
     }
 
     /// Everything in memory (tests, and `serve` given no file).
@@ -94,8 +94,11 @@ pub const Db = struct {
     pub fn source(db: *Db, gpa: Allocator) Error!Source {
         db.mutex.lockUncancelable(db.io);
         defer db.mutex.unlock(db.io);
-        const f = if (db.conf.file) |*f| f else return if (db.from_stdin) .stdin else .memory;
-        return .{ .file = try f.canonical(gpa) };
+        return switch (db.where) {
+            .memory => .memory,
+            .stdin => .stdin,
+            .file => .{ .file = try db.conf.file.?.canonical(gpa) },
+        };
     }
 
     // ------------------------------------------------------------ ephemeral shares

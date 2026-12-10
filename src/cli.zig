@@ -120,7 +120,7 @@ fn setCmd(c: *Cli) !void {
     };
     try reaches(c);
     try c.db.setSetting(key, value);
-    tell(c, "settings", "");
+    tell(c, .settings);
 }
 
 /// Every setting as a config-file line, its value in effect (a default
@@ -229,13 +229,13 @@ fn userCmd(c: *Cli) !void {
         try reaches(c);
         try auth.addUser(c.db, name);
         noteAdded("user", name);
-        return tell(c, "user", name);
+        return tell(c, .{ .user = name });
     }) {
         .del => {
             if (existing == null) return error.NotFound;
             try reaches(c);
             try auth.deleteUser(c.db, name);
-            return tell(c, "user", name);
+            return tell(c, .{ .user = name });
         },
         .passwd => blk: {
             if (existing == null) try auth.validateUserName(name);
@@ -253,7 +253,7 @@ fn userCmd(c: *Cli) !void {
     if (added) noteAdded("user", name);
     // Every change, a new password included: `serve` drops the user's
     // connections that the change shuts out.
-    tell(c, "user", name);
+    tell(c, .{ .user = name });
 }
 
 /// Says a name that may have been mistyped added a user or share.
@@ -338,7 +338,7 @@ fn shareCmd(c: *Cli) !void {
         }
         try reaches(c);
         if (!try c.db.deleteShare(name)) return error.NotFound;
-        return tell(c, "share", name);
+        return tell(c, .{ .share = name });
     }
     // PATH comes first, and is the one field starting with `/`.
     const path: ?[]const u8 = if (rest.len > 0 and std.mem.startsWith(u8, rest[0], "/")) rest[0] else null;
@@ -380,7 +380,7 @@ fn shareCmd(c: *Cli) !void {
     try reaches(c);
     try c.db.putShare(share);
     if (existing == null) noteAdded("share", name);
-    tell(c, "share", name);
+    tell(c, .{ .share = name });
 }
 
 /// Why a share command's option word `bad` was refused, `rest` being the
@@ -560,19 +560,25 @@ fn reaches(c: *Cli) !void {
 /// Tells a running `serve` on this store (through its control socket) about
 /// the change just written, so it can drop connections whose access the
 /// change tightens. Silent when no server is running.
-fn tell(c: *Cli, verb: []const u8, name: []const u8) void {
+fn tell(c: *Cli, req: control.Request) void {
     const path = c.control orelse return;
-    var line: [control.max_line]u8 = undefined;
-    const text = if (name.len == 0) verb else std.fmt.bufPrint(&line, "{s} {s}", .{ verb, name }) catch return;
     var reply: [control.reply_max]u8 = undefined;
-    switch (control.notify(c.io, path, text, &reply) catch return) {
-        // `settings` has no name: the subject is the verb.
-        .done => |n| if (n > 0) std.debug.print("zsmbd: {s}: {d} connection{s} dropped; each reconnects under the new rules\n", .{ if (name.len == 0) verb else name, n, if (n == 1) "" else "s" }),
+    switch (control.notify(c.io, path, req, &reply) catch return) {
+        .done => |n| if (n > 0) std.debug.print("zsmbd: {s}: {d} connection{s} dropped; each reconnects under the new rules\n", .{ subject(req), n, if (n == 1) "" else "s" }),
         .no_server => {},
         .refused => |why| std.debug.print("zsmbd: warning: the change is saved, but the running server didn't apply it: {s}\n", .{why}),
         .denied => std.debug.print("zsmbd: warning: a running server was not told (permission denied on {s}); the change reaches clients on their next connection\n", .{path}),
         .failed => |why| std.debug.print("zsmbd: warning: a running server was not told: {s}\n", .{why}),
     }
+}
+
+/// What a change told to `serve` was about, for its message.
+fn subject(req: control.Request) []const u8 {
+    return switch (req) {
+        .share, .user => |n| n,
+        .settings => "settings",
+        .kick, .list => unreachable,
+    };
 }
 
 /// `web [ADDR:]PORT`: runs the admin web console in this process until

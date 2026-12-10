@@ -460,19 +460,18 @@ pub const Admin = struct {
     /// `settings`): how many connections it dropped, or why it didn't
     /// apply the change (in `arena`). No warning when no `serve` answers,
     /// which then sees the change at its next connection.
-    fn tell(a: *Admin, arena: Allocator, comptime fmt: []const u8, args: anytype) (error{Canceled} || Allocator.Error)!Told {
+    fn tell(a: *Admin, arena: Allocator, req: control.Request) (error{Canceled} || Allocator.Error)!Told {
         const path = a.control orelse return .{};
-        var line: [control.max_line]u8 = undefined;
-        const text = std.fmt.bufPrint(&line, fmt, args) catch return .{};
         var buf: [control.reply_max]u8 = undefined;
-        const warning = switch (try control.notify(a.io, path, text, &buf)) {
+        const warning = switch (try control.notify(a.io, path, req, &buf)) {
             .done => |n| return .{ .disconnected = n },
             .no_server => return .{},
             .refused => |why| try std.fmt.allocPrint(arena, "The change is saved, but the running serve didn't apply it: {s}", .{why}),
             .denied => "The change is saved, but the running serve wasn't told (permission denied on its control socket); it reaches clients on their next connection.",
             .failed => |why| try std.fmt.allocPrint(arena, "The change is saved, but the running serve wasn't told ({s}); it reaches clients on their next connection.", .{why}),
         };
-        std.log.warn("`{s}`: {s}", .{ text, warning });
+        var line: [control.max_line]u8 = undefined;
+        std.log.warn("`{s}`: {s}", .{ control.requestLine(&line, req) catch "", warning });
         return .{ .warning = warning };
     }
 
@@ -633,9 +632,8 @@ pub const Admin = struct {
         const in = std.json.parseFromSliceLeaky(In, arena, body, .{ .ignore_unknown_fields = true }) catch
             return respondError(req, .bad_request, "expected {\"id\"}");
         const path = a.control orelse return respondError(req, .service_unavailable, "serve isn't running");
-        var line: [control.max_line]u8 = undefined;
         var buf: [control.reply_max]u8 = undefined;
-        return switch (try control.notify(a.io, path, try std.fmt.bufPrint(&line, "kick {d}", .{in.id}), &buf)) {
+        return switch (try control.notify(a.io, path, .{ .kick = in.id }, &buf)) {
             .done => respondJson(req, arena, .{ .ok = true }),
             .refused => respondError(req, .not_found, "no such connection"),
             // Nothing to kick: 503. One that runs but can't be asked: 502,
@@ -667,7 +665,7 @@ pub const Admin = struct {
             return a.respondStoreError(req, e);
         // Tightening revokes access clients already have, so they reconnect
         // under the new rules; relaxing changes apply to new connections.
-        return respondTold(req, arena, try a.tell(arena, "share {s}", .{in.name}));
+        return respondTold(req, arena, try a.tell(arena, .{ .share = in.name }));
     }
 
     fn deleteShare(a: *Admin, req: *http.Server.Request, arena: Allocator, query: []const u8) !void {
@@ -675,7 +673,7 @@ pub const Admin = struct {
         if (!try a.shareChangeable(req, arena, name)) return;
         if (!try a.reaches(req, arena)) return;
         if (!(a.db.deleteShare(name) catch |e| return a.respondStoreError(req, e))) return respondError(req, .not_found, "no such share");
-        return respondTold(req, arena, try a.tell(arena, "share {s}", .{name}));
+        return respondTold(req, arena, try a.tell(arena, .{ .share = name }));
     }
 
     fn listUsers(a: *Admin, req: *http.Server.Request, arena: Allocator) !void {
@@ -710,7 +708,7 @@ pub const Admin = struct {
             a.db.putUser(if (existing) |u| u.name else in.name, change) catch |e| return a.respondStoreError(req, e);
         // A new or cleared password ends the user's SMB sessions: a new
         // one, because whoever knew the old one may be among them.
-        return respondTold(req, arena, if (change == .keep) .{} else try a.tell(arena, "user {s}", .{in.name}));
+        return respondTold(req, arena, if (change == .keep) .{} else try a.tell(arena, .{ .user = in.name }));
     }
 
     fn deleteUser(a: *Admin, req: *http.Server.Request, arena: Allocator, query: []const u8) !void {
@@ -720,7 +718,7 @@ pub const Admin = struct {
             error.NotFound => return respondError(req, .not_found, "no such user"),
             else => return a.respondStoreError(req, e),
         };
-        return respondTold(req, arena, try a.tell(arena, "user {s}", .{name}));
+        return respondTold(req, arena, try a.tell(arena, .{ .user = name }));
     }
 
     fn getSettings(a: *Admin, req: *http.Server.Request, arena: Allocator) !void {
@@ -753,7 +751,7 @@ pub const Admin = struct {
         }
         if (!try a.reaches(req, arena)) return;
         a.db.setSettings(values.items) catch |e| return a.respondStoreError(req, e);
-        return respondTold(req, arena, try a.tell(arena, "settings", .{}));
+        return respondTold(req, arena, try a.tell(arena, .settings));
     }
 };
 

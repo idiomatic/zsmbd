@@ -16,16 +16,6 @@ pub const Account = struct {
     gid: gid_t,
 };
 
-pub const NameError = error{
-    /// An empty NAME.
-    Empty,
-};
-
-/// Checks the form of NAME before any lookup.
-pub fn checkName(name: []const u8) NameError!void {
-    if (name.len == 0) return error.Empty;
-}
-
 /// The account named `name`, from the system's user database; null when
 /// there is none.
 pub fn lookup(name: [:0]const u8) ?Account {
@@ -73,12 +63,6 @@ pub fn verify(a: Account) error{NotDropped}!void {
     if (std.c.getuid() != a.uid or std.c.geteuid() != a.uid) return error.NotDropped;
     if (std.c.getgid() != a.gid or std.c.getegid() != a.gid) return error.NotDropped;
     if (a.uid != 0 and std.c.setuid(0) == 0) return error.NotDropped;
-}
-
-test "NAME is a user name" {
-    try checkName("nobody");
-    try checkName("hal9000");
-    try std.testing.expectError(error.Empty, checkName(""));
 }
 
 test "only root becomes another user; naming oneself is a no-op" {

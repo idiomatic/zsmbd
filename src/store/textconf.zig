@@ -197,6 +197,9 @@ pub const Conf = struct {
     parsed: Parsed = .{},
     /// Where problems are reported (the store's).
     report: ?*Problem = null,
+    /// What messages call an in-memory store's text: `memory`, or the
+    /// source `fromText` was given (`stdin`).
+    source: []const u8 = "memory",
 
     pub fn open(gpa: Allocator, io: Io, path: []const u8, report: ?*Problem) Error!*Conf {
         const c = try gpa.create(Conf);
@@ -224,6 +227,7 @@ pub const Conf = struct {
     pub fn fromText(gpa: Allocator, source: []const u8, text: []const u8, report: ?*Problem) Error!*Conf {
         const c = try memory(gpa, report);
         errdefer c.close();
+        c.source = source;
         c.parsed = try parse(gpa, report, source, text);
         return c;
     }
@@ -267,7 +271,7 @@ pub const Conf = struct {
     /// back, so nothing is written that wouldn't load), and installs it.
     /// On failure nothing changes, in the file or in memory.
     fn commit(c: *Conf, next: *Parsed) Error!void {
-        const name = if (c.file) |f| f.path else "settings";
+        const name = if (c.file) |f| f.path else c.source;
         const text = try render(c.gpa, c.text, next);
         errdefer freeSecret(c.gpa, text);
         var back = try parse(c.gpa, c.report, name, text);
@@ -395,10 +399,7 @@ pub const Conf = struct {
     }
 };
 
-fn freeSecret(gpa: Allocator, b: []u8) void {
-    std.crypto.secureZero(u8, b);
-    gpa.free(b);
-}
+const freeSecret = tf.wipeFree;
 
 // ---------------------------------------------------------------- fields
 
