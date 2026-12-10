@@ -1,7 +1,6 @@
 # Changelog
 
-All notable changes to zsmbd. Versions follow [Semantic Versioning](https://semver.org/);
-the version lives in [build.zig.zon](build.zig.zon), and each release is tagged `vX.Y.Z`.
+All notable changes to zsmbd are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/); the version lives in [build.zig.zon](build.zig.zon), and each release is tagged `vX.Y.Z`.
 
 ## Unreleased
 
