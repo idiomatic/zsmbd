@@ -26,6 +26,8 @@ All notable changes to zsmbd are documented here. The format follows [Keep a Cha
 - 0.4's rules for shares: `global` is no longer reserved, and a share name or path may start or end with a space.
 
 ### Fixed
+- Names, paths, comments, and setting values refuse C1 control characters (U+0080 to U+009F), and messages about the config file escape the text it supplies, so a file another user can write can't send escape sequences to root's terminal.
+- A config file's setting values are checked as it loads, as `set` checks them, so `set encrypt maybe` in a hand-edited file is a `file:line` error rather than a `serve` that won't start.
 - Under `serve --run-as NAME`, a file with another hard link is refused where its directory is writable by anyone but root and NAME, so a local user can no longer link in a file of NAME's from elsewhere on the volume for clients to read or overwrite; NAME's own links are still served.
 - Loading and editing a large config file no longer takes time in proportion to its square (minutes for tens of thousands of lines, during which `serve`'s sign-ins waited): records are found through hash maps, and comment lines indexed once.
 - Reading a file that holds NT hashes no longer leaves unwiped copies behind: it is read into one buffer of its size, not one that grew.

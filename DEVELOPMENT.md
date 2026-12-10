@@ -210,7 +210,7 @@ is marked Reproduced or Read (from code). None is High.
 
 **Low**
 
-* **R21, C1 controls unescaped** (Reproduced): `names.hasBadChar`
+* **R21, C1 controls unescaped** (Reproduced; fixed): `names.hasBadChar`
   refuses C0 and DEL only, so a name holding U+009B (CSI) reaches root's
   terminal through `noteAdded` and the listings, and parse errors echo
   file text (`unknown setting`, `appears twice`) unescaped, invalid
@@ -352,9 +352,7 @@ From the 2026-12-10 documentation audit of `23f3dfd` (covering
 docs and code disagree over intent (the reference states what the code
 does today):
 
-* **D6, setting values:** a hand-edited setting is checked only for
-  control characters at load, so `set encrypt maybe` lists as written
-  and `serve` then exits 1; validate values at load, as names are?
+* **D6, setting values:** fixed; a load checks values as `set` does.
 * **D7, guests and encryption:** `serve`'s guest warning
   ([serve.zig](src/serve.zig), `warnGuest`) covers required signing
   but not `encrypt yes`, which refuses guests too.

@@ -18,6 +18,7 @@ pub const Error = error{
     PathNotAbsolute,
     InvalidPath,
     InvalidComment,
+    InvalidSetting,
 };
 
 /// Longest user name, in bytes.
@@ -27,14 +28,59 @@ pub const max_share_name = 80;
 /// Longest share comment, in bytes.
 pub const max_comment = 256;
 
-/// A control character (C0 or DEL) or one of `bad`.
+/// A control character (C0, DEL, or C1, U+0080 to U+009F, which a
+/// terminal may take as an escape sequence) or one of `bad`.
 pub fn hasBadChar(s: []const u8, bad: []const u8) bool {
-    for (s) |ch| {
+    for (s, 0..) |ch, i| {
         if (ch < 0x20 or ch == 0x7f) return true;
+        if (ch == 0xc2 and i + 1 < s.len and s[i + 1] >= 0x80 and s[i + 1] <= 0x9f) return true;
         if (std.mem.indexOfScalar(u8, bad, ch) != null) return true;
     }
     return false;
 }
+
+/// yes, true, on, or 1; no, false, off, or 0 (case-insensitive). The one
+/// reading of a boolean setting.
+pub fn parseBool(v: []const u8) ?bool {
+    for ([_][]const u8{ "yes", "true", "on", "1" }) |t| if (std.ascii.eqlIgnoreCase(v, t)) return true;
+    for ([_][]const u8{ "no", "false", "off", "0" }) |f| if (std.ascii.eqlIgnoreCase(v, f)) return false;
+    return null;
+}
+
+/// The settings whose values are booleans; the others are text.
+pub const boolean_settings = [_][]const u8{ "signing_required", "encrypt" };
+
+pub fn isBooleanSetting(key: []const u8) bool {
+    for (boolean_settings) |k| if (std.mem.eql(u8, k, key)) return true;
+    return false;
+}
+
+/// Whether `value` is one setting `key` (a known one) may take: a
+/// boolean, or text of at most 64 bytes (`server_name` 15) without
+/// characters Windows refuses in names or control characters; empty text
+/// means the default. Checked on every load of a hand-edited file, and by
+/// `set` and the console, so a bad value can't wait to stop `serve`.
+pub fn settingValue(key: []const u8, value: []const u8) Error!void {
+    if (isBooleanSetting(key)) {
+        if (parseBool(value) == null) return error.InvalidSetting;
+        return;
+    }
+    if (hasBadChar(value, "\\/:*?\"<>|") or !std.unicode.utf8ValidateSlice(value)) return error.InvalidSetting;
+    if (value.len > if (std.mem.eql(u8, key, "server_name")) @as(usize, 15) else 64) return error.InvalidSetting;
+}
+
+/// Text from outside (a hand-edited file) formatted as `writeEscaped`
+/// shows it, for messages: `{f}`.
+pub fn escaped(s: []const u8) Escaped {
+    return .{ .s = s };
+}
+
+pub const Escaped = struct {
+    s: []const u8,
+    pub fn format(e: Escaped, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        return writeEscaped(w, e.s);
+    }
+};
 
 /// Whether `s` holds a control character, which nothing the store keeps
 /// may (setting values included): it would reach a terminal or split a line.
@@ -134,6 +180,7 @@ pub fn describe(e: Error) []const u8 {
         error.PathNotAbsolute => "the share path must be absolute",
         error.InvalidPath => "the share path may not contain control characters",
         error.InvalidComment => "share comments are at most 256 characters, without control characters",
+        error.InvalidSetting => "booleans are yes or no; other settings are at most 64 characters (server_name 15), without \\ / : * ? \" < > | or control characters",
     };
 }
 
@@ -141,6 +188,17 @@ test "names" {
     const t = std.testing;
     try userName("hal#9000");
     try t.expectError(error.InvalidUserName, userName("a\tb"));
+    // C1: U+009B is a terminal's CSI.
+    try t.expectError(error.InvalidUserName, userName("c\xc2\x9b31mX"));
+    try t.expectError(error.InvalidComment, comment("a\xc2\x85b"));
+    try t.expectError(error.InvalidPath, sharePath("/srv/\xc2\x9b"));
+    try userName("caf\xc3\xa9");
+    try settingValue("encrypt", "on");
+    try settingValue("workgroup", "");
+    try t.expectError(error.InvalidSetting, settingValue("encrypt", "maybe"));
+    try t.expectError(error.InvalidSetting, settingValue("server_name", "A-NAME-TOO-LONG-X"));
+    try t.expectError(error.InvalidSetting, settingValue("workgroup", "a/b"));
+    try t.expectError(error.InvalidSetting, settingValue("workgroup", "\xff"));
     try userName("#hal");
     try userName(" hal:9000 ");
     try shareName("Public Files");

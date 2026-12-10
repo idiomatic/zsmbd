@@ -17,10 +17,9 @@ pub const ValidationError = names.Error || error{
 
 pub fn describe(err: anyerror) []const u8 {
     return switch (err) {
-        inline error.InvalidUserName, error.InvalidShareName, error.ReservedShareName, error.PathNotAbsolute, error.InvalidPath, error.InvalidComment => |e| names.describe(e),
+        inline error.InvalidUserName, error.InvalidShareName, error.ReservedShareName, error.PathNotAbsolute, error.InvalidPath, error.InvalidComment, error.InvalidSetting => |e| names.describe(e),
         error.EmptyPassword => "a password can't be empty",
         error.PathNotDirectory => "the share path must be an existing directory",
-        error.InvalidSetting => "unknown setting or invalid value",
         error.InvalidNtHash => "an NT hash is 32 hexadecimal digits",
         error.NotFound => "not found",
         error.Store => "the config file has errors (see above)",
@@ -106,9 +105,7 @@ pub fn normalizeSetting(key: []const u8, value: []const u8) ValidationError![]co
             return if (b) yes else no;
         },
         .text => {
-            if (hasBadChar(value, "\\/:*?\"<>|")) return error.InvalidSetting;
-            if (std.mem.eql(u8, key, "server_name") and value.len > 15) return error.InvalidSetting;
-            if (value.len > 64) return error.InvalidSetting;
+            try names.settingValue(key, value);
             return value;
         },
     }
@@ -275,6 +272,8 @@ test "a user's password is set and cleared" {
 
 test "settings: one list of names, empty means default, bad values refused" {
     for (settings, db_mod.setting_keys) |s, k| try std.testing.expectEqualStrings(k, s.key);
+    // The store checks values by the same kinds.
+    for (settings) |s| try std.testing.expectEqual(s.kind == .boolean, names.isBooleanSetting(s.key));
     const saved = std.testing.log_level;
     std.testing.log_level = .err;
     defer std.testing.log_level = saved;
@@ -287,7 +286,10 @@ test "settings: one list of names, empty means default, bad values refused" {
     defer s.free(gpa);
     try std.testing.expectEqualStrings("WORKGROUP", s.workgroup);
     try std.testing.expect(s.encrypt);
-    // As a hand edit could leave it.
-    try db.setSetting("server_name", "THIS-NAME-IS-TOO-LONG");
-    try std.testing.expectError(error.InvalidSetting, serverSettings(gpa, &db));
+    // The store refuses a bad value as it loads or writes one, so none
+    // reaches the server.
+    try std.testing.expectError(error.Store, db.setSetting("server_name", "THIS-NAME-IS-TOO-LONG"));
+    const again = try serverSettings(gpa, &db);
+    defer again.free(gpa);
+    try std.testing.expect(again.encrypt);
 }

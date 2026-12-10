@@ -668,8 +668,8 @@ fn parseLine(prob: ?*Problem, file: []const u8, n: usize, raw: []const u8, scrat
             // A misspelled setting would be silently ignored otherwise.
             for (types.setting_keys) |k| {
                 if (std.mem.eql(u8, k, fields[1])) break;
-            } else return fail(prob, "{s}:{d}: unknown setting `{s}`", .{ file, n, fields[1] });
-            if (names.hasControl(fields[2])) return fail(prob, "{s}:{d}: control characters aren't allowed", .{ file, n });
+            } else return fail(prob, "{s}:{d}: unknown setting `{f}`", .{ file, n, names.escaped(fields[1]) });
+            names.settingValue(fields[1], fields[2]) catch |e| return fail(prob, "{s}:{d}: set {s}: {s}", .{ file, n, fields[1], names.describe(e) });
             return .{ .set = .{ .key = fields[1], .value = fields[2] } };
         },
         .user => {
@@ -689,7 +689,7 @@ fn parseLine(prob: ?*Problem, file: []const u8, n: usize, raw: []const u8, scrat
             names.shareName(fields[1]) catch |e| return fail(prob, "{s}:{d}: {s}", .{ file, n, names.describe(e) });
             names.sharePath(fields[2]) catch |e| return fail(prob, "{s}:{d}: {s}", .{ file, n, names.describe(e) });
             var bad: []const u8 = "";
-            const o = shareOptions(fields[3..], &bad) catch |e| return fail(prob, "{s}:{d}: `{s}`: {s}", .{ file, n, optionWord(bad), describeOption(e) });
+            const o = shareOptions(fields[3..], &bad) catch |e| return fail(prob, "{s}:{d}: `{f}`: {s}", .{ file, n, names.escaped(optionWord(bad)), describeOption(e) });
             return .{ .share = o.apply(.{ .name = fields[1], .path = fields[2] }) };
         },
     }
@@ -1085,6 +1085,12 @@ test "errors name their line" {
         .{ "share data /srv readonly\n", "c:1: `readonly`: unknown share option" },
         .{ "share data srv\n", "c:1: the share path must be absolute" },
         .{ "share IPC$ /srv\n", "c:1: IPC$ is reserved" },
+        .{ "set encrypt maybe\n", "c:1: set encrypt: booleans are yes or no" },
+        .{ "set server_name A-NAME-TOO-LONG-X\n", "c:1: set server_name: booleans" },
+        // Echoed text is escaped: U+009B is a terminal's CSI.
+        .{ "set work\xc2\x9bgroup x\n", "c:1: unknown setting `work\\x9bgroup`" },
+        .{ "share d /srv \xc2\x9b\n", "c:1: `\\x9b`: unknown share option" },
+        .{ "user a\xc2\x9bb\n", "c:1: user names are" },
         .{ "share data /srv comment=\"a\tb\"\n", "c:1: `comment=`: share comments are" },
         .{ "share \u{212A}ey /srv\nshare key /srv\n", "c:2: share key appears twice" },
         .{ "share a /b ro guest comment=x y\n", "c:1: too many fields" },

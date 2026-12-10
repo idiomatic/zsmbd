@@ -31,13 +31,7 @@ pub fn freeSource(gpa: Allocator, s: Source) void {
     if (s == .file) gpa.free(s.file);
 }
 
-/// yes, true, on, or 1; no, false, off, or 0 (case-insensitive). The one
-/// reading of a boolean setting.
-pub fn parseBool(v: []const u8) ?bool {
-    for ([_][]const u8{ "yes", "true", "on", "1" }) |t| if (std.ascii.eqlIgnoreCase(v, t)) return true;
-    for ([_][]const u8{ "no", "false", "off", "0" }) |f| if (std.ascii.eqlIgnoreCase(v, f)) return false;
-    return null;
-}
+pub const parseBool = names.parseBool;
 
 pub const Db = struct {
     gpa: Allocator,
