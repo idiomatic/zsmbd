@@ -6,7 +6,8 @@ plain-text file, or memory for the run.
 
 This document covers how it's built: processes, modules, data, and the
 security decisions behind them. Plans are in
-[DEVELOPMENT.md](DEVELOPMENT.md), requirements in [docs/reference.md](docs/reference.md).
+[DEVELOPMENT.md](DEVELOPMENT.md), what zsmbd does in [docs/reference.md](docs/reference.md), which cites
+this document by section (§).
 "MS-SMB2 x.y" refers to Microsoft's SMB2/3 protocol specification.
 
 ---
