@@ -236,18 +236,18 @@ is marked Reproduced or Read (from code). None is High.
   behind the same NAT or /64 sending two guesses a second locks a real
   user out, not just delays them. Fix: correct the reference's Logons
   bullet and its `Limit:`, or wait for the slot before checking.
-* **R25, rename retries from anywhere** (Read): `srv.renames` counts
+* **R25, rename retries from anywhere** (Read; fixed: directory renames only): `srv.renames` counts
   every rename on every share ([files.zig](src/smb/files.zig)), so a
   client renaming in a loop makes others' renames retry 8 times and fail
   with `STATUS_ACCESS_DENIED`. Fix: count directory renames only, or
   retry only when a moved directory is an ancestor of the paths.
-* **R26, replaced roots past the per-connection cap** (Read): held
+* **R26, replaced roots past the per-connection cap** (Read; fixed: 8 per root path): held
   roots count only server-wide, so a client of an outer share renaming
   a nested share's root away and back, connecting a tree each time, can
   fill the server-wide opens (64 sessions × 256 trees per connection).
   Fix: charge a tree's root to its connection, or cap stale roots per
   path.
-* **R27, TREE_CONNECT walks every share** (Read): the nested-root check
+* **R27, TREE_CONNECT walks every share** (Read; accepted as two `Limit:` lines, as a cache would miss hand edits): the nested-root check
   costs shares × depth system calls per TREE_CONNECT
   ([handshake.zig](src/smb/handshake.zig)), and skips a share whose
   root is unavailable though its trees may be live. Fix: cache physical

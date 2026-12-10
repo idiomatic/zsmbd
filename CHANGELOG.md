@@ -26,6 +26,7 @@ All notable changes to zsmbd are documented here. The format follows [Keep a Cha
 - 0.4's rules for shares: `global` is no longer reserved, and a share name or path may start or end with a space.
 
 ### Fixed
+- One client renaming files in a loop no longer makes other clients' renames fail: only a directory's rename sends another to walk its paths again. A share root replaced over and over holds at most 8 directories for the trees still using them, rather than one per tree, which could fill the server's opens.
 - A sign-in with the right password but a bad mechListMIC, or a key exchange without its key, is answered at the host's next slot like any failure, rather than at once, which confirmed the password without making a session.
 - A config file whose read is refused (a FIFO, or a link another user could have made) is reported once, as a file that fails to parse is, keeping the last good contents, rather than reread and logged at every sign-in; a file written while read is read again rather than taken by a prefix; and a config directory replaced while `serve` or `web` runs is followed, where reloads stopped and every change failed as "changed while being edited".
 - Names, paths, comments, and setting values refuse C1 control characters (U+0080 to U+009F), and messages about the config file escape the text it supplies, so a file another user can write can't send escape sequences to root's terminal.

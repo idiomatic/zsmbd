@@ -1905,7 +1905,10 @@ fn moveFile(ctx: *Ctx, o: *Open, old_path: [:0]const u8, gen: u64, target: Renam
             try vfs.renameEntry(from, to);
         },
     }
-    srv.renames +%= 1;
+    // Only a directory's rename can move a path another rename walked;
+    // counting files too would let one client renaming in a loop make
+    // everyone's renames walk again, and fail.
+    if (o.kind == .dir) srv.renames +%= 1;
     moves.apply(o.node.?, old_path, from, target.how == .case_only, moved);
     return null;
 }
@@ -3733,6 +3736,10 @@ test "a rename whose target's directory moved after its walk walks again" {
     try testing.expect(f.exists("d/x"));
     try testing.expect(!f.exists("e/x"));
     try f.expectName(x.fid, "d\\x");
+    // A file's rename moves no directory, so it sends no one to walk again.
+    const before = f.srv.renames;
+    try testing.expectEqual(Status.success, try f.rename(x.fid, "d\\y", false));
+    try testing.expectEqual(before, f.srv.renames);
 }
 
 test "a root replaced after TREE_CONNECT doesn't change what `..` of the root shows" {

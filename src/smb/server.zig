@@ -400,6 +400,10 @@ pub const LinkedFiles = enum {
     refuse_where_others_write,
 };
 
+/// Directories one share root path may hold at once (`holdRoot`): the
+/// one it names, and those it named before, while trees still use them.
+pub const max_roots_per_path = 8;
+
 pub const Server = struct {
     gpa: Allocator,
     io: Io,
@@ -472,7 +476,7 @@ pub const Server = struct {
     /// asks at each open (`linkedFiles`), so a host that drops root after
     /// `init` (`serve --run-as`) gets the rule for its user; tests set it.
     linked_files: ?LinkedFiles = null,
-    /// Bumped by every host rename, under the lock: a rename that walked
+    /// Bumped by every directory rename, under the lock: a rename that walked
     /// to its names before the lock checks it there, and walks again if
     /// another rename (of a directory on its path) came between.
     renames: u64 = 0,
@@ -539,11 +543,22 @@ pub const Server = struct {
         };
         srv.lock();
         defer srv.unlock();
-        for (srv.roots.items) |*r| if (r.dev == i.dev and r.ino == i.ino and std.mem.eql(u8, r.path, path)) {
-            vfs.closeFd(fd);
-            r.trees += 1;
-            return r.fd;
+        var same_path: usize = 0;
+        for (srv.roots.items) |*r| if (std.mem.eql(u8, r.path, path)) {
+            if (r.dev == i.dev and r.ino == i.ino) {
+                vfs.closeFd(fd);
+                r.trees += 1;
+                return r.fd;
+            }
+            same_path += 1;
         };
+        // Directories a root's path named before, still held by their
+        // trees: a client of an outer share replacing a nested share's
+        // root over and over could otherwise hold one per tree it connects.
+        if (same_path >= max_roots_per_path) {
+            vfs.closeFd(fd);
+            return error.TooManyOpens;
+        }
         const limit = srv.file_limit orelse fileLimitFor(descriptorLimit(), srv.conn_limit);
         srv.file_limit = limit;
         if (srv.files >= limit) {
@@ -1718,6 +1733,20 @@ test "a share root is held once for every tree that reaches it" {
     try testing.expect(new != old);
     srv.releaseRoot(old);
     srv.releaseRoot(new);
+    try testing.expectEqual(files, srv.files);
+    // A root replaced over and over, its trees holding each directory it
+    // named, holds at most `max_roots_per_path`.
+    var held: [max_roots_per_path]vfs.Fd = undefined;
+    for (&held, 0..) |*h, k| {
+        h.* = try srv.holdRoot(a);
+        var nb: [32]u8 = undefined;
+        try tmp.dir.rename("a", tmp.dir, try std.fmt.bufPrint(&nb, "a.{d}", .{k}), testing.io);
+        try tmp.dir.createDir(testing.io, "a", .default_dir);
+    }
+    try testing.expectError(error.TooManyOpens, srv.holdRoot(a));
+    srv.releaseRoot(held[0]);
+    srv.releaseRoot(try srv.holdRoot(a));
+    for (held[1..]) |h| srv.releaseRoot(h);
     try testing.expectEqual(files, srv.files);
     // At the server's limit of opens, refused.
     srv.file_limit = srv.files;
