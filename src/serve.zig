@@ -317,27 +317,45 @@ const Serving = struct {
         return out.toOwnedSlice();
     }
 
-    /// Warns about each guest share while signing is required.
+    /// Warns about each guest share while guests are refused.
     fn warnGuestShares(s: *Serving) void {
-        if (!s.srv.signingRequired()) return;
+        const bar = guestBar(s.srv) orelse return;
         const all = s.c.db.listShares(s.c.gpa) catch return;
         defer store.freeShares(s.c.gpa, all);
-        for (all) |sh| warnGuest(sh);
+        for (all) |sh| warnGuest(sh, bar);
     }
 
-    /// Warns if share `name` admits guests while signing is required.
+    /// Warns if share `name` admits guests while guests are refused.
     fn warnGuestShare(s: *Serving, name: []const u8) void {
-        if (!s.srv.signingRequired()) return;
+        const bar = guestBar(s.srv) orelse return;
         const all = s.c.db.listShares(s.c.gpa) catch return;
         defer store.freeShares(s.c.gpa, all);
-        for (all) |sh| if (store.names.sameShare(sh.name, name)) warnGuest(sh);
+        for (all) |sh| if (store.names.sameShare(sh.name, name)) warnGuest(sh, bar);
     }
 };
 
-/// Anonymous sessions can't sign, so while signing is required a guest
-/// share admits no guests.
-fn warnGuest(sh: store.Share) void {
-    if (sh.guest_ok) std.log.warn("share {s} allows guests, but signing is required and anonymous sessions can't sign, so guests are refused; run `zsmbd set signing_required no` to admit them", .{sh.name});
+/// What refuses guests: anonymous sessions can neither sign nor encrypt.
+const GuestBar = enum { signing, encryption, both };
+
+fn guestBar(srv: *smbd.Server) ?GuestBar {
+    const sign = srv.signingRequired();
+    const seal = srv.encryptRequired();
+    if (sign and seal) return .both;
+    if (sign) return .signing;
+    if (seal) return .encryption;
+    return null;
+}
+
+/// A guest share admits no guests while signing or encryption is
+/// required; says what to turn off.
+fn warnGuest(sh: store.Share, bar: GuestBar) void {
+    if (!sh.guest_ok) return;
+    const why, const fix = switch (bar) {
+        .signing => .{ "signing is required", "`zsmbd set signing_required no`" },
+        .encryption => .{ "encryption is required", "`zsmbd set encrypt no`" },
+        .both => .{ "signing and encryption are required", "`zsmbd set signing_required no` and `zsmbd set encrypt no`" },
+    };
+    std.log.warn("share {s} allows guests, but {s}, which anonymous sessions can't do, so guests are refused; run {s} to admit them", .{ sh.name, why, fix });
 }
 
 // ---------------------------------------------------------------- libsmbd's host

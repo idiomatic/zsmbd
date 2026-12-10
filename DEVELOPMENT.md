@@ -282,7 +282,7 @@ is marked Reproduced or Read (from code). None is High.
   `share` list whatever `serve` answers the socket without asking
   `list sources`, so `--config A --socket S` can show another store's
   users. Fix: ask, and fall back to the file; or a `Limit:` line.
-* **R35, interop setup hides its errors** (Read): its setup commands
+* **R35, interop setup hides its errors** (Read; fixed): its setup commands
   now discard stderr unchecked ([run.sh](test/interop/run.sh)), so a
   broken one fails later tests without a cause. Fix: exit on failure.
 
@@ -353,15 +353,11 @@ docs and code disagree over intent (the reference states what the code
 does today):
 
 * **D6, setting values:** fixed; a load checks values as `set` does.
-* **D7, guests and encryption:** `serve`'s guest warning
-  ([serve.zig](src/serve.zig), `warnGuest`) covers required signing
-  but not `encrypt yes`, which refuses guests too.
+* **D7, guests and encryption:** fixed.
 * **D8, exit codes** and **D9, ephemeral shares in the CLI:** fixed.
 * **D10, console and permission denied:** kept as it is, and documented: only `serve` knows activity, while the file is a true list.
 * **D11, long passwords:** fixed (at most 1,023 bytes, said so).
-* **D12, archives:** a release archive carries [README.md](README.md)
-  but not what its links reach ([docs/reference.md](docs/reference.md),
-  [SECURITY.md](SECURITY.md), [examples/zsmbd.conf](examples/zsmbd.conf)).
+* **D12, archives:** fixed for the reference, SECURITY.md, and the example config; the README's links to developer docs (ARCHITECTURE.md, DEVELOPMENT.md, the library's guide) still need the repository.
 * **D14, rules stated twice:** [README.md](README.md) restates
   reference rules for users (exit codes, setting defaults, file syntax,
   tightening, pacing, hard links, stopping), as a guide must in part;

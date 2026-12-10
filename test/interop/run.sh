@@ -21,6 +21,16 @@ nskip=0
 
 Z() { "$BIN" --config "$W/zsmbd.conf" "$@"; }
 
+# setup COMMAND...: a step every test after it needs; its output is kept
+# out of the way, but a failure stops the run, showing why.
+setup() {
+    if ! out=$("$@" 2>&1); then
+        echo "setup failed: $*"
+        echo "$out"
+        exit 1
+    fi
+}
+
 cleanup() {
     umount "$W/mnt" 2>/dev/null
     [ -n "$SP" ] && kill "$SP" 2>/dev/null
@@ -540,10 +550,10 @@ mkdir -p "$W/data" "$W/ro" "$W/pub" "$W/mnt" "$W/local"
 echo hello >"$W/ro/r.txt"
 echo hi >"$W/pub/g.txt"
 
-Z share data "$W/data" >/dev/null 2>&1
-Z share rodata "$W/ro" ro >/dev/null 2>&1
-Z share pub "$W/pub" guest >/dev/null 2>&1
-printf '%s\n' "$PW" | Z user hal passwd >/dev/null 2>&1
+setup Z share data "$W/data"
+setup Z share rodata "$W/ro" ro
+setup Z share pub "$W/pub" guest
+printf '%s\n' "$PW" | setup Z user hal passwd
 start_server
 start_web
 
@@ -615,8 +625,8 @@ fi
 
 echo "== smbclient (encryption required)"
 stop_server
-printf '%s\n' "$PW" | Z user hal passwd >/dev/null 2>&1
-Z set encrypt yes >/dev/null
+printf '%s\n' "$PW" | setup Z user hal passwd
+setup Z set encrypt yes
 start_server
 t encryption-in-use encryption_in_use
 t parallel-20-encrypted parallel_20_encrypted

@@ -1372,7 +1372,9 @@ Build targets: macOS and Linux on x86_64 and aarch64.
   so a tag called `origin/main` can't stand in. Builds are ReleaseSafe on
   native runners: Fedora (glibc), Alpine (musl), Apple silicon and Intel
   macOS, plus x86_64 `-compat`. [.github/dist.sh](.github/dist.sh)
-  splits each into `zsmbd-VERSION-PLATFORM` (`bin/zsmbd`) and
+  splits each into `zsmbd-VERSION-PLATFORM` (`bin/zsmbd`, and the docs the
+  README sends users to: the reference, SECURITY.md, and the example
+  config) and
   `zsmbd-dev-VERSION-PLATFORM` (`lib/`, [include/smbd.h](include/smbd.h),
   the libsmbd guide), and smoke-tests them: `zsmbd --version`, and
   [smoke.c](test/c/smoke.c) by the system compiler against the packaged

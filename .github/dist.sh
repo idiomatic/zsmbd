@@ -23,7 +23,11 @@ zig build lib -Doptimize=ReleaseSafe --prefix "$stage" "$@"
 
 mkdir -p "dist/$srv/bin" "dist/$dev"
 cp "$stage/bin/zsmbd" "dist/$srv/bin/"
-cp README.md LICENSE CHANGELOG.md "dist/$srv/"
+cp README.md LICENSE CHANGELOG.md SECURITY.md "dist/$srv/"
+# What the README sends users to, at the same relative paths.
+mkdir -p "dist/$srv/docs" "dist/$srv/examples"
+cp docs/reference.md "dist/$srv/docs/"
+cp examples/zsmbd.conf "dist/$srv/examples/"
 cp -RP "$stage/lib" "$stage/include" "dist/$dev/"
 cp src/smb/README.md "dist/$dev/README.md"
 cp LICENSE CHANGELOG.md "dist/$dev/"

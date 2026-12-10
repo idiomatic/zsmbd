@@ -85,7 +85,7 @@ a link when it starts.
 * **Dialect:** SMB 3.1.1 or later only; signing required by default (§7.3).
 * **Signing:** AES-GMAC when the client's SIGNING_CAPABILITIES context (MS-SMB2 2.2.3.1.7) lists it before AES-CMAC, else AES-CMAC (also without the context); a list with neither gets `STATUS_SMB_NO_SIGNING_ALGORITHM_OVERLAP`; no HMAC-SHA256. Interim responses go unsigned (MS-SMB2 3.3.4.2), which also keeps a GMAC nonce from repeating (§7.3, §7.4).
 * **Authentication:** SPNEGO with NTLMv2 only; no Kerberos (§7.4).
-* **Guests:** anonymous sessions can neither sign nor encrypt, so guest shares work only with `signing_required` and `encrypt` both `no`; while signing is required, `serve` and share changes warn about each one (§7.4).
+* **Guests:** anonymous sessions can neither sign nor encrypt, so guest shares work only with `signing_required` and `encrypt` both `no`; while either is required, `serve`, share changes, and setting changes warn about each one, naming what to turn off (§7.4).
 * **Locks:** byte-range locks never wait: a conflicting LOCK is refused at once with `STATUS_LOCK_NOT_GRANTED`, all or nothing, whether or not it asked to fail immediately; they bind SMB clients only, not the host's own processes (§7.6).
 * **Not supported:** SMB before 3.1.1, oplocks and leases, multichannel, DFS, named streams, durable handles, and Windows ACLs.
 * **Limit:** a CANCEL is verified only when flagged signed (MS-SMB2 3.3.5.16), so an on-path attacker can end a pending CHANGE_NOTIFY, forcing a re-list; refusing unsigned ones left clients waiting forever.
