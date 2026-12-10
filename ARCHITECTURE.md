@@ -180,7 +180,9 @@ store ──► shared
 - **`policy/`:** hashes with [shared/crypto.zig](src/shared/crypto.zig),
   checks share paths with its own `open`, and applies
   [store/names.zig](src/store/names.zig)'s rules (as the store does to
-  hand edits).
+  hand edits); [ephemeral.zig](src/policy/ephemeral.zig) reads
+  `--share` with [store/textconf.zig](src/store/textconf.zig)'s
+  tokenizer and share options.
 - **`control/`:** takes from `store/` only the `Share`, `User`, and
   `Source` records, [store/names.zig](src/store/names.zig)'s
   control-character check, and
@@ -189,7 +191,8 @@ store ──► shared
   [accept.zig](src/shared/accept.zig), and
   [fuzz.zig](src/shared/fuzz.zig). It reaches SMB only through its `Hooks`
   (section 8).
-- **`web/`:** uses `control/` and the store; never the SMB side.
+- **`web/`:** uses `control/`, `policy/`'s validation and settings, and
+  the store; never the SMB side.
 - **`smb/`:** libsmbd (the `smbd` module of [build.zig](build.zig)), the
   only component that knows connections; shares and NT hashes come from
   its `Host` (section 6). [server.zig](src/smb/server.zig) and
@@ -365,6 +368,10 @@ control hooks in [serve.zig](src/serve.zig)) can reach.
 | `events` | Ring of the last 512 events (`EventKind`), fixed-size so logging never allocates under the lock. |
 | `stats` | Atomic counters: connections, bytes, data read and written, requests, logon failures. |
 | `logon_slots` | Logon pacing (section 5). |
+| `user_epoch` | Bumped by `reconcileUser` before its lookup, so a logon a password change overlapped looks the hash up again (section 8). |
+| `roots` | Share roots held open, one per directory and root path, for the trees reaching them (`holdRoot`, section 7.7). |
+| `renames` | Bumped by each directory rename, so a rename that walked before the lock walks again (section 7.6). |
+| `linked_files` | Which files with other hard links opens refuse (section 7.7). |
 | `digest_key` | Key for `hashDigest` (section 8). |
 
 ### Embedding: the host and the lifecycle

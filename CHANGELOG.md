@@ -8,7 +8,7 @@ All notable changes to zsmbd are documented here. The format follows [Keep a Cha
 - README examples for running `serve` under OpenRC (Alpine) and launchd (macOS) beside systemd's, and a note that macOS asks before zsmbd may serve a privacy-protected folder (Documents, say).
 
 ### Changed
-- **Breaking:** one config file holds settings, users, and shares, a record per line (`set KEY VALUE`, `user NAME [NT_HASH]`, `share NAME PATH [ro] [guest] [comment=TEXT]`), replacing 0.4's INI config file and its users file; see [Converting from 0.4](#converting-from-04). `--users` is gone, `serve --config -` reads the records from stdin in place of `--users -`, and `zsmbd hash LOGIN` prints a `user` line. The file is written mode 0600, since it holds NT hashes, and zsmbd warns when others can read it.
+- **Breaking:** one config file holds settings, users, and shares, a record per line (`set KEY VALUE`, `user NAME [NT_HASH]`, `share NAME PATH [ro] [guest] [comment=TEXT]`), replacing 0.4's INI config file and its users file; see [Converting from 0.4](#converting-from-04). `--users` is gone, `serve --config -` reads the records from stdin in place of `--users -`, and `zsmbd hash LOGIN` prints a `user` line. The file is written mode 0600, since it holds NT hashes, and zsmbd warns when others can read it; setting values are checked as it loads, as `set` checks them.
 - **Breaking:** `serve --user NAME` is now `serve --run-as NAME`, as in znfsd, so it can't be mistaken for the `user` command, which manages SMB logins.
 - **Breaking:** commands read as config-file lines, `zsmbd KIND NAME [FIELD...]`: `zsmbd share docs /srv/docs ro`, `zsmbd share docs guest` (a change sets only what it gives), `zsmbd share docs del`, `zsmbd user hal passwd` (adds a missing user), `zsmbd user hal nopasswd`, `zsmbd user hal del`, and `zsmbd set [KEY [VALUE]]`, which replaces `get`. `zsmbd user`, `zsmbd share`, and `zsmbd set` list as config-file lines (users with `passwd` or `nopasswd`, never a hash; ephemeral shares commented out). `serve --share` takes a share line without its `share` (`'docs /srv/docs ro comment="Team"'`). Share options are `ro` or `rw`, `guest` or `noguest`, and `comment=TEXT` everywhere, the file included. See [Converting from 0.4](#converting-from-04).
 - `zsmbd set` shows the default server name upper-cased, as clients see it.
@@ -17,28 +17,25 @@ All notable changes to zsmbd are documented here. The format follows [Keep a Cha
 - `zsmbd share NAME` shows a share `serve` was given (`--share`), and changing or deleting one says why it can't; `zsmbd user` and `zsmbd share` list from `serve` only when it reads the same store.
 - `zsmbd help` wraps at 60 columns, and [docs/reference.md](docs/reference.md#usage) gives the same text, checked by a test; the README links to it instead of repeating it.
 - Adding a user or share prints `zsmbd: added user NAME` or `zsmbd: added share NAME` on stderr, so a mistyped name shows.
-- `serve`'s warning about a guest share names the command that admits guests (`zsmbd set signing_required no`), and the control socket's error for an unreadable store says "its config file".
-- The control socket's `list sources` answers one line: the config file's path, `memory`, or `stdin`.
+- The control socket's `list sources` answers one line: the config file's path, `memory`, or `stdin`; its error for an unreadable store says "its config file".
+- The server archive carries the reference, SECURITY.md, and the example config, which its README links to.
 - The web console changes a user without asking `serve` for its users, since none is ephemeral now; it still checks that `serve` reads the same file.
 - README rewritten for end users: a quick start from download to a connected client, everyday tasks, the web console, running as a service, choosing an archive, and the config file, with the command reference, security, and status after; protocol and storage internals are left to [docs/reference.md](docs/reference.md) and [ARCHITECTURE.md](ARCHITECTURE.md).
 - The reference moved from AGENTS.md to [docs/reference.md](docs/reference.md), word for word: scope, protocol, limits, files, store, CLI, `serve`, control socket, and web console, with every `Limit:` line; build and CI rules joined ARCHITECTURE.md section 12, libsmbd's contract its guide, and AGENTS.md is now a map of the docs for agents.
 
 ### Removed
-- The hint for 0.3's `serve --user LOGIN:PASSWORD`: a NAME with a colon is now looked up like any other, and isn't found.
+- The hint for 0.3's `serve --user LOGIN:PASSWORD` (the flag is now `--run-as NAME`).
 - 0.4's users-file rules for user names: a name may now hold `:`, start with `#` or `;`, or start or end with a space.
 - 0.4's rules for shares: `global` is no longer reserved, and a share name or path may start or end with a space.
 
 ### Fixed
-- `serve` warns about a guest share while encryption is required, as it did while signing is, naming the setting to turn off.
-- The server archive carries the reference, SECURITY.md, and the example config, which its README links to.
+- Under `serve --run-as NAME`, a file with another hard link is refused where its directory is writable by anyone but root and NAME, so a local user can no longer link in a file of NAME's from elsewhere on the volume for clients to read or overwrite; NAME's own links are still served.
+- A sign-in with the right password but a bad mechListMIC, or a key exchange without its key, is answered at the host's next slot like any failure, rather than at once, which confirmed the password without making a session.
+- Names, paths, comments, and setting values refuse C1 control characters (U+0080 to U+009F), and messages about the config file escape the text it supplies, so a file another user can write can't send escape sequences to root's terminal.
 - The console's share API refuses unknown fields, so a misspelled `read_only` no longer saves a share writable with its comment cleared; the page sends only the share's own fields.
 - One client renaming files in a loop no longer makes other clients' renames fail: only a directory's rename sends another to walk its paths again. A share root replaced over and over holds at most 8 directories for the trees still using them, rather than one per tree, which could fill the server's opens.
-- A sign-in with the right password but a bad mechListMIC, or a key exchange without its key, is answered at the host's next slot like any failure, rather than at once, which confirmed the password without making a session.
+- `serve` warns about a guest share while encryption is required, as it did while signing is, and names the command that admits guests (`zsmbd set signing_required no`, or `encrypt no`).
 - A config file whose read is refused (a FIFO, or a link another user could have made) is reported once, as a file that fails to parse is, keeping the last good contents, rather than reread and logged at every sign-in; a file written while read is read again rather than taken by a prefix; and a config directory replaced while `serve` or `web` runs is followed, where reloads stopped and every change failed as "changed while being edited".
-- Names, paths, comments, and setting values refuse C1 control characters (U+0080 to U+009F), and messages about the config file escape the text it supplies, so a file another user can write can't send escape sequences to root's terminal.
-- A config file's setting values are checked as it loads, as `set` checks them, so `set encrypt maybe` in a hand-edited file is a `file:line` error rather than a `serve` that won't start.
-- Under `serve --run-as NAME`, a file with another hard link is refused where its directory is writable by anyone but root and NAME, so a local user can no longer link in a file of NAME's from elsewhere on the volume for clients to read or overwrite; NAME's own links are still served.
-- Loading and editing a large config file no longer takes time in proportion to its square (minutes for tens of thousands of lines, during which `serve`'s sign-ins waited): records are found through hash maps, and comment lines indexed once.
 - Reading a file that holds NT hashes no longer leaves unwiped copies behind: it is read into one buffer of its size, not one that grew.
 - A change whose write failed no longer stays in memory when the file was missing: changes are made to a copy, installed only once written.
 
@@ -79,6 +76,7 @@ Then pass `--config zsmbd.conf` alone, without `--users`. Commands change likewi
 | `user passwd NAME`, `nopasswd` | `user NAME passwd`, `nopasswd` |
 | `user del NAME` | `user NAME del` |
 | `serve --share NAME:PATH:ro,guest:TEXT` | `serve --share 'NAME PATH ro guest comment="TEXT"'` |
+| `serve --user NAME` | `serve --run-as NAME` |
 
 ## 0.4.0 (2026-12-08)
 

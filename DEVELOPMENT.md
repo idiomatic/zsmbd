@@ -179,165 +179,45 @@ Bump [build.zig.zon](build.zig.zon)'s version, rename
 
 ### Review findings
 
-From the 2026-12-10 code review and security audit of `ee5299f`
-(covering `831ddef..ee5299f`: the single config file, the record-style
-CLI, `--run-as`, held share roots, and the reference's move), in four
-parts run in parallel: the store and policy; the CLI, `serve`, and the
-control socket; libsmbd; and the web console, CI, and test tools. Each
-is marked Reproduced or Read (from code). None is High.
+From the code review and security audit of `ee5299f` (2026-12-10,
+covering `831ddef..ee5299f` in four parts run in parallel): R19 to R26
+and R28 to R35 are fixed, R24 by correcting the reference; R27 (each
+TREE_CONNECT walks every share's root, and skips one unavailable now)
+is accepted as two `Limit:` lines, as a cache would miss hand edits.
+The round before, of `831ddef`, left R8, R9, and R13 as `Limit:` lines
+and fixed the rest. Still open, all minor:
 
-**Medium**
-
-* **R19, quadratic config work** (Reproduced; fixed): `render` finds each
-  comment line above a later kind's first record with `lineAt`, which
-  rescans the body ([textconf.zig](src/store/textconf.zig), `render`,
-  `lineAt`), and `parse` checks duplicates with a linear `findUser`,
-  `findShare`, or `findSetting` per record. Adding a user above 20,000
-  comment lines took 32 s; loading 40,000 users took 23 s; near the
-  16 MiB cap, hours. Whoever writes the file (under `--run-as NAME`,
-  NAME) can stall root's CLI and console, and `serve` rereads under the
-  store's lock, stalling sign-ins. Fix: index line starts once; find
-  duplicates through a hash map of folded names; a test bounding the
-  work.
-* **R20, hard links under `--run-as`** (Read; fixed): after the drop,
-  `refusesLinked` is false ([server.zig](src/smb/server.zig)), so a
-  local user who can write a shared directory can hard-link in a file
-  NAME owns on the same volume (an SSH key), which clients then read or
-  overwrite; macOS, and Linux without `fs.protected_hardlinks`, allow
-  linking a file one can't read. Fix: refuse `nlink > 1` where the
-  file's directory is writable by anyone but the server's user or root,
-  as the store does; else a `Limit:` line and a SECURITY.md row.
-
-**Low**
-
-* **R21, C1 controls unescaped** (Reproduced; fixed): `names.hasBadChar`
-  refuses C0 and DEL only, so a name holding U+009B (CSI) reaches root's
-  terminal through `noteAdded` and the listings, and parse errors echo
-  file text (`unknown setting`, `appears twice`) unescaped, invalid
-  UTF-8 included. Fix: refuse C1 in names, paths, comments, and
-  settings; escape `fail`'s arguments; require UTF-8 in setting values.
-* **R22, failed reads retried per lookup** (Read; fixed): a config file that
-  fails to read (a FIFO or hard link NAME put there) leaves no stamp
-  ([textfile.zig](src/store/textfile.zig), `changed`), so every lookup
-  re-walks, fails, and logs, at a rate unauthenticated clients set, and
-  lookups fail rather than keep the last good records. Fix: treat it as
-  `markBroken` does.
-* **R23, a right password logged as a failure** (Read; fixed): after the proof
-  matches, a bad encrypted-key length
-  ([ntlm.zig](src/smb/auth/ntlm.zig), `authenticate`) or a bad
-  mechListMIC ([handshake.zig](src/smb/handshake.zig)) fails without
-  `failed` set, so it's answered at once, confirming the password
-  without a session and logging a failure. Fix: count every failure
-  after the proof as failed; check the key's length before the proof.
-* **R24, pacing overstated** (Read; docs corrected): `logonWait` reserves a slot, but
-  the proof is checked at once and only a failure's answer waits, so a
-  host can check a burst (about 120 before its sign-in deadlines, more
-  on signed-in connections); the long-run rate holds. And a neighbor
-  behind the same NAT or /64 sending two guesses a second locks a real
-  user out, not just delays them. Fix: correct the reference's Logons
-  bullet and its `Limit:`, or wait for the slot before checking.
-* **R25, rename retries from anywhere** (Read; fixed: directory renames only): `srv.renames` counts
-  every rename on every share ([files.zig](src/smb/files.zig)), so a
-  client renaming in a loop makes others' renames retry 8 times and fail
-  with `STATUS_ACCESS_DENIED`. Fix: count directory renames only, or
-  retry only when a moved directory is an ancestor of the paths.
-* **R26, replaced roots past the per-connection cap** (Read; fixed: 8 per root path): held
-  roots count only server-wide, so a client of an outer share renaming
-  a nested share's root away and back, connecting a tree each time, can
-  fill the server-wide opens (64 sessions × 256 trees per connection).
-  Fix: charge a tree's root to its connection, or cap stale roots per
-  path.
-* **R27, TREE_CONNECT walks every share** (Read; accepted as two `Limit:` lines, as a cache would miss hand edits): the nested-root check
-  costs shares × depth system calls per TREE_CONNECT
-  ([handshake.zig](src/smb/handshake.zig)), and skips a share whose
-  root is unavailable though its trees may be live. Fix: cache physical
-  roots per configuration; include `srv.roots`.
-* **R28, pasting a line runs a shell** (Read; documented): the reference says a line
-  of the file runs as a command, but `"…"` isn't shell quoting, so a
-  listed `comment="$(id)"` pasted after `zsmbd ` runs `id`. Fix: say so,
-  or print such fields shell-safely, or drop the promise.
-* **R29, a growing file loads a prefix** (Read, predates the range; fixed): a
-  read detects only shrinking, so an in-place edit can load
-  `share docs /srv/docs` without its `ro` for a moment. Fix: read one
-  byte past the size, or `fstat` again after.
-* **R30, a stale store directory** (Read; fixed): `File.dir` is opened once, so
-  a replaced directory stops reloads and fails every write as changed.
-  Fix: stamp through `target()`, and take a write's stamp from its own
-  descriptor.
-* **R31, a misspelled share field loosens a share** (Reproduced; fixed): `PUT
-  /api/shares` ignores unknown fields and replaces every field, so
-  `"readonly":true` saves the share writable and clears its comment.
-  Fix: the page sends the five fields, and unknown ones are refused.
-* **R32, CLI messages** (fixed): a misplaced or second path, and a repeated
-  `comment=`, are reported as "the share path must be absolute"; usage
-  errors (`zsmbd bogus`, `--bogus`, a trailing `--config`) say nothing
-  before the usage; `serve --help` and `share NAME --help` exit 2, and
-  `help extra` exits 0; `set bogus` names neither key nor value and
-  exits 1 (Reproduced).
-* **R33, verbs become names** (Reproduced; names starting with `-` refused): `zsmbd user del`, `user
-  passwd`, and `user -x` add users by those names; the `added` note
-  shows it. Refusing them would bring back reserved names, removed on
-  purpose; a leading `-` could be refused alone.
-* **R34, `--socket` lists another store** (Reproduced; fixed): `user` and
-  `share` list whatever `serve` answers the socket without asking
-  `list sources`, so `--config A --socket S` can show another store's
-  users. Fix: ask, and fall back to the file; or a `Limit:` line.
-* **R35, interop setup hides its errors** (Read; fixed): its setup commands
-  now discard stderr unchecked ([run.sh](test/interop/run.sh)), so a
-  broken one fails later tests without a cause. Fix: exit on failure.
-
-**Notes:** `textfile.trim` is dead, and `tf.wipeFree` and
-`textconf.freeSecret` duplicate each other; `Db.from_stdin` repeats the
-`Location` tag; an in-memory store's messages say `settings:N:`;
-`auth.putUser` looks up and writes under two lock holds; the CLI's
-`tell` takes a verb string with an empty name meaning `settings`;
-`runas.NameError` has one member; the password prompt's error lands on
-its line at EOF; `bindIn` sets `FD_CLOEXEC` after `socket()`; names
-differing only by edge spaces or Unicode normalization look alike in
-listings; `madeDir` follows symlinks making directories; the session
-map isn't constant-time (256-bit tokens); interop prints the console
-token and passes it in argv; `logonRelease` can shorten a newer slot;
-the reference says held roots are one per directory (they're per
-device, inode, and path); a `zig build test` run once failed in the
-zsmbd suite without saying which test, and passed on every rerun
-(unconfirmed flake). Fixed with this record: the zsmbw README's config
-file is now made under `umask 077`.
-
-From the 2026-12-08 review of `831ddef`:
-
-Code review and security audit of `831ddef`
-(covering `4ad39a0..831ddef`), in six parts run one at a time; the
-earlier rounds' findings were all fixed or accepted. Each is marked
-Reproduced or Read (from code).
-
-R1 to R7, R10 to R12, and R14 to R18 are fixed; R8 (macOS ACLs), R9 (a
-pending delete through a link blocks its target), and R13 (a
-group-writable root store directory) are accepted as `Limit:` lines in
-[docs/reference.md](docs/reference.md). Of the notes, interims are now unsigned under
-either algorithm, and the misplaced doc comments, `answerFrame`'s
-comment, `O_NOCTTY`, the srvsvc lookup's folding, the Type checks line,
-LICENSE in `.paths`, and tests for `releaseRoot` and `attachFile`'s kind
-check are done. Still open, all minor:
-
-* **Code:** activity rows' growth and removal re-implement `secret.zig`
-  ([server.zig](src/smb/server.zig), `Watch.append`, `freeRows`);
-  attribute changes by path skip the hard-link check; a share change can
-  match more shares than its own for an embedder
-  ([server.zig](src/smb/server.zig), `staleOnShare`); TREE_CONNECT walks
-  the root three times; `Server.init` wipes its digest key only after
-  returning a copy.
+* **Code:** `textfile.trim` is dead, and `tf.wipeFree` and
+  `textconf.freeSecret` duplicate each other; `Db.from_stdin` repeats
+  the `Location` tag; an in-memory store's messages say `settings:N:`;
+  `auth.putUser` looks up and writes under two lock holds; the CLI's
+  `tell` takes a verb string, an empty name meaning `settings`;
+  `runas.NameError` has one member; activity rows' growth and removal
+  re-implement `secret.zig` ([server.zig](src/smb/server.zig),
+  `Watch.append`, `freeRows`); attribute changes by path skip the
+  hard-link check; a share change can match more shares than its own
+  for an embedder (`staleOnShare`); TREE_CONNECT walks the root three
+  times; `Server.init` wipes its digest key only after returning a copy;
+  `logonRelease` can shorten a newer slot.
 * **Local and supply chain:** `serve --run-as`'s account can block the
-  control socket by making all 36 `.N` names first; under macOS's bash
-  3.2 an uppercase pin passes zig.sh's form check (the hash comparison
-  still fails it); the tag job matches the version as a regular
-  expression; `package.sh` packs the working tree, not `git archive`;
-  macOS's mount URL buffer can still grow for a one-character host;
-  release builds take the distros' current `tar`, `gzip`, and `gcc`,
-  which [ARCHITECTURE.md](ARCHITECTURE.md) section 12 doesn't say.
+  control socket by making all 36 `.N` names first; `bindIn` sets
+  `FD_CLOEXEC` after `socket()`; `madeDir` follows symlinks making
+  directories; under macOS's bash 3.2 an uppercase pin passes zig.sh's
+  form check (the hash comparison still fails it); the tag job matches
+  the version as a regular expression; `package.sh` packs the working
+  tree, not `git archive`; macOS's mount URL buffer can still grow for a
+  one-character host; release builds take the distros' current `tar`,
+  `gzip`, and `gcc`, which [ARCHITECTURE.md](ARCHITECTURE.md) section 12
+  doesn't say; interop prints the console token and passes it in argv.
+* **Look-alikes:** names differing only by edge spaces or Unicode
+  normalization look alike in listings; the console's session map isn't
+  constant-time (its tokens are 256-bit).
 * **Tests:** the activity rows' wipes, `Notify.wipe`, and the activity
   view's skipping of duplicate session rows are untested; the
   activity-cost test counts calls to its hook, not work; zsmbt runs its
-  notify and CANCEL suites only with AES-CMAC.
+  notify and CANCEL suites only with AES-CMAC; a `zig build test` run
+  once failed in the zsmbd suite without naming the test and passed on
+  every rerun (an unconfirmed flake).
 * **Explained:** interop's intermittent `kernel-dd` failure (EAGAIN at
   close) was the loopback mount, not zsmbd: the kernel client's dirty
   pages throttled the server's `pwrite` (`balance_dirty_pages`, seen in
@@ -347,34 +227,26 @@ check are done. Still open, all minor:
 
 ### Documentation audit findings
 
-From the 2026-12-10 documentation audit of `23f3dfd` (covering
-`d8b36fb..23f3dfd`); what was plainly wrong was fixed with it. Where the
-docs and code disagree over intent (the reference states what the code
-does today):
+From the documentation audit of `23f3dfd` (2026-12-10): D6 to D11 are
+fixed, D10 by documenting its split as intended. Still open:
 
-* **D6, setting values:** fixed; a load checks values as `set` does.
-* **D7, guests and encryption:** fixed.
-* **D8, exit codes** and **D9, ephemeral shares in the CLI:** fixed.
-* **D10, console and permission denied:** kept as it is, and documented: only `serve` knows activity, while the file is a true list.
-* **D11, long passwords:** fixed (at most 1,023 bytes, said so).
-* **D12, archives:** fixed for the reference, SECURITY.md, and the example config; the README's links to developer docs (ARCHITECTURE.md, DEVELOPMENT.md, the library's guide) still need the repository.
-* **D14, rules stated twice:** [README.md](README.md) restates
-  reference rules for users (exit codes, setting defaults, file syntax,
+* **D12, archives:** the server archive carries the reference,
+  SECURITY.md, and the example config, but the README's links to
+  developer docs (ARCHITECTURE.md, DEVELOPMENT.md, the library's guide)
+  still need the repository.
+* **D14, rules stated twice:** [README.md](README.md) restates reference
+  rules for users (exit codes, setting defaults, file syntax,
   tightening, pacing, hard links, stopping), as a guide must in part;
-  decide which it keeps. ARCHITECTURE.md's duplicates (the Store's modes,
-  zsmbw's synopsis, the version rule, the local-files rule) and
-  SECURITY.md's known gaps are gone.
-* **D15, checked docs:** the reference's Usage block is now checked
-  against `help`'s text. Proposed besides: the reference's settings and defaults against `auth.settings`, its limits against
-  their constants, its control verbs against `control.List`, and
+  decide which it keeps.
+* **D15, checked docs:** the reference's Usage block is checked against
+  `help`'s text; proposed besides: its settings and defaults against
+  `auth.settings`, its limits against their constants, its control
+  verbs against `control.List`, and
   [examples/zsmbd.conf](examples/zsmbd.conf) loading with its hashes
   matching the passwords it names.
-* **D16, smaller gaps:** [ARCHITECTURE.md](ARCHITECTURE.md) section 6's
-  `Server` table lacks `roots`, `renames`, and `user_epoch`; section 3's
-  layering bullets omit allowed imports (`policy/ephemeral.zig` to
-  `store/textconf.zig`, `web/` to `policy/`); the launchd setup doesn't
-  say whether macOS's File Sharing holds port 445, or whether a
-  LaunchDaemon can raise the privacy prompt (unknown, unchecked).
+* **D16, launchd:** the setup doesn't say whether macOS's File Sharing
+  holds port 445, or whether a LaunchDaemon can raise the privacy prompt
+  (unknown, unchecked).
 
 ### Performance baseline
 
