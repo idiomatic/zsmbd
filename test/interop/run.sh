@@ -244,27 +244,31 @@ parallel_100() { parallel_sessions 100; }
 parallel_20_encrypted() { parallel_sessions 20 enc; }
 
 # login TOKEN: the HTTP status of a console sign-in with TOKEN; the
-# session token it returns, on success, goes in $W/session.
+# session token it returns, on success, goes in $W/auth.hdr as a header.
+# Tokens reach curl in files (0600), not its arguments, and aren't printed.
 login() {
+    (umask 077; printf '{"token":"%s"}' "$1" >"$W/login.body")
     code=$(curl -s --max-time $LIMIT -o "$W/login.json" -w '%{http_code}' -H 'X-Zsmbd: 1' \
-        -H 'Content-Type: application/json' --data "{\"token\":\"$1\"}" \
+        -H 'Content-Type: application/json' --data @"$W/login.body" \
         http://127.0.0.1:8445/api/login)
+    rm -f "$W/login.body"
     if [ "$code" = 200 ]; then
-        sed -n 's/.*"session":"\([0-9a-f]*\)".*/\1/p' "$W/login.json" >"$W/session"
+        (umask 077; sed -n 's/.*"session":"\([0-9a-f]*\)".*/Authorization: Bearer \1/p' "$W/login.json" >"$W/auth.hdr")
     fi
+    rm -f "$W/login.json"
     echo "$code"
 }
 
 # api METHOD PATH [BODY]: a signed-in console request.
 api() {
-    curl -s --max-time $LIMIT -H "Authorization: Bearer $(cat "$W/session")" -H 'X-Zsmbd: 1' \
+    curl -s --max-time $LIMIT -H @"$W/auth.hdr" -H 'X-Zsmbd: 1' \
         -H 'Content-Type: application/json' \
         -X "$1" ${3:+--data "$3"} "http://127.0.0.1:8445$2"
 }
 
 web_sign_in_with_printed_token() {
     tok=$(sed -n 's/.*#token=\([0-9a-f]*\).*/\1/p' "$W/web.log" | tail -n 1)
-    echo "token: $tok"
+    echo "token found: $([ ${#tok} -eq 64 ] && echo yes || echo no)"
     [ "$(login "${tok}0")" = 401 ] && [ "$(login "$tok")" = 200 ]
 }
 

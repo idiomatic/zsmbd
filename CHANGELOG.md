@@ -43,6 +43,7 @@ All notable changes to zsmbd are documented here. The format follows [Keep a Cha
 - When `serve` can't listen, it says so once, without a second bare error name; on macOS, port 445 in use points to File Sharing, which holds that port while it's on.
 - A client could change the times or read-only attribute of another of the server user's files by renaming a hard link to it over a file the server couldn't read, between opening and changing it; such changes now check the name still holds the opened file.
 - A host's successful logon could shorten the failed-logon wait of its later logons, once its earlier turns had run out; it now gives back only its own turn.
+- The interoperability tests no longer print the console's sign-in token, and pass it and the session token to `curl` in files rather than its arguments.
 
 ### Converting from 0.4
 0.5 refuses 0.4's files, naming the first line it can't read. Write one file in their place, mode 0600, line for line:

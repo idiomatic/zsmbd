@@ -192,8 +192,7 @@ and fixed the rest. Still open, all minor:
   (`staleOnShare`); TREE_CONNECT walks the root three times.
 * **Local and supply chain:** `serve --run-as`'s account can block the
   control socket by making all 36 `.N` names first; macOS's mount URL
-  buffer can still grow for a one-character host; interop prints the
-  console token and passes it in argv.
+  buffer can still grow for a one-character host.
 * **Settled** (2026-12-18): attribute changes by name now check the
   name still holds the opened file, and `logonRelease` gives back only
   to its own run of slots (both tested); `bindIn` sets close-on-exec at
@@ -201,6 +200,8 @@ and fixed the rest. Still open, all minor:
   `madeDir` following symlinks is a `Limit:` line, the write after it
   refusing the link; `Server.init`'s key is as intended, its frame's
   copy wiped and the returned one the server's, which mustn't move.
+  Interop no longer prints the console's tokens, and passes them to
+  `curl` in 0600 files, not its arguments (47 of 47 on Fedora 45).
 * **Look-alikes:** names differing only by edge spaces or Unicode
   normalization look alike in listings; the console's session map isn't
   constant-time (its tokens are 256-bit).
