@@ -209,6 +209,10 @@ and fixed the rest. Still open, all minor:
   a `zig build test` run
   once failed in the zsmbd suite without naming the test and passed on
   every rerun (an unconfirmed flake).
+* **Explained** (2026-12-18): CI's macOS job failed `a client that only
+  echoes is dropped at its sign-in deadline`, which wanted four echoes
+  in 300 ms of 20 ms sleeps; a slow runner's timers fit fewer, so it now
+  wants one.
 * **Explained:** interop's intermittent `kernel-dd` failure (EAGAIN at
   close) was the loopback mount, not zsmbd: the kernel client's dirty
   pages throttled the server's `pwrite` (`balance_dirty_pages`, seen in

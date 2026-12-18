@@ -1574,8 +1574,12 @@ test "a client that only echoes is dropped at its sign-in deadline" {
         try io.sleep(.fromMilliseconds(20), .awake);
     } else false;
     try testing.expect(dropped);
+    // Dropped at the deadline, not sooner, after answering an echo (how
+    // many fit depends on the machine's timers; `io_timeout`, a minute,
+    // can't be what dropped it).
     const took = start.untilNow(io).raw.toMilliseconds();
-    try testing.expect(took >= 250 and id > 3);
+    try testing.expect(took >= 250);
+    try testing.expect(id > 1);
 }
 
 test "a password changed during a logon refuses the session the old one signed in" {
