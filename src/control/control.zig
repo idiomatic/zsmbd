@@ -470,7 +470,10 @@ fn listenOwned(gpa: Allocator, io: Io, path: [:0]const u8, o: Listener.Owner) !n
 /// async-signal-safe functions. Neither Linux's `/proc/self/fd` (absent
 /// in some containers) nor macOS (no public `bindat`) offers another way.
 fn bindIn(dir: std.c.fd_t) !net.Server {
-    const sock = std.c.socket(std.c.AF.UNIX, std.c.SOCK.STREAM, 0);
+    // Close-on-exec from the start where the OS can (Linux); macOS sets it
+    // just after. zsmbd runs no other program, so the gap leaks nothing.
+    const cloexec: c_uint = if (builtin.os.tag == .linux) std.c.SOCK.CLOEXEC else 0;
+    const sock = std.c.socket(std.c.AF.UNIX, std.c.SOCK.STREAM | cloexec, 0);
     if (sock < 0) return error.SocketDirectory;
     errdefer _ = std.c.close(sock);
     if (std.c.fcntl(sock, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC)) < 0) return error.SocketDirectory;

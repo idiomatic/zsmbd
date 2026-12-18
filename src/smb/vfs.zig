@@ -484,17 +484,43 @@ pub fn chmod(fd: Fd, mode: u32) Error!void {
 /// change is refused: the plain call would follow a symlink swapped in
 /// after the check.
 pub fn chmodPath(path: [:0]const u8, mode: u32) Error!void {
+    return chmodAt(path, mode, null);
+}
+
+/// A file's identity: what an open found at a name, to tell whether the
+/// name still holds it.
+pub const Ident = struct { dev: u64, ino: u64 };
+
+/// `chmodPath` of the file an open found, `id`: refused when the name
+/// now holds another (a hard link to a file elsewhere, say, renamed in).
+pub fn chmodPathOf(path: [:0]const u8, mode: u32, id: Ident) Error!void {
+    return chmodAt(path, mode, id);
+}
+
+/// Refuses `info` unless it is `id`'s file (any, without one).
+fn expectIdent(info: Info, id: ?Ident) Error!void {
+    const want = id orelse return;
+    if (info.dev != want.dev or info.ino != want.ino) return error.AccessDenied;
+}
+
+fn chmodAt(path: [:0]const u8, mode: u32, id: ?Ident) Error!void {
     const e = try entryOf(path);
     defer e.close();
-    if ((try lstatAt(e.dir, e.name)).kind == .symlink) return error.AccessDenied;
+    const st = try lstatAt(e.dir, e.name);
+    if (st.kind == .symlink) return error.AccessDenied;
+    try expectIdent(st, id);
     const m: c.mode_t = @intCast(mode & 0o7777);
     // NONBLOCK: a FIFO swapped in would otherwise wait for a writer.
     var o = OpenMode.read.flags();
     o.NONBLOCK = true;
     if (openat(e.dir, e.name, o)) |fd| {
         defer closeFd(fd);
+        // What was opened, not only what was there a moment before.
+        try expectIdent(try statFd(fd), id);
         return chmod(fd, mode);
     } else |err| if (err != error.AccessDenied) return err;
+    // Limit: without a descriptor, a swap between the check and the call
+    // goes unseen; only files the server can't open take this way.
     call(c.fchmodat, .{ e.dir, e.name, m, @as(c_uint, c.AT.SYMLINK_NOFOLLOW) }) catch |err| {
         const unsupported = err == error.Io or err == error.NotFound;
         if (!unsupported) return err;
@@ -521,9 +547,21 @@ pub fn setTimes(fd: Fd, atime_nt: ?u64, mtime_nt: ?u64) Error!void {
 
 /// `setTimes` on host path `path`, never through a final symlink.
 pub fn setTimesPath(path: [:0]const u8, atime_nt: ?u64, mtime_nt: ?u64) Error!void {
+    return setTimesAt(path, atime_nt, mtime_nt, null);
+}
+
+/// `setTimesPath` of the file an open found, `id` (see `chmodPathOf`).
+pub fn setTimesPathOf(path: [:0]const u8, atime_nt: ?u64, mtime_nt: ?u64, id: Ident) Error!void {
+    return setTimesAt(path, atime_nt, mtime_nt, id);
+}
+
+fn setTimesAt(path: [:0]const u8, atime_nt: ?u64, mtime_nt: ?u64, id: ?Ident) Error!void {
     const t = timespecs(atime_nt, mtime_nt);
     const e = try entryOf(path);
     defer e.close();
+    // Limit: a swap between this check and the call goes unseen (no
+    // descriptor: the server couldn't open the file).
+    try expectIdent(try lstatAt(e.dir, e.name), id);
     try call(c.utimensat, .{ e.dir, e.name, &t, @as(u32, c.AT.SYMLINK_NOFOLLOW) });
 }
 
@@ -2111,4 +2149,26 @@ test "chmodPath changes the mode of a file it can't open" {
     try std.testing.expectEqual(@as(u32, 0o000), (try lstatPath(path)).mode & 0o7777);
     try chmodPath(path, 0o644);
     try std.testing.expectEqual(@as(u32, 0o644), (try lstatPath(path)).mode & 0o7777);
+}
+
+test "chmodPathOf and setTimesPathOf refuse a name that now holds another file" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try tmp.dir.writeFile(io, .{ .sub_path = "a", .data = "a" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "elsewhere", .data = "e" });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPathFile(io, "a", &buf);
+    const a = try std.testing.allocator.dupeSentinel(u8, buf[0..n], 0);
+    defer std.testing.allocator.free(a);
+    const was = try lstatPath(a);
+    const id: Ident = .{ .dev = was.dev, .ino = was.ino };
+    try chmodPathOf(a, 0o600, id);
+    try setTimesPathOf(a, null, proto.nt_epoch_delta, id);
+    // Then `elsewhere` (a hard link to it, as an outsider would make) is
+    // renamed over the name.
+    try tmp.dir.rename("elsewhere", tmp.dir, "a", io);
+    try std.testing.expectError(error.AccessDenied, chmodPathOf(a, 0o600, id));
+    try std.testing.expectError(error.AccessDenied, setTimesPathOf(a, null, proto.nt_epoch_delta, id));
+    try std.testing.expect((try lstatPath(a)).mode & 0o777 != 0o600);
 }

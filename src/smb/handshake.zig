@@ -356,7 +356,7 @@ fn setupStep(c: *Conn, s: *Session, client_mode: u8, token: []const u8, out: *Bu
     // right one without a session.
     const slot: Slot = .{ .io = io, .at = now.addDuration(wait) };
     var failed = false;
-    defer if (!failed) c.srv.logonRelease(c.host);
+    defer if (!failed) c.srv.logonRelease(c.host, now);
     var res = ntlm.authenticate(&s.auth.?, nm, &lookup, lookupNtHash) catch |e| switch (e) {
         error.LogonFailure => return slot.fail(c, nm, &failed),
         // Refused before any proof was checked.

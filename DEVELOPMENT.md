@@ -188,16 +188,19 @@ The round before, of `831ddef`, left R8, R9, and R13 as `Limit:` lines
 and fixed the rest. Still open, all minor:
 
 * **Code:** `auth.putUser` looks up and writes under two lock holds;
-  attribute changes by path skip the
-  hard-link check; a share change can match more shares than its own
-  for an embedder (`staleOnShare`); TREE_CONNECT walks the root three
-  times; `Server.init` wipes its digest key only after returning a copy;
-  `logonRelease` can shorten a newer slot.
+  a share change can match more shares than its own for an embedder
+  (`staleOnShare`); TREE_CONNECT walks the root three times.
 * **Local and supply chain:** `serve --run-as`'s account can block the
-  control socket by making all 36 `.N` names first; `bindIn` sets
-  `FD_CLOEXEC` after `socket()`; `madeDir` follows symlinks making
-  directories; macOS's mount URL buffer can still grow for a
-  one-character host; interop prints the console token and passes it in argv.
+  control socket by making all 36 `.N` names first; macOS's mount URL
+  buffer can still grow for a one-character host; interop prints the
+  console token and passes it in argv.
+* **Settled** (2026-12-18): attribute changes by name now check the
+  name still holds the opened file, and `logonRelease` gives back only
+  to its own run of slots (both tested); `bindIn` sets close-on-exec at
+  `socket()` on Linux (macOS can't, and zsmbd runs no other program);
+  `madeDir` following symlinks is a `Limit:` line, the write after it
+  refusing the link; `Server.init`'s key is as intended, its frame's
+  copy wiped and the returned one the server's, which mustn't move.
 * **Look-alikes:** names differing only by edge spaces or Unicode
   normalization look alike in listings; the console's session map isn't
   constant-time (its tokens are 256-bit).

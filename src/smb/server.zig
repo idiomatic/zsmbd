@@ -599,8 +599,9 @@ pub const Server = struct {
         return out;
     }
 
-    /// When a host's latest failed logon is answered.
-    pub const LogonSlot = struct { host: HostKey, at: Io.Timestamp };
+    /// When a host's latest failed logon is answered, and when this run
+    /// of its slots began (`logonRelease` gives back only to its own).
+    pub const LogonSlot = struct { host: HostKey, at: Io.Timestamp, since: Io.Timestamp };
 
     /// Takes a slot for a logon from `host` at `now` (awake clock), before
     /// its proof is checked: how long it waits if it fails, until
@@ -635,17 +636,20 @@ pub const Server = struct {
         // Each slot is a host with a failure answered in the future, so a
         // connection's worth bounds them; past that, a host just waits.
         if (srv.logon_slots.items.len < max_connections)
-            srv.logon_slots.append(srv.gpa, .{ .host = key, .at = now.addDuration(srv.logon_delay) }) catch {};
+            srv.logon_slots.append(srv.gpa, .{ .host = key, .at = now.addDuration(srv.logon_delay), .since = now }) catch {};
         return srv.logon_delay;
     }
 
-    /// A logon from `host` that took a slot (`logonWait`) didn't fail: the
-    /// host's queue is one `logon_delay` shorter.
-    pub fn logonRelease(srv: *Server, host: ?HostKey) void {
+    /// A logon from `host` that took a slot at `taken` (`logonWait`'s
+    /// `now`) didn't fail: the host's queue is one `logon_delay` shorter,
+    /// unless its slots ran out since and a newer run began, which owes
+    /// this logon nothing.
+    pub fn logonRelease(srv: *Server, host: ?HostKey, taken: Io.Timestamp) void {
         const key = host orelse return;
         srv.lock();
         defer srv.unlock();
         for (srv.logon_slots.items) |*s| if (s.host.eql(key)) {
+            if (s.since.compare(.gt, taken)) return;
             s.at = s.at.addDuration(.{ .nanoseconds = -srv.logon_delay.nanoseconds });
             return;
         };
@@ -1646,12 +1650,30 @@ test "a logon slot past the sign-in deadline isn't taken, and a success gives it
     try testing.expectEqual(@as(?Io.Duration, null), srv.logonWait(hal, now, by));
     try testing.expectEqual(@as(?Io.Duration, null), srv.logonWait(hal, now, by));
     // One that succeeded gives its slot back.
-    srv.logonRelease(hal);
+    srv.logonRelease(hal, now);
     try testing.expectEqual(ms(1000), srv.logonWait(hal, now, by).?);
     // A deadline that the delay alone passes takes no slot.
-    srv.logonRelease(hal);
-    srv.logonRelease(hal);
+    srv.logonRelease(hal, now);
+    srv.logonRelease(hal, now);
     try testing.expectEqual(@as(?Io.Duration, null), srv.logonWait(hal, now, now.addDuration(ms(100))));
+}
+
+test "a logon gives back only its own run of slots" {
+    var t: conn_mod.TestConn = undefined;
+    try t.init();
+    defer t.deinit();
+    const srv = &t.srv;
+    srv.logon_delay = .fromMilliseconds(500);
+    const ms = Io.Duration.fromMilliseconds;
+    const hal: HostKey = .of(try .parse("192.0.2.1", 445));
+    const now: Io.Timestamp = .fromNanoseconds(1_000_000_000_000);
+    // A slow logon takes a slot; its slots run out; another starts a run.
+    try testing.expectEqual(ms(500), srv.logonWait(hal, now, null).?);
+    const later = now.addDuration(ms(2000));
+    try testing.expectEqual(ms(500), srv.logonWait(hal, later, null).?);
+    // The first succeeds: the new run keeps its length.
+    srv.logonRelease(hal, now);
+    try testing.expectEqual(ms(1000), srv.logonWait(hal, later, null).?);
 }
 
 test "a host's failed logons are answered one per delay" {
