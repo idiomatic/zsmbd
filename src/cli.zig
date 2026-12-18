@@ -518,8 +518,8 @@ test "serve's lists print as config-file lines, escaped, or not at all" {
     const gpa = std.testing.allocator;
     var buf: [256]u8 = undefined;
     var w: Io.Writer = .fixed(&buf);
-    try std.testing.expect(try printShares(gpa, &w, "docs\t/srv/d\xc2\x9b2J\tread-only\t# my team\nhome\t/srv/h\tephemeral\n"));
-    try std.testing.expectEqualStrings("share docs /srv/d\\x9b2J ro comment=\"my team\"\n# ephemeral (serve --share), so not in the file:\n# share home /srv/h\n", w.buffered());
+    try std.testing.expect(try printShares(gpa, &w, "docs\t/srv/d 2\tread-only\t# my team\nhome\t/srv/h\tephemeral\n"));
+    try std.testing.expectEqualStrings("share docs \"/srv/d 2\" ro comment=\"my team\"\n# ephemeral (serve --share), so not in the file:\n# share home /srv/h\n", w.buffered());
     w = .fixed(&buf);
     try std.testing.expect(try printUsers(gpa, &w, "hal\tpassword\nart 2\tno password\n"));
     try std.testing.expectEqualStrings("user hal passwd\nuser \"art 2\" nopasswd\n", w.buffered());
@@ -527,6 +527,7 @@ test "serve's lists print as config-file lines, escaped, or not at all" {
     w = .fixed(&buf);
     try std.testing.expect(!try printUsers(gpa, &w, "hal\tpassword\n\x1b]52;c;b3duZWQ=\x07\tpassword\n"));
     try std.testing.expect(!try printShares(gpa, &w, "docs\n"));
+    try std.testing.expect(!try printShares(gpa, &w, "docs\t/srv/d\xc2\x9b2J\tread-only\n"));
     try std.testing.expectEqualStrings("", w.buffered());
 }
 

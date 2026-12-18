@@ -255,9 +255,11 @@ pub fn parseShareLine(line: []const u8) ?Share {
     return s;
 }
 
-/// Whether `line`'s only control characters are the tabs between fields.
+/// Whether `line`'s only control characters (C0, DEL, or C1, as
+/// `names.hasControl` has them) are the tabs between fields.
 fn onlyTabs(line: []const u8) bool {
-    for (line) |ch| if ((ch < 0x20 and ch != '\t') or ch == 0x7f) return false;
+    var it = std.mem.splitScalar(u8, line, '\t');
+    while (it.next()) |f| if (store.names.hasControl(f)) return false;
     return true;
 }
 
@@ -1409,6 +1411,14 @@ test "fuzz: control requests and replies" {
             };
         }
     }.one, &.{ "share docs", "share Team files", "user hal\r", "settings", "list users", "list sources", "kick 12", "ok 12\n", "err nope", "list 3\n", "docs\t/srv\tread-only\t# Team", "hal\tno password", "/etc/zsmbd.conf", "stdin" });
+}
+
+test "a list line with a C1 control character isn't one" {
+    // The fuzz job's crash: U+0094 in a share's path.
+    try testing.expectEqual(null, parseShareLine("ead-only\t# Team\xc2\x94a\xf8\xfc\xffJb"));
+    try testing.expectEqual(null, parseShareLine("docs\t/srv\t# Team\xc2\x85"));
+    try testing.expectEqual(null, parseUserLine("h\xc2\x9fal\tpassword"));
+    try testing.expect(parseShareLine("docs\t/srv/caf\xc3\xa9\t# Team") != null);
 }
 
 test "a request line reads back as the request" {
