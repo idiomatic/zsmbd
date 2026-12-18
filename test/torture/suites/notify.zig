@@ -25,6 +25,7 @@ pub const tests = [_]h.Test{
     .{ .name = "notify.cancel-no-session", .spec = "MS-SMB2 3.3.5.16", .run = cancelNoSession },
     .{ .name = "notify.cancel-unknown", .spec = "MS-SMB2 3.3.5.16", .run = cancelUnknown },
     .{ .name = "notify.cancel-after-final", .spec = "MS-SMB2 3.3.5.16", .run = cancelAfterFinal },
+    .{ .name = "notify.gmac", .spec = "MS-SMB2 3.3.4.1.1, 3.1.4.1", .run = gmac },
 };
 
 const dir_open: cl.OpenOptions = .{ .access = Access.file_generic_read, .disposition = D.open, .options = proto.CreateOptions.directory_file };
@@ -213,5 +214,33 @@ fn cancelAfterFinal(t: *T) !void {
     try sh.close(w.fid);
     try expectFinal(t, sh.c, w.id, St.notify_cleanup);
     try sh.c.cancel(w.id, w.async_id, .{});
+    try expectQuiet(t, sh.c);
+}
+
+/// Under AES-GMAC signing, the final responses of a change and of a
+/// CANCEL (whose nonce sets a bit of its own, as it shares its target's
+/// MessageId) are signed, and verify (as the client reads each). The interims go unchecked: the server SHOULD NOT
+/// sign them (MS-SMB2 3.3.4.2), which conn.zig's own tests hold zsmbd to.
+fn gmac(t: *T) !void {
+    const sh = try t.scratchWith(.{ .signing_algs = &.{ proto.SigningAlg.aes_gmac, proto.SigningAlg.aes_cmac } });
+    try t.expectEq(@as(?u16, proto.SigningAlg.aes_gmac), sh.c.neg.signing_alg, "signing algorithm");
+    for ([_]bool{ false, true }) |cancelled| {
+        const fid = try sh.open("", dir_open);
+        const id = sh.c.next_id;
+        const interim = try sh.c.changeNotify(sh.tree, fid, .{});
+        defer interim.deinit();
+        try t.expectStatus(St.pending, interim.status());
+        const async_id = interim.asyncId() orelse return t.fail("the interim response is not flagged async", .{});
+        if (cancelled) try sh.c.cancel(id, async_id, .{}) else try sh.put("hal9000.txt", "I'm sorry, Dave.");
+        const r = sh.c.final(id) catch |e| switch (e) {
+            error.Timeout => return t.fail("no final response to CHANGE_NOTIFY {d}", .{id}),
+            else => return e,
+        };
+        defer r.deinit();
+        const s = r.status();
+        if (cancelled) try t.expectStatus(St.cancelled, s) else try t.expect(s == St.success or s == St.notify_enum_dir, "status: want SUCCESS or NOTIFY_ENUM_DIR, got {s} (0x{x:0>8})", .{ St.name(s), s });
+        try t.expect(r.signed(), "the final response is not signed", .{});
+        try sh.close(fid);
+    }
     try expectQuiet(t, sh.c);
 }

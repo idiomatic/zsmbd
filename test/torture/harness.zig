@@ -85,7 +85,14 @@ pub const T = struct {
     /// A logged-on connection to the share and an empty directory of the
     /// test's own on it, removed when the test ends.
     pub fn scratch(t: *T) !Share {
-        const c = try t.session();
+        return t.scratchWith(.{});
+    }
+
+    /// `scratch`, negotiated with `o`.
+    pub fn scratchWith(t: *T, o: client.NegotiateOptions) !Share {
+        const c = try t.negotiatedWith(o);
+        const res = try c.login(t.env.user, t.env.password);
+        try t.expectStatus(proto.Status.success, res.status);
         const r = try c.treeConnect(t.env.host, t.env.share);
         defer r.deinit();
         try t.expectStatus(proto.Status.success, r.status());
@@ -111,8 +118,13 @@ pub const T = struct {
 
     /// A connection after a successful NEGOTIATE.
     pub fn negotiated(t: *T) !*client.Client {
+        return t.negotiatedWith(.{});
+    }
+
+    /// A connection after a successful NEGOTIATE with `o`.
+    pub fn negotiatedWith(t: *T, o: client.NegotiateOptions) !*client.Client {
         const c = try t.dial();
-        const r = try c.negotiate(.{});
+        const r = try c.negotiate(o);
         defer r.deinit();
         try t.expectStatus(proto.Status.success, r.status());
         return c;

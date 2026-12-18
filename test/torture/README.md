@@ -50,7 +50,7 @@ reference line, as `docs/reference.md, Section, Term`.
 | `info` | File and file system classes and their sizes, short buffers (fixed and variable), the access each needs, the security descriptor, times, the read-only attribute, end of file and allocation, delete dispositions |
 | `rename` | Files and directories, into another directory, collisions and replacement, case-only and same-name renames, open targets and children, invalid names, `RootDirectory`, the handle following its file |
 | `lock` | Exclusive and shared locks against READ, WRITE, and other locks, unlocking, adjacent and overlapping ranges, several locks all or nothing, bad flags, locks past the end, release on CLOSE and LOGOFF, another connection |
-| `notify` | The interim response, changes from either connection and below the directory (watch tree), one final response each on CLOSE, TREE_DISCONNECT, LOGOFF, and CANCEL (signed, unsigned, naming no session), unknown and late CANCELs |
+| `notify` | The interim response, changes from either connection and below the directory (watch tree), one final response each on CLOSE, TREE_DISCONNECT, LOGOFF, and CANCEL (signed, unsigned, naming no session), unknown and late CANCELs, and a change's and a CANCEL's final responses signed with AES-GMAC |
 | `copychunk` | Resume keys, chunks and the gaps between them, `COPYCHUNK` and `COPYCHUNK_WRITE` access, closed sources, another session, another share of the same session, the server's limits, short output buffers |
 
 ## Layout

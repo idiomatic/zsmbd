@@ -201,8 +201,8 @@ and fixed the rest. Still open, all minor:
 * **Look-alikes:** names differing only by edge spaces or Unicode
   normalization look alike in listings; the console's session map isn't
   constant-time (its tokens are 256-bit).
-* **Tests:** the activity-cost test counts calls to its hook, not work; zsmbt runs its
-  notify and CANCEL suites only with AES-CMAC; a `zig build test` run
+* **Tests:** the activity-cost test counts calls to its hook, not work;
+  a `zig build test` run
   once failed in the zsmbd suite without naming the test and passed on
   every rerun (an unconfirmed flake).
 * **Explained:** interop's intermittent `kernel-dd` failure (EAGAIN at
