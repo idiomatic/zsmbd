@@ -46,8 +46,8 @@ pub fn run(c: *Cli) !void {
     var srv: smbd.Server = try .init(c.gpa, c.io, storeHost(c.db), smbConfig(settings));
     defer srv.deinit();
     var listener = saddr.listen(c.io, .{ .reuse_address = true }) catch |e| {
-        std.log.err("cannot listen for SMB on {f}: {s}{s}", .{ saddr, @errorName(e), cli.listenHint(e, saddr.getPort()) });
-        return e;
+        std.log.err("cannot listen for SMB on {f}: {s}{s}", .{ saddr, @errorName(e), cli.listenHint(e, saddr.getPort(), @import("builtin").os.tag) });
+        return error.Reported;
     };
     defer listener.deinit(c.io);
     // The bound address: port 0 becomes a real one (zsmbt reads it here).

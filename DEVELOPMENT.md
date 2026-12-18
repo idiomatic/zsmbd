@@ -26,7 +26,7 @@ accepted as a limit (noted where it applies, with why).
 | Security review | Untrusted SMB clients (before and after signing in), share confinement and symlink races, authentication and crypto, resource limits, the web console, the control socket, secrets at rest, and the CI and release supply chain | 2026-12-10 | `ee5299f` |
 | Code review | libsmbd and zsmbd: correctness, clarity, and conformance to [docs/reference.md](docs/reference.md) and the [specifications](docs/specifications/README.md) | 2026-12-10 | `ee5299f` |
 | Documentation audit | Every document against current behavior and [docs/reference.md](docs/reference.md) | 2026-12-10 | `23f3dfd` |
-| Interoperability | Current macOS (`mount_smbfs`) and Windows (mapped drives) clients in VMs, running `zsmbw client` ([test/clients](test/clients/README.md)), and Finder and Explorer by hand, with captures; [test/interop](test/interop/README.md) covers Linux in CI; `zsmbt` under `--profile samba` and `--profile windows` against those servers | 2026-12-08 (macOS 27.2, Windows 11: `zsmbw` and `serve --run-as` as root at `67de542`; Finder and Explorer by hand) | `633ee8f` |
+| Interoperability | Current macOS (`mount_smbfs`) and Windows (mapped drives) clients in VMs, running `zsmbw client` ([test/clients](test/clients/README.md)), and Finder and Explorer by hand, with captures; [test/interop](test/interop/README.md) covers Linux in CI; `zsmbt` under `--profile samba` and `--profile windows` against those servers | 2026-12-18 (macOS 27.2, Windows 11: `zsmbw client` signed and encrypted, and the README's LaunchDaemon on macOS, at `641347e`; `serve --run-as` as root last at `67de542`, Finder and Explorer by hand at `633ee8f`) | `641347e` |
 | Performance baseline | Sequential read and write throughput (signed and encrypted), metadata-heavy work (Finder listings, `git status`, `rsync`), server-side copies, and latency by connection count, from Linux and macOS clients; profile the hot paths; record the numbers here ([Performance baseline](#performance-baseline)) | 2026-12-07 (Linux and macOS clients; no Finder) | `d8b36fb` |
 | Crash consistency | Kill `serve` at many points (mid-write, mid-rename, during a config-file rewrite, with delete-on-close pending); check the store, the text files, and the shares afterward, and that clients reconnect | Never | |
 | Fuzzing campaign | Long ReleaseSafe `--fuzz` runs of every target ([Fuzzing](#fuzzing)), on macOS and Linux, beyond CI's weekly 5 hours; triage and fix what's found | Never | |
@@ -220,11 +220,9 @@ repeating the reference) is settled: its settings and limits tables
 stay, checked by a test, and the rest link to the reference. D15 is
 settled: the reference's limits and control requests, and the example
 config, are checked too. D12 is fixed: archives' links to what they
-lack go to the repository at the tag. Still open:
-
-* **D16, launchd:** the setup doesn't say whether macOS's File Sharing
-  holds port 445, or whether a LaunchDaemon can raise the privacy prompt
-  (unknown, unchecked).
+lack go to the repository at the tag. D16 is settled, checked in a
+macOS 27.2 VM: File Sharing holds port 445, and a LaunchDaemon raises
+the privacy prompt; the README says both. Unresolved: none.
 
 ### Performance baseline
 

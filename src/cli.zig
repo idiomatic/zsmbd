@@ -606,21 +606,25 @@ pub fn defaultSmbPort(euid: std.c.uid_t) []const u8 {
     return if (euid == 0) "445" else "4450";
 }
 
-/// What to try after a failed SMB listen, if the error says.
-pub fn listenHint(e: anyerror, port: u16) []const u8 {
+/// What to try after a failed SMB listen on `os`, if the error says. On
+/// macOS, launchd holds 445 while File Sharing is on, smbd running or not.
+pub fn listenHint(e: anyerror, port: u16, os: std.Target.Os.Tag) []const u8 {
     return switch (e) {
         error.AccessDenied => if (port < 1024) " (ports below 1024 need root; try --smb 4450)" else "",
         error.AddressUnavailable => " (no network interface has that address)",
-        error.AddressInUse => " (another server is using that port)",
+        error.AddressInUse => if (port == 445 and os == .macos) " (another server is using that port: on macOS, File Sharing holds it while on; turn it off in System Settings > General > Sharing)" else " (another server is using that port)",
         else => "",
     };
 }
 
 test "a failed listen's hint fits its error" {
-    try std.testing.expect(std.mem.indexOf(u8, listenHint(error.AccessDenied, 445), "root") != null);
-    try std.testing.expectEqualStrings("", listenHint(error.AccessDenied, 4450));
-    try std.testing.expect(std.mem.indexOf(u8, listenHint(error.AddressUnavailable, 4450), "interface") != null);
-    try std.testing.expect(std.mem.indexOf(u8, listenHint(error.AddressInUse, 445), "root") == null);
+    try std.testing.expect(std.mem.indexOf(u8, listenHint(error.AccessDenied, 445, .linux), "root") != null);
+    try std.testing.expectEqualStrings("", listenHint(error.AccessDenied, 4450, .linux));
+    try std.testing.expect(std.mem.indexOf(u8, listenHint(error.AddressUnavailable, 4450, .linux), "interface") != null);
+    try std.testing.expect(std.mem.indexOf(u8, listenHint(error.AddressInUse, 445, .linux), "root") == null);
+    // docs/reference.md, serve, File Sharing.
+    try std.testing.expect(std.mem.indexOf(u8, listenHint(error.AddressInUse, 445, .macos), "File Sharing") != null);
+    try std.testing.expect(std.mem.indexOf(u8, listenHint(error.AddressInUse, 4450, .macos), "File Sharing") == null);
 }
 
 /// `[ADDR]:PORT` or `PORT`; a missing address is `default_host`.

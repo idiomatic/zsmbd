@@ -258,7 +258,9 @@ rc-service zsmbd start
 ### launchd (macOS)
 
 On macOS, run zsmbd as the user who owns the shared files (`hal` here),
-which may open port 445 without root. Make its directory:
+which may open port 445 without root. Turn File Sharing off first
+(System Settings ▸ General ▸ Sharing): while it's on, macOS holds port
+445 and zsmbd can't start. Make its directory:
 
 ```bash
 sudo install -d -o hal -g staff -m 700 \
@@ -308,8 +310,10 @@ sudo launchctl bootstrap system \
 **Folders macOS guards:** the first time a client opens a share in
 Desktop, Documents, Downloads, or a removable or network volume, macOS
 asks on the server's screen whether zsmbd may, and the client waits
-until someone answers. Share folders elsewhere (`/Users/Shared`, say),
-or give zsmbd Full Disk Access in System Settings ▸ Privacy & Security.
+until someone answers. If no one allows it, the share still connects,
+but listing it fails with "Permission denied". Share folders elsewhere
+(`/Users/Shared`, say), or give zsmbd Full Disk Access in System
+Settings ▸ Privacy & Security.
 
 ### Other systems
 

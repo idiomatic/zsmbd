@@ -40,6 +40,7 @@ All notable changes to zsmbd are documented here. The format follows [Keep a Cha
 - A change whose write failed no longer stays in memory when the file was missing: changes are made to a copy, installed only once written.
 - CI: the release tag's version is compared as fixed text, not a pattern; [zig.sh](.github/zig.sh)'s pin check lists its hex digits, which bash 3.2's `[a-f]` may not; and the package check packs Git's files (`git archive`), so an untracked file can't hide one the repository lacks.
 - Release archives' docs link to the repository at the release's tag for files the archive doesn't carry (the README's developer docs, the library guide's sources), and the library archive's guide, moved up from `src/smb/`, links to its own `include/smbd.h`.
+- When `serve` can't listen, it says so once, without a second bare error name; on macOS, port 445 in use points to File Sharing, which holds that port while it's on.
 
 ### Converting from 0.4
 0.5 refuses 0.4's files, naming the first line it can't read. Write one file in their place, mode 0600, line for line:
