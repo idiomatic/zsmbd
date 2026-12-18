@@ -154,7 +154,9 @@ jobs:
           # Named in full: a tag called origin/main would shadow the branch.
           git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main || { echo "tag $GITHUB_REF_NAME ($GITHUB_SHA) is not on main"; exit 1; }
           v=${GITHUB_REF_NAME#v}
-          grep -q "^ *\.version = \"$v\"," build.zig.zon || { echo "tag $GITHUB_REF_NAME is not the version in build.zig.zon"; exit 1; }
+          # Digits and dots only, compared as fixed text, not a pattern.
+          case $v in ''|*[!0123456789.]*) echo "tag $GITHUB_REF_NAME isn't vX.Y.Z"; exit 1 ;; esac
+          grep -qxF "    .version = \"$v\"," build.zig.zon || { echo "tag $GITHUB_REF_NAME is not the version in build.zig.zon"; exit 1; }
           awk -v h="## $v " 'index($0, h) == 1 { f = 1; next } /^## / { f = 0 } f' CHANGELOG.md > notes.md
           test -s notes.md || { echo "CHANGELOG.md has no $v section"; exit 1; }
 

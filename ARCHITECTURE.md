@@ -1360,9 +1360,9 @@ Build targets: macOS and Linux on x86_64 and aarch64.
 * **zsmbt:** `zig build torture` makes the protocol test client ([test/torture/](test/torture/README.md)); it imports only [smb/proto.zig](src/smb/proto.zig) and [shared/crypto.zig](src/shared/crypto.zig) (and through it [shared/wire.zig](src/shared/wire.zig)); its self-tests run in `zig build test`. `zsmbt --server zig-out/bin/zsmbd` tests a `zsmbd` of its own; `--target` requires `--profile` (zsmbd, samba, windows).
 * **zsmbw:** `zig build clients` makes the client workload ([test/clients/](test/clients/README.md), which gives its commands and limits) for aarch64 and x86_64 macOS and Windows guests (`zig-out/clients/TARGET/`, ReleaseSafe; libc only on macOS) and the host (`zig-out/bin/zsmbw`); it imports only `std`, and its unit tests run in `zig build test`. No shell or PowerShell scripts run in a guest.
 * **CI:** [.github/workflows/ci.yml](.github/workflows/ci.yml) runs Fedora, Alpine, and macOS builds and tests, type checks, fuzzing, Linux interoperability tests ([test/interop/](test/interop/README.md)), `zsmbt`, and a host built against this checkout fetched as a package ([test/package/](test/package/build.zig), [.github/package.sh](.github/package.sh)). Documentation-only branch pushes (`**.md`, `docs/**`) are skipped; tags and pull requests always build.
-* **Pinning:** actions by commit, Zig by SHA-256 on every runner ([.github/zig.sh](.github/zig.sh) compares it and refuses a pin that isn't 64 lowercase hex digits), and every container image by digest; no checkout keeps credentials, and the token is read-only outside the release job.
+* **Pinning:** actions by commit, Zig by SHA-256 on every runner ([.github/zig.sh](.github/zig.sh) compares it and refuses a pin that isn't 64 lowercase hex digits), and every container image by digest; the release containers' `tar`, `gzip`, and `gcc` (which packs and smoke-tests, not builds) are the pinned image's current packages, unpinned; no checkout keeps credentials, and the token is read-only outside the release job.
 * **Releases:** a `vX.Y.Z` tag builds, on each platform's own runner ([.github/dist.sh](.github/dist.sh)), a `zsmbd` archive (the server) and a `zsmbd-dev` archive (libsmbd and [smbd.h](include/smbd.h)), and publishes a GitHub Release with its [CHANGELOG.md](CHANGELOG.md) section and build provenance.
-* **Release gate:** a `tag` job first refuses a tag not on `main` (`refs/remotes/origin/main`), not naming [build.zig.zon](build.zig.zon)'s version, or without a [CHANGELOG.md](CHANGELOG.md) section, so nothing builds or is attested. The release job takes only the eight dist artifacts, exactly two archives each (16), before attesting them; `SHA256SUMS` isn't attested.
+* **Release gate:** a `tag` job first refuses a tag not on `main` (`refs/remotes/origin/main`), not naming [build.zig.zon](build.zig.zon)'s version, or without a [CHANGELOG.md](CHANGELOG.md) section, so nothing builds or is attested; the version is digits and dots, compared as fixed text. The release job takes only the eight dist artifacts, exactly two archives each (16), before attesting them; `SHA256SUMS` isn't attested.
 
 ### How
 
@@ -1372,9 +1372,11 @@ Build targets: macOS and Linux on x86_64 and aarch64.
   running, so Linux-only paths are checked from a Mac.
 - **CI:** the macOS job builds [test/package](test/package/build.zig) from
   [build.zig.zon](build.zig.zon)'s `.paths` alone
-  ([.github/package.sh](.github/package.sh)). [.github/zig.sh](.github/zig.sh)
+  ([.github/package.sh](.github/package.sh)), packed by `git archive` so an
+  untracked file can't hide a missing one. [.github/zig.sh](.github/zig.sh)
   compares the SHA-256 itself; macOS's `sha256sum -c` passes a malformed
-  line.
+  line. Its form check lists the hex digits, as bash 3.2's `[a-f]` can
+  match uppercase.
 - **Releases:** the `tag` job names `refs/remotes/origin/main` in full,
   so a tag called `origin/main` can't stand in. Builds are ReleaseSafe on
   native runners: Fedora (glibc), Alpine (musl), Apple silicon and Intel

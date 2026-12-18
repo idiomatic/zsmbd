@@ -19,9 +19,10 @@ case "$ZIG_VERSION-$zig_arch-$zig_os" in
   *) echo "no pinned SHA-256 for Zig $ZIG_VERSION on $zig_arch-$zig_os" >&2; exit 1 ;;
 esac
 # The hashes are compared here, not by `sha256sum -c`: macOS's accepts
-# (exit 0) a line it finds malformed, such as a short hash.
+# (exit 0) a line it finds malformed, such as a short hash. The digits
+# are listed, not a range: macOS's bash 3.2 lets [a-f] match uppercase.
 case $zig_sha256 in
-  *[!0-9a-f]*) zig_sha256= ;;
+  *[!0123456789abcdef]*) zig_sha256= ;;
 esac
 if [ ${#zig_sha256} -ne 64 ]; then
   echo "the pinned SHA-256 for Zig $ZIG_VERSION on $zig_arch-$zig_os isn't 64 lowercase hex digits" >&2

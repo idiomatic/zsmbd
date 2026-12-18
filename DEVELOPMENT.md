@@ -198,13 +198,8 @@ and fixed the rest. Still open, all minor:
 * **Local and supply chain:** `serve --run-as`'s account can block the
   control socket by making all 36 `.N` names first; `bindIn` sets
   `FD_CLOEXEC` after `socket()`; `madeDir` follows symlinks making
-  directories; under macOS's bash 3.2 an uppercase pin passes zig.sh's
-  form check (the hash comparison still fails it); the tag job matches
-  the version as a regular expression; `package.sh` packs the working
-  tree, not `git archive`; macOS's mount URL buffer can still grow for a
-  one-character host; release builds take the distros' current `tar`,
-  `gzip`, and `gcc`, which [ARCHITECTURE.md](ARCHITECTURE.md) section 12
-  doesn't say; interop prints the console token and passes it in argv.
+  directories; macOS's mount URL buffer can still grow for a
+  one-character host; interop prints the console token and passes it in argv.
 * **Look-alikes:** names differing only by edge spaces or Unicode
   normalization look alike in listings; the console's session map isn't
   constant-time (its tokens are 256-bit).

@@ -38,6 +38,7 @@ All notable changes to zsmbd are documented here. The format follows [Keep a Cha
 - A config file whose read is refused (a FIFO, or a link another user could have made) is reported once, as a file that fails to parse is, keeping the last good contents, rather than reread and logged at every sign-in; a file written while read is read again rather than taken by a prefix; and a config directory replaced while `serve` or `web` runs is followed, where reloads stopped and every change failed as "changed while being edited".
 - Reading a file that holds NT hashes no longer leaves unwiped copies behind: it is read into one buffer of its size, not one that grew.
 - A change whose write failed no longer stays in memory when the file was missing: changes are made to a copy, installed only once written.
+- CI: the release tag's version is compared as fixed text, not a pattern; [zig.sh](.github/zig.sh)'s pin check lists its hex digits, which bash 3.2's `[a-f]` may not; and the package check packs Git's files (`git archive`), so an untracked file can't hide one the repository lacks.
 
 ### Converting from 0.4
 0.5 refuses 0.4's files, naming the first line it can't read. Write one file in their place, mode 0600, line for line:
