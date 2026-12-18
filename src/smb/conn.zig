@@ -2939,3 +2939,10 @@ test "fuzz: frames, compound chains, and credits" {
         }
     }.one, &seeds);
 }
+
+test "a notify's wipe leaves no key copy" {
+    var n: Notify = undefined;
+    @memset(std.mem.asBytes(&n.protection), 0x5c);
+    n.wipe();
+    for (std.mem.asBytes(&n.protection)) |b| try testing.expectEqual(@as(u8, 0), b);
+}

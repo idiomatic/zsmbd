@@ -188,9 +188,7 @@ The round before, of `831ddef`, left R8, R9, and R13 as `Limit:` lines
 and fixed the rest. Still open, all minor:
 
 * **Code:** `auth.putUser` looks up and writes under two lock holds;
-  activity rows' growth and removal
-  re-implement `secret.zig` ([server.zig](src/smb/server.zig),
-  `Watch.append`, `freeRows`); attribute changes by path skip the
+  attribute changes by path skip the
   hard-link check; a share change can match more shares than its own
   for an embedder (`staleOnShare`); TREE_CONNECT walks the root three
   times; `Server.init` wipes its digest key only after returning a copy;
@@ -203,9 +201,7 @@ and fixed the rest. Still open, all minor:
 * **Look-alikes:** names differing only by edge spaces or Unicode
   normalization look alike in listings; the console's session map isn't
   constant-time (its tokens are 256-bit).
-* **Tests:** the activity rows' wipes, `Notify.wipe`, and the activity
-  view's skipping of duplicate session rows are untested; the
-  activity-cost test counts calls to its hook, not work; zsmbt runs its
+* **Tests:** the activity-cost test counts calls to its hook, not work; zsmbt runs its
   notify and CANCEL suites only with AES-CMAC; a `zig build test` run
   once failed in the zsmbd suite without naming the test and passed on
   every rerun (an unconfirmed flake).

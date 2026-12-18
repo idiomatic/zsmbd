@@ -19,6 +19,7 @@ const activity_json = @import("activity_json.zig");
 const accept = @import("../shared/accept.zig");
 const vfs = @import("vfs.zig");
 const fold = @import("../shared/fold.zig");
+const secret = @import("../shared/secret.zig");
 
 /// The settings a host chooses. `setConfig` copies them.
 pub const Config = struct {
@@ -225,30 +226,14 @@ const Watch = struct {
     }
 
     /// One connection's rows. Session rows hold digests, so no buffer is
-    /// given back unwiped: growth (`append`) and removal (`Server.dropWatch`)
-    /// wipe what they leave.
+    /// given back unwiped: growth and freeing go through `secret`, and
+    /// removal (`Server.dropWatch`) wipes the slots it leaves.
     const Rows = std.ArrayList(Watch);
-
-    /// Appends `w` to `rows`, moving them to a larger buffer, and wiping
-    /// the old one, when full.
-    fn append(rows: *Rows, gpa: Allocator, w: Watch) Allocator.Error!void {
-        if (rows.items.len == rows.capacity) {
-            const bigger = try gpa.alloc(Watch, @max(8, rows.capacity * 2));
-            @memcpy(bigger[0..rows.items.len], rows.items);
-            const old = rows.allocatedSlice();
-            std.crypto.secureZero(u8, std.mem.sliceAsBytes(old));
-            gpa.free(old);
-            rows.items = bigger[0..rows.items.len];
-            rows.capacity = bigger.len;
-        }
-        rows.appendAssumeCapacity(w);
-    }
 
     /// Frees and wipes every row of `rows`, and its buffer.
     fn freeRows(rows: *Rows, gpa: Allocator) void {
         for (rows.items) |w| w.free(gpa);
-        std.crypto.secureZero(u8, std.mem.sliceAsBytes(rows.allocatedSlice()));
-        rows.deinit(gpa);
+        secret.deinit(Watch, gpa, rows);
     }
 };
 
@@ -979,7 +964,7 @@ pub const Server = struct {
     fn addRow(srv: *Server, w: Watch) Allocator.Error!void {
         const gop = try srv.watch.getOrPut(srv.gpa, w.conn_id);
         if (!gop.found_existing) gop.value_ptr.* = .empty;
-        Watch.append(gop.value_ptr, srv.gpa, w) catch |e| {
+        secret.append(Watch, srv.gpa, gop.value_ptr, w) catch |e| {
             if (gop.value_ptr.items.len == 0) srv.dropRows(w.conn_id);
             return e;
         };
@@ -1815,4 +1800,42 @@ test "the activity view stays bounded however many trees clients open" {
     try testing.expectEqual(@as(usize, 10_000), shown + first.trees_omitted);
     // The second session either fits or is counted.
     try testing.expectEqual(@as(usize, 1), conn.sessions.len - 1 + conn.sessions_omitted);
+}
+
+test "removing activity rows leaves no digest in the slots they vacate" {
+    var t: conn_mod.TestConn = undefined;
+    try t.init();
+    defer t.deinit();
+    const c = t.conn;
+    // Sessions 7 and 8; dropping 7 moves 8's row down a slot.
+    try t.srv.admitSession(c.id, 7, "hal", @splat(0x5c), false);
+    try t.srv.admitSession(c.id, 8, "art", @splat(0x5d), false);
+    t.srv.unwatchSession(c.id, 7);
+    const rows = t.srv.watch.getPtr(c.id).?;
+    try testing.expectEqual(@as(usize, 1), rows.items.len);
+    try testing.expectEqual(@as(u64, 8), rows.items[0].session_id);
+    const spare = std.mem.sliceAsBytes(rows.allocatedSlice()[rows.items.len..]);
+    for ([_]u8{ 0x5c, 0x5d }) |b| {
+        const digest: [32]u8 = @splat(b);
+        try testing.expect(std.mem.indexOf(u8, spare, &digest) == null);
+    }
+}
+
+test "the activity view lists a reauthenticated session once" {
+    var t: conn_mod.TestConn = undefined;
+    try t.init();
+    defer t.deinit();
+    const c = t.conn;
+    try t.srv.conns.append(testing.allocator, c);
+    // A second SESSION_SETUP on session 7 adds a second row for it.
+    try t.srv.admitSession(c.id, 7, "hal", @splat(1), false);
+    t.srv.watchTree(c.id, 7, 3, "data", "/srv/data", false);
+    try t.srv.admitSession(c.id, 7, "hal", @splat(2), false);
+    try testing.expectEqual(@as(usize, 3), t.srv.watchRows());
+    var a = try t.srv.activity(testing.allocator);
+    defer a.deinit();
+    const sessions = a.connections[0].sessions;
+    try testing.expectEqual(@as(usize, 1), sessions.len);
+    try testing.expectEqual(@as(u64, 7), sessions[0].id);
+    try testing.expectEqual(@as(usize, 1), sessions[0].trees.len);
 }
