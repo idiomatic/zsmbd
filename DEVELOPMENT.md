@@ -223,12 +223,9 @@ fixed, D10 by documenting its split as intended; D14 (the README
 repeating the reference) is settled: its settings and limits tables
 stay, checked by a test, and the rest link to the reference. D15 is
 settled: the reference's limits and control requests, and the example
-config, are checked too. Still open:
+config, are checked too. D12 is fixed: archives' links to what they
+lack go to the repository at the tag. Still open:
 
-* **D12, archives:** the server archive carries the reference,
-  SECURITY.md, and the example config, but the README's links to
-  developer docs (ARCHITECTURE.md, DEVELOPMENT.md, the library's guide)
-  still need the repository.
 * **D16, launchd:** the setup doesn't say whether macOS's File Sharing
   holds port 445, or whether a LaunchDaemon can raise the privacy prompt
   (unknown, unchecked).

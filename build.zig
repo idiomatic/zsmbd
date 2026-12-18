@@ -113,6 +113,12 @@ pub fn build(b: *std.Build) void {
     const zsmbw_tests = b.addTest(.{ .root_module = zsmbw_host.root_module });
     test_step.dependOn(&b.addRunArtifact(zsmbw_tests).step);
     test_step.dependOn(&b.addRunArtifact(c_test).step);
+    // dist.sh's link fixer, run by the release jobs.
+    const distlinks_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path(".github/distlinks.zig"),
+        .target = b.graph.host,
+    }) });
+    test_step.dependOn(&b.addRunArtifact(distlinks_tests).step);
 
     // ARCHITECTURE.md's module dependencies: src/'s imports, read from the build root, and
     // read every run (the files aren't inputs the cache would see).

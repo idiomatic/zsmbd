@@ -153,6 +153,7 @@ docs/
 .github/
   workflows/ci.yml   CI and releases
   dist.sh, zig.sh    release archives; a pinned Zig
+  distlinks.zig      points archives' links at copies or the tag
   package.sh         builds test/package
 ```
 
@@ -1387,8 +1388,11 @@ Build targets: macOS and Linux on x86_64 and aarch64.
   `zsmbd-dev-VERSION-PLATFORM` (`lib/`, [include/smbd.h](include/smbd.h),
   the libsmbd guide), and smoke-tests them: `zsmbd --version`, and
   [smoke.c](test/c/smoke.c) by the system compiler against the packaged
-  `libsmbd.a` (`zig cc` can't link the glibc-2.34 archive). Archives are
-  attested (`gh attestation verify FILE --repo idiomatic/zsmbd`).
+  `libsmbd.a` (`zig cc` can't link the glibc-2.34 archive). Their
+  Markdown's relative links go to the copies, or, for what an archive
+  lacks, to the repository at the tag
+  ([distlinks.zig](.github/distlinks.zig), tested in `zig build test`).
+  Archives are attested (`gh attestation verify FILE --repo idiomatic/zsmbd`).
 - **Floors:** glibc 2.34 is checked on RHEL 9, Ubuntu 22.04, and Debian
   12; musl builds the native target; both stay for `zsmbd-dev`'s
   embedders.

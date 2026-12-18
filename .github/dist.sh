@@ -31,6 +31,14 @@ cp examples/zsmbd.conf "dist/$srv/examples/"
 cp -RP "$stage/lib" "$stage/include" "dist/$dev/"
 cp src/smb/README.md "dist/$dev/README.md"
 cp LICENSE CHANGELOG.md "dist/$dev/"
+# Links to what an archive lacks go to the repository at this release's
+# tag; the rest to the copies.
+repo=${GITHUB_SERVER_URL:-https://github.com}/${GITHUB_REPOSITORY:-idiomatic/zsmbd}/blob/v$version
+zig run .github/distlinks.zig -- "$repo" "dist/$srv" README.md=README.md \
+    LICENSE=LICENSE CHANGELOG.md=CHANGELOG.md SECURITY.md=SECURITY.md \
+    docs/reference.md=docs/reference.md examples/zsmbd.conf=examples/zsmbd.conf
+zig run .github/distlinks.zig -- "$repo" "dist/$dev" src/smb/README.md=README.md \
+    LICENSE=LICENSE CHANGELOG.md=CHANGELOG.md include/smbd.h=include/smbd.h
 
 "dist/$srv/bin/zsmbd" --version
 "${CC:-cc}" -std=c11 -D_DEFAULT_SOURCE -I"dist/$dev/include" test/c/smoke.c \
