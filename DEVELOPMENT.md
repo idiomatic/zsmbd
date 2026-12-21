@@ -224,16 +224,14 @@ covering `ee5299f..709bcb4`). Earlier rounds' findings are fixed or
   map isn't constant-time (its tokens are 256-bit); the activity-cost
   test counts calls to its hook, not work; a `zig build test` run once
   failed in the zsmbd suite without naming the test (an unconfirmed
-  flake).
+  flake, perhaps the CLI's expected messages under `failed command:`,
+  silenced since 2026-12-21).
 
 ### Documentation audit findings
 
 From the documentation audit of `709bcb4` (2026-12-20, covering
 `23f3dfd..709bcb4`); its plain errors are fixed.
 
-* **D17:** `zig build test` prints the CLI tests' expected messages
-  under "failed command", though 0.3.0 silenced them; inferred to be the
-  unconfirmed flake above. Silence them again.
 * **D18:** "any user, on `0.0.0.0` only" for port 445 on macOS is only
   in [ARCHITECTURE.md](ARCHITECTURE.md)'s platform table; the
   reference's File Sharing bullet says any user. Verify the `0.0.0.0`
@@ -241,9 +239,6 @@ From the documentation audit of `709bcb4` (2026-12-20, covering
 * **D19:** long bullets: [ARCHITECTURE.md](ARCHITECTURE.md)'s Layering
   test (about 120 words), and the reference's Logons and Hard links;
   split them.
-* **D20:** [CHANGELOG.md](CHANGELOG.md)'s Unreleased lines on CI, the
-  interop tokens, and the sign-in deadline test aren't user-facing;
-  merge them into one line or drop them before the release.
 * **D21:** checks to add to [test/layering](test/layering/layering.zig):
   code blocks at most 60 columns and relative links resolving;
   [ARCHITECTURE.md](ARCHITECTURE.md) section 3 and the Layout table

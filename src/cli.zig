@@ -2,6 +2,7 @@
 //! the web console; `serve` is in serve.zig.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Db = @import("store/store.zig").Db;
@@ -16,6 +17,13 @@ const textconf = @import("store/textconf.zig");
 /// `help`'s text, also docs/reference.md's Usage block, which
 /// test/layering/ holds identical to it.
 pub const usage = @embedFile("usage.txt");
+
+/// The CLI's messages, on stderr; tests of bad input expect theirs, so
+/// tests print none.
+fn say(comptime fmt: []const u8, args: anytype) void {
+    if (builtin.is_test) return;
+    std.debug.print(fmt, args);
+}
 
 /// The commands, parsed once from the command line.
 pub const Command = enum {
@@ -109,13 +117,13 @@ fn setCmd(c: *Cli) !void {
     const key = c.next() orelse return printSettings(c);
     // An unknown KEY is a mistyped command; a bad VALUE, a refusal.
     const setting = auth.findSetting(key) orelse {
-        std.debug.print("zsmbd: unknown setting {s}\n", .{key});
+        say("zsmbd: unknown setting {s}\n", .{key});
         return error.Usage;
     };
     const raw = c.next() orelse return printSetting(c, setting);
     if (c.next() != null) return error.Usage;
     const value = auth.normalizeSetting(key, raw) catch |e| {
-        std.debug.print("zsmbd: set {s}: {s}\n", .{ key, auth.describe(e) });
+        say("zsmbd: set {s}: {s}\n", .{ key, auth.describe(e) });
         return error.Reported;
     };
     try reaches(c);
@@ -141,7 +149,7 @@ fn printSetting(c: *Cli, s: auth.Setting) !void {
 
 /// Prompts for an SMB password.
 fn readPassword(c: *Cli) ![]u8 {
-    std.debug.print("SMB password: ", .{});
+    say("SMB password: ", .{});
     const stdin = Io.File.stdin();
     // At a terminal, don't echo the password.
     const saved: ?std.posix.termios = if (try stdin.isTty(c.io)) std.posix.tcgetattr(stdin.handle) catch null else null;
@@ -159,18 +167,18 @@ fn readPassword(c: *Cli) ![]u8 {
     const line = (c.stdinReader().takeDelimiter('\n') catch |e| {
         c.wipeStdin();
         if (e == error.StreamTooLong) {
-            std.debug.print("\nzsmbd: a password is at most {d} bytes\n", .{max_password});
+            say("\nzsmbd: a password is at most {d} bytes\n", .{max_password});
             return error.Reported;
         }
         return e;
     }) orelse {
-        std.debug.print("\n", .{});
+        say("\n", .{});
         return error.EmptyPassword;
     };
     // The line is in the reader's buffer; wipe it once copied.
     defer std.crypto.secureZero(u8, line);
     const pw = std.mem.trimEnd(u8, line, "\r");
-    std.debug.print("\n", .{});
+    say("\n", .{});
     return c.gpa.dupe(u8, pw);
 }
 
@@ -258,7 +266,7 @@ fn userCmd(c: *Cli) !void {
 
 /// Says a name that may have been mistyped added a user or share.
 fn noteAdded(kind: []const u8, name: []const u8) void {
-    std.debug.print("zsmbd: added {s} {s}\n", .{ kind, name });
+    say("zsmbd: added {s} {s}\n", .{ kind, name });
 }
 
 fn listUsers(c: *Cli) !void {
@@ -346,7 +354,7 @@ fn shareCmd(c: *Cli) !void {
     var bad: []const u8 = "";
     const opts = textconf.shareOptions(words, &bad) catch |e| switch (e) {
         error.UnknownOption, error.RepeatedOption => {
-            std.debug.print("zsmbd: `{s}`: {s}\n", .{ textconf.optionWord(bad), optionProblem(e, bad, rest) });
+            say("zsmbd: `{s}`: {s}\n", .{ textconf.optionWord(bad), optionProblem(e, bad, rest) });
             return error.Usage;
         },
         else => |x| return x,
@@ -444,15 +452,15 @@ fn listFromServe(c: *Cli, what: control.List) !bool {
         .same => {},
         .no_server => return false,
         .elsewhere => {
-            std.debug.print("zsmbd: warning: the serve answering on {s} reads another store, so this is the file's list{s}\n", .{ path, missing });
+            say("zsmbd: warning: the serve answering on {s} reads another store, so this is the file's list{s}\n", .{ path, missing });
             return false;
         },
         .denied => {
-            std.debug.print("zsmbd: warning: a running serve couldn't be asked (permission denied on {s}){s}\n", .{ path, missing });
+            say("zsmbd: warning: a running serve couldn't be asked (permission denied on {s}){s}\n", .{ path, missing });
             return false;
         },
         .refused, .failed => |why| {
-            std.debug.print("zsmbd: warning: a running serve couldn't say which file it reads ({s}){s}\n", .{ why, missing });
+            say("zsmbd: warning: a running serve couldn't say which file it reads ({s}){s}\n", .{ why, missing });
             return false;
         },
     }
@@ -466,12 +474,12 @@ fn listFromServe(c: *Cli, what: control.List) !bool {
                 .activity, .sources => unreachable,
             };
             if (printed) return true;
-            std.debug.print("zsmbd: warning: the running serve sent a list that can't be read{s}\n", .{missing});
+            say("zsmbd: warning: the running serve sent a list that can't be read{s}\n", .{missing});
         },
         .no_server => return false,
-        .denied => std.debug.print("zsmbd: warning: a running serve couldn't be asked (permission denied on {s}){s}\n", .{ path, missing }),
-        .refused => |why| std.debug.print("zsmbd: warning: the running serve couldn't list its {t}: {s}{s}\n", .{ what, why, missing }),
-        .failed => |why| std.debug.print("zsmbd: warning: a running serve couldn't be asked ({s}){s}\n", .{ why, missing }),
+        .denied => say("zsmbd: warning: a running serve couldn't be asked (permission denied on {s}){s}\n", .{ path, missing }),
+        .refused => |why| say("zsmbd: warning: the running serve couldn't list its {t}: {s}{s}\n", .{ what, why, missing }),
+        .failed => |why| say("zsmbd: warning: a running serve couldn't be asked ({s}){s}\n", .{ why, missing }),
     }
     return false;
 }
@@ -544,15 +552,15 @@ fn reaches(c: *Cli) !void {
         .same, .no_server, .denied => {},
         .elsewhere => |theirs| {
             var msg: [2 * std.fs.max_path_bytes + 256]u8 = undefined;
-            std.debug.print("zsmbd: {s}\n", .{control.elsewhereMessage(&msg, theirs, mine)});
+            say("zsmbd: {s}\n", .{control.elsewhereMessage(&msg, theirs, mine)});
             return error.Reported;
         },
         .refused => |why| {
-            std.debug.print("zsmbd: nothing was changed: the running serve couldn't say which file it reads: {s}; --socket none skips asking\n", .{why});
+            say("zsmbd: nothing was changed: the running serve couldn't say which file it reads: {s}; --socket none skips asking\n", .{why});
             return error.Reported;
         },
         .failed => |why| {
-            std.debug.print("zsmbd: nothing was changed: the running serve couldn't be asked which file it reads ({s}); --socket none skips asking\n", .{why});
+            say("zsmbd: nothing was changed: the running serve couldn't be asked which file it reads ({s}); --socket none skips asking\n", .{why});
             return error.Reported;
         },
     }
@@ -565,11 +573,11 @@ fn tell(c: *Cli, req: control.Request) void {
     const path = c.control orelse return;
     var reply: [control.reply_max]u8 = undefined;
     switch (control.notify(c.io, path, req, &reply) catch return) {
-        .done => |n| if (n > 0) std.debug.print("zsmbd: {s}: {d} connection{s} dropped; each reconnects under the new rules\n", .{ subject(req), n, if (n == 1) "" else "s" }),
+        .done => |n| if (n > 0) say("zsmbd: {s}: {d} connection{s} dropped; each reconnects under the new rules\n", .{ subject(req), n, if (n == 1) "" else "s" }),
         .no_server => {},
-        .refused => |why| std.debug.print("zsmbd: warning: the change is saved, but the running server didn't apply it: {s}\n", .{why}),
-        .denied => std.debug.print("zsmbd: warning: a running server was not told (permission denied on {s}); the change reaches clients on their next connection\n", .{path}),
-        .failed => |why| std.debug.print("zsmbd: warning: a running server was not told: {s}\n", .{why}),
+        .refused => |why| say("zsmbd: warning: the change is saved, but the running server didn't apply it: {s}\n", .{why}),
+        .denied => say("zsmbd: warning: a running server was not told (permission denied on {s}); the change reaches clients on their next connection\n", .{path}),
+        .failed => |why| say("zsmbd: warning: a running server was not told: {s}\n", .{why}),
     }
 }
 
@@ -596,7 +604,7 @@ fn webCmd(c: *Cli) !void {
     };
     // The terminal, not the log: the link signs in.
     var link: [128]u8 = undefined;
-    std.debug.print("\n  Web console: sign in at {s}\n\n", .{admin.signInLink(&link) orelse "?"});
+    say("\n  Web console: sign in at {s}\n\n", .{admin.signInLink(&link) orelse "?"});
     try shutdown.install();
     shutdown.wait(c.io);
 }
