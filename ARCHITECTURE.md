@@ -1345,7 +1345,7 @@ callback).
 | Case sensitivity | usually sensitive; the resolver falls back to a case-insensitive scan | APFS usually insensitive; the fallback rarely runs |
 | Walking directories | `O_PATH` | `O_SEARCH` (`O_EXEC`; unverified on macOS 13, falling back to read-only) |
 | `--run-as` lookup (`getpwnam`) | glibc: NSS; musl: `/etc/passwd` and `/etc/group` only (inferred, untested) | the system's user database |
-| Port 445 | root (then `serve --run-as`) or `CAP_NET_BIND_SERVICE` | any user, on `0.0.0.0` only; File Sharing must be off (launchd holds 445 while it's on); `smbutil view` works only on 445 |
+| Port 445 | root (then `serve --run-as`) or `CAP_NET_BIND_SERVICE` | any user, at `0.0.0.0` or `[::]` only (macOS 27.2); File Sharing must be off (launchd holds 445 while it's on); `smbutil view` works only on 445 |
 
 Build targets: macOS and Linux on x86_64 and aarch64.
 

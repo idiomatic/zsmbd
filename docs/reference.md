@@ -172,7 +172,7 @@ a link when it starts.
 
 ## serve
 * **Defaults:** SMB `0.0.0.0:445` for root, else `:4450`.
-* **File Sharing:** on macOS, launchd holds port 445 (IPv4 and IPv6) while File Sharing is on, `smbd` running or not, so `serve` can't listen there; its error says to turn File Sharing off. With it off, any user may listen on 445 (macOS 27.2).
+* **File Sharing:** on macOS, launchd holds port 445 (IPv4 and IPv6) while File Sharing is on, `smbd` running or not, so `serve` can't listen there; its error says to turn File Sharing off. With it off, any user may listen on 445 at the wildcard addresses (`0.0.0.0`, `[::]`); a particular address, loopback included, needs root (macOS 27.2).
 * **Ephemeral shares:** `serve --share 'NAME PATH [OPTION...]'`, a share line without its `share` (split and quoted as the file is; PATH always second, and may be relative), live in memory; nothing changes or deletes them (the console answers 409 and disables their controls). One given a stored share's name, or a missing directory, is refused, and `serve` exits 1; a malformed one is a usage error (§4).
 * **Privileges:** as root, `serve --run-as NAME` raises `RLIMIT_NOFILE`, binds SMB, makes the control socket and gives it to NAME (never through a path NAME could redirect; if a step fails there is no socket and `serve` warns), then calls `initgroups`, `setgid`, and `setuid` and verifies them (real and effective IDs NAME's; `setuid(0)` fails) before handling any request. NAME must be able to read `--config` (else exit 1); `--config -` is read before the drop (§2).
 * **--run-as NAME:** a user name (empty is a usage error); naming yourself is a no-op; naming another user without root exits 1. A root `serve` without `--run-as` warns once.

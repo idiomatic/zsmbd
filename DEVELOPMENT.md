@@ -26,7 +26,7 @@ accepted as a limit (noted where it applies, with why).
 | Security review | Untrusted SMB clients (before and after signing in), share confinement and symlink races, authentication and crypto, resource limits, the web console, the control socket, secrets at rest, and the CI and release supply chain | 2026-12-20 | `709bcb4` |
 | Code review | libsmbd and zsmbd: correctness, clarity, and conformance to [docs/reference.md](docs/reference.md) and the [specifications](docs/specifications/README.md) | 2026-12-20 | `709bcb4` |
 | Documentation audit | Every document against current behavior and [docs/reference.md](docs/reference.md) | 2026-12-20 | `709bcb4` |
-| Interoperability | Current macOS (`mount_smbfs`) and Windows (mapped drives) clients in VMs, running `zsmbw client` ([test/clients](test/clients/README.md)), and Finder and Explorer by hand, with captures; [test/interop](test/interop/README.md) covers Linux in CI; `zsmbt` under `--profile samba` and `--profile windows` against those servers | 2026-12-18 (macOS 27.2, Windows 11: `zsmbw client` signed and encrypted, and the README's LaunchDaemon on macOS, at `641347e`; `serve --run-as` as root last at `67de542`, Finder and Explorer by hand at `633ee8f`) | `641347e` |
+| Interoperability | Current macOS (`mount_smbfs`) and Windows (mapped drives) clients in VMs, running `zsmbw client` ([test/clients](test/clients/README.md)), and Finder and Explorer by hand, with captures; [test/interop](test/interop/README.md) covers Linux in CI; `zsmbt` under `--profile samba` and `--profile windows` against those servers | 2026-12-21 (`zsmbw client` signed and encrypted: macOS 27.2, 36 passed, 5 skipped each; Windows 11, 35 passed, 4 skipped each; in macOS 27.2, `serve --run-as` as root and port 445 by address; the README's LaunchDaemon last at `641347e`, Finder and Explorer by hand at `633ee8f`) | `e27459f` |
 | Performance baseline | Sequential read and write throughput (signed and encrypted), metadata-heavy work (Finder listings, `git status`, `rsync`), server-side copies, and latency by connection count, from Linux and macOS clients; profile the hot paths; record the numbers here ([Performance baseline](#performance-baseline)) | 2026-12-07 (Linux and macOS clients; no Finder) | `d8b36fb` |
 | Crash consistency | Kill `serve` at many points (mid-write, mid-rename, during a config-file rewrite, with delete-on-close pending); check the store, the text files, and the shares afterward, and that clients reconnect | Never | |
 | Fuzzing campaign | Long ReleaseSafe `--fuzz` runs of every target ([Fuzzing](#fuzzing)), on macOS and Linux, beyond CI's weekly 5 hours; triage and fix what's found | Never | |
@@ -213,10 +213,6 @@ covering `ee5299f..709bcb4`). Earlier rounds' findings are fixed or
 From the documentation audit of `709bcb4` (2026-12-20, covering
 `23f3dfd..709bcb4`); its plain errors are fixed.
 
-* **D18:** "any user, on `0.0.0.0` only" for port 445 on macOS is only
-  in [ARCHITECTURE.md](ARCHITECTURE.md)'s platform table; the
-  reference's File Sharing bullet says any user. Verify the `0.0.0.0`
-  part in a VM, then state it in the reference or drop it.
 * **D21:** still unchecked: [DEVELOPMENT.md](DEVELOPMENT.md)'s Layout
   table (directories, which rarely move); [SECURITY.md](SECURITY.md)'s
   frame and RPC limits (4 MiB + 64 KiB, 256 KiB, 64 KiB); the
