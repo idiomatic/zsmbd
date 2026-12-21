@@ -1128,6 +1128,39 @@ test "a broken file's refusals name its line" {
     try testing.expectError(error.Store, Conf.open(testing.allocator, testing.io, path, null));
 }
 
+test "a file that can't be checked keeps its last good contents, reported" {
+    // Root reaches the directory whatever its mode.
+    if (std.c.geteuid() == 0) return error.SkipZigTest;
+    const saved = quiet();
+    defer testing.log_level = saved;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "d", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "d/zsmbd.conf", .data = "set workgroup HOME\n" });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    var p: Problem = .{};
+    const c = try Conf.open(testing.allocator, io, try tmpPath(&tmp, &buf, "d/zsmbd.conf"), &p);
+    defer c.close();
+    // Its directory's path can no longer be looked up.
+    // Through its parent: once it is 000, its own descriptor can't.
+    try tmp.parent_dir.setFilePermissions(io, &tmp.sub_path, .fromMode(0o000), .{});
+    defer tmp.parent_dir.setFilePermissions(io, &tmp.sub_path, .fromMode(0o755), .{}) catch {};
+    for (0..2) |_| {
+        const v = (try c.getSetting(testing.allocator, "workgroup")).?;
+        defer testing.allocator.free(v);
+        try testing.expectEqualStrings("HOME", v);
+    }
+    try testing.expect(std.mem.indexOf(u8, p.text(), "cannot check") != null);
+    try testing.expectError(error.Store, c.setSetting("workgroup", "PERIHELION"));
+    // Reachable again, it is read again, and changes go through.
+    try tmp.parent_dir.setFilePermissions(io, &tmp.sub_path, .fromMode(0o755), .{});
+    try c.setSetting("workgroup", "PERIHELION");
+    const v = (try c.getSetting(testing.allocator, "workgroup")).?;
+    defer testing.allocator.free(v);
+    try testing.expectEqualStrings("PERIHELION", v);
+}
+
 test "an entry the file can't hold is refused, and nothing changes" {
     const saved = quiet();
     defer testing.log_level = saved;

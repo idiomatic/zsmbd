@@ -47,6 +47,8 @@ pub const File = struct {
     report: ?*Problem,
     /// Why the file is `broken`, with its line, for each refused change.
     parse_error: Problem = .{},
+    /// The last look for a change failed (`changed`), and was reported.
+    unchecked: bool = false,
 
     /// Opens the file's directory if it exists; a missing one is created
     /// by the first write, so a mistyped path read by a command that
@@ -64,11 +66,15 @@ pub const File = struct {
     /// The directory, opened now if it has appeared since; null while it
     /// doesn't exist.
     fn existingDir(f: *File) Error!?Io.Dir {
+        return f.dirNow() catch |e| ioFail(f.report, e, "cannot open", f.dir_path);
+    }
+
+    /// `existingDir`, its failure unreported.
+    fn dirNow(f: *File) Io.Dir.OpenError!?Io.Dir {
         if (f.dir) |d| return d;
         f.dir = Io.Dir.cwd().openDir(f.io, f.dir_path, .{}) catch |e| switch (e) {
             error.FileNotFound => return null,
-            error.Canceled => return error.Canceled,
-            else => return fail(f.report, "cannot open {s}: {s}", .{ f.dir_path, @errorName(e) }),
+            else => |x| return x,
         };
         return f.dir;
     }
@@ -76,7 +82,7 @@ pub const File = struct {
     /// The directory, created if missing (for a write).
     fn madeDir(f: *File) Error!Io.Dir {
         if (try f.existingDir()) |d| return d;
-        Io.Dir.cwd().createDirPath(f.io, f.dir_path) catch |e| return f.ioFail(e, "cannot create", f.dir_path);
+        Io.Dir.cwd().createDirPath(f.io, f.dir_path) catch |e| return ioFail(f.report, e, "cannot create", f.dir_path);
         return try f.existingDir() orelse fail(f.report, "cannot open {s}: it vanished", .{f.dir_path});
     }
 
@@ -90,7 +96,7 @@ pub const File = struct {
         if (try f.existingDir()) |d| {
             if (d.realPathFile(f.io, f.name, &buf)) |n| return gpa.dupe(u8, buf[0..n]) else |e| switch (e) {
                 error.FileNotFound => {},
-                else => return f.ioFail(e, "cannot resolve", f.path),
+                else => return ioFail(f.report, e, "cannot resolve", f.path),
             }
         }
         // The path made absolute, then its longest existing prefix resolved.
@@ -106,15 +112,15 @@ pub const File = struct {
                 return std.fmt.allocPrint(gpa, "{s}{s}{s}", .{ buf[0..n], sep, rest });
             } else |e| switch (e) {
                 error.FileNotFound => head = std.fs.path.dirname(head) orelse return fail(f.report, "cannot resolve {s}", .{f.path}),
-                else => return f.ioFail(e, "cannot resolve", f.path),
+                else => return ioFail(f.report, e, "cannot resolve", f.path),
             }
         }
     }
 
     /// Reports an I/O failure on `what`, passing `Canceled` through.
-    fn ioFail(f: *File, e: anyerror, comptime verb: []const u8, what: []const u8) Error {
+    fn ioFail(to: ?*Problem, e: anyerror, comptime verb: []const u8, what: []const u8) Error {
         if (e == error.Canceled) return error.Canceled;
-        return fail(f.report, verb ++ " {s}: {s}", .{ what, @errorName(e) });
+        return fail(to, verb ++ " {s}: {s}", .{ what, @errorName(e) });
     }
 
     /// Notes that the file doesn't parse, for `writable` to repeat; the
@@ -131,13 +137,14 @@ pub const File = struct {
 
     /// The file's stamp now, through the directory held, reopened first
     /// if the path's directory was replaced since (removed and made again,
-    /// or a link to it moved), so a change there is still seen.
-    pub fn current(f: *File) Error!Stamp {
+    /// or a link to it moved), so a change there is still seen. A failure
+    /// is returned unreported; `changed` reports it.
+    pub fn current(f: *File) !Stamp {
         try f.dropReplacedDir();
-        const d = try f.existingDir() orelse return .{};
+        const d = try f.dirNow() orelse return .{};
         const st = d.statFile(f.io, f.name, .{}) catch |e| switch (e) {
             error.FileNotFound => return .{},
-            else => return f.ioFail(e, "cannot stat", f.path),
+            else => |x| return x,
         };
         return .{ .inode = @intCast(st.inode), .size = st.size, .mtime = st.mtime.nanoseconds, .exists = true };
     }
@@ -145,13 +152,12 @@ pub const File = struct {
     /// Closes the directory held when `dir_path` no longer names it (by
     /// inode and change time, as an inode may be reused), for
     /// `existingDir` to open the one there now.
-    fn dropReplacedDir(f: *File) Error!void {
+    fn dropReplacedDir(f: *File) !void {
         const d = f.dir orelse return;
-        const held = d.stat(f.io) catch |e| return f.ioFail(e, "cannot stat", f.dir_path);
+        const held = try d.stat(f.io);
         const there = Io.Dir.cwd().statFile(f.io, f.dir_path, .{}) catch |e| switch (e) {
             error.FileNotFound => null,
-            error.Canceled => return error.Canceled,
-            else => return f.ioFail(e, "cannot stat", f.dir_path),
+            else => |x| return x,
         };
         if (there) |t| if (t.inode == held.inode and t.ctime.nanoseconds == held.ctime.nanoseconds) return;
         d.close(f.io);
@@ -166,19 +172,29 @@ pub const File = struct {
     /// user could have made to a file only root may read. A read refused
     /// is reported once, as a file that doesn't parse is (`markBroken`):
     /// lookups keep the last good contents, and changes are refused, until
-    /// the file changes again.
+    /// the file changes again. So is a failed look for a change, until a
+    /// look succeeds, when the file is read again.
     pub fn changed(f: *File) Error!?[]u8 {
-        const s = try f.current();
+        const s = f.current() catch |e| {
+            if (e == error.Canceled) return error.Canceled;
+            if (!f.unchecked) {
+                f.unchecked = true;
+                fail(&f.parse_error, "cannot check {s} for changes: {s}", .{ f.path, @errorName(e) }) catch {};
+                f.markBroken();
+            }
+            return null;
+        };
+        if (f.unchecked) {
+            f.unchecked = false;
+            // No real file has inode 0: read what's there now.
+            f.stamp = .{ .exists = true };
+        }
         if (std.meta.eql(s, f.stamp)) return null;
         if (!s.exists) {
             f.stamp = s;
             return try f.gpa.alloc(u8, 0);
         }
-        const report = f.report;
-        f.report = &f.parse_error;
-        const text = f.readNow();
-        f.report = report;
-        return text catch |e| switch (e) {
+        return f.readNow(&f.parse_error) catch |e| switch (e) {
             error.Store => {
                 f.stamp = s;
                 f.markBroken();
@@ -190,29 +206,29 @@ pub const File = struct {
 
     /// The file's contents, read as `changed` describes; its stamp, as
     /// read, becomes `stamp`.
-    fn readNow(f: *File) Error![]u8 {
+    fn readNow(f: *File, to: ?*Problem) Error![]u8 {
         var name_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const t = try f.target("cannot read", &name_buf);
+        const t = try f.target(to, "cannot read", &name_buf);
         defer t.dir.close(f.io);
-        const file = try f.openRegular(t.dir, t.name) orelse
-            return fail(f.report, "cannot read {s}: it vanished while being read; try again", .{f.path});
+        const file = try f.openRegular(to, t.dir, t.name) orelse
+            return fail(to, "cannot read {s}: it vanished while being read; try again", .{f.path});
         defer file.close(f.io);
-        const st = file.stat(f.io) catch |e| return f.ioFail(e, "cannot stat", f.path);
-        if (st.kind != .file) return fail(f.report, "cannot read {s}: it isn't a regular file", .{f.path});
+        const st = file.stat(f.io) catch |e| return ioFail(to, e, "cannot stat", f.path);
+        if (st.kind != .file) return fail(to, "cannot read {s}: it isn't a regular file", .{f.path});
         if (st.nlink > 1 and !trust.linksTrusted(t.dir_owner.uid, t.dir_owner.mode, std.c.geteuid()))
-            return fail(f.report, "cannot read {s}: it has another hard link, and another user can write its directory", .{f.path});
-        if (st.size > max_file) return fail(f.report, "cannot read {s}: it is over {d} bytes", .{ f.path, max_file });
+            return fail(to, "cannot read {s}: it has another hard link, and another user can write its directory", .{f.path});
+        if (st.size > max_file) return fail(to, "cannot read {s}: it is over {d} bytes", .{ f.path, max_file });
         // In one buffer of the file's size, read straight into: it holds
         // hashes, and a buffer that grew would leave copies behind.
         const text = try f.gpa.alloc(u8, @intCast(st.size));
         errdefer wipeFree(f.gpa, text);
-        const n = file.readPositionalAll(f.io, text, 0) catch |e| return f.ioFail(e, "cannot read", f.path);
+        const n = file.readPositionalAll(f.io, text, 0) catch |e| return ioFail(to, e, "cannot read", f.path);
         // Cut short, or written to, since the stat: changed while read,
         // as a later look will see. A file that grew would otherwise
         // load a prefix (a share line without its `ro`, say).
-        const after = file.stat(f.io) catch |e| return f.ioFail(e, "cannot stat", f.path);
+        const after = file.stat(f.io) catch |e| return ioFail(to, e, "cannot stat", f.path);
         if (n != text.len or after.size != st.size or after.mtime.nanoseconds != st.mtime.nanoseconds)
-            return fail(f.report, "cannot read {s}: it changed while being read; try again", .{f.path});
+            return fail(to, "cannot read {s}: it changed while being read; try again", .{f.path});
         // The file read, which a write must still find there.
         f.stamp = .{ .inode = @intCast(st.inode), .size = st.size, .mtime = st.mtime.nanoseconds, .exists = true };
         return text;
@@ -221,9 +237,9 @@ pub const File = struct {
     /// `name` in `dir` opened for reading, never through a symbolic link,
     /// without waiting for a FIFO's writer or taking a terminal; null if
     /// it is gone. Not through `Io`, which can't open without waiting.
-    fn openRegular(f: *File, dir: Io.Dir, name: []const u8) Error!?Io.File {
+    fn openRegular(f: *File, to: ?*Problem, dir: Io.Dir, name: []const u8) Error!?Io.File {
         var z: [std.fs.max_path_bytes:0]u8 = undefined;
-        if (name.len >= z.len) return fail(f.report, "cannot read {s}: name too long", .{f.path});
+        if (name.len >= z.len) return fail(to, "cannot read {s}: name too long", .{f.path});
         @memcpy(z[0..name.len], name);
         z[name.len] = 0;
         const fd = while (true) {
@@ -232,8 +248,8 @@ pub const File = struct {
             switch (std.c.errno(r)) {
                 .INTR => continue,
                 .NOENT => return null,
-                .LOOP => return fail(f.report, "cannot read {s}: it changed to a symbolic link while being read", .{f.path}),
-                else => |e| return fail(f.report, "cannot read {s}: {s}", .{ f.path, @tagName(e) }),
+                .LOOP => return fail(to, "cannot read {s}: it changed to a symbolic link while being read", .{f.path}),
+                else => |e| return fail(to, "cannot read {s}: {s}", .{ f.path, @tagName(e) }),
             }
         };
         const file: Io.File = .{ .handle = fd, .flags = .{ .nonblocking = false } };
@@ -242,7 +258,7 @@ pub const File = struct {
         const nonblock: c_int = @bitCast(@as(u32, @bitCast(std.c.O{ .NONBLOCK = true })));
         if (fl < 0 or std.c.fcntl(fd, std.c.F.SETFL, fl & ~nonblock) < 0) {
             file.close(f.io);
-            return fail(f.report, "cannot read {s}: it can't be read", .{f.path});
+            return fail(to, "cannot read {s}: it can't be read", .{f.path});
         }
         return file;
     }
@@ -271,7 +287,7 @@ pub const File = struct {
         f.stamp = .{};
         _ = try f.madeDir();
         var name_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const t = try f.target("cannot write", &name_buf);
+        const t = try f.target(f.report, "cannot write", &name_buf);
         defer t.dir.close(f.io);
         // The change was made to what was read: replacing anything else
         // would put its lines (as root, perhaps another file's) here.
@@ -279,7 +295,7 @@ pub const File = struct {
             .{ .inode = @intCast(st.inode), .size = st.size, .mtime = st.mtime.nanoseconds, .exists = true }
         else |e| switch (e) {
             error.FileNotFound => .{},
-            else => return f.ioFail(e, "cannot stat", f.path),
+            else => return ioFail(f.report, e, "cannot stat", f.path),
         };
         // Its inode, size, and modification time, as inodes are reused.
         if (!std.meta.eql(now, read))
@@ -291,22 +307,22 @@ pub const File = struct {
         if (!own_dir) new_mode &= ~@as(std.posix.mode_t, 0o022);
         const owner: ?Owned = if (euid != 0) null else if (!own_dir) t.dir_owner else old;
         var af = t.dir.createFileAtomic(f.io, t.name, .{ .replace = true, .permissions = .fromMode(new_mode) }) catch |e|
-            return f.ioFail(e, "cannot write", f.path);
+            return ioFail(f.report, e, "cannot write", f.path);
         defer af.deinit(f.io);
         // Exactly, whatever the umask.
-        af.file.setPermissions(f.io, .fromMode(new_mode)) catch |e| return f.ioFail(e, "cannot set the mode of", f.path);
+        af.file.setPermissions(f.io, .fromMode(new_mode)) catch |e| return ioFail(f.report, e, "cannot set the mode of", f.path);
         if (owner) |o| {
-            af.file.setOwner(f.io, o.uid, o.gid) catch |e| return f.ioFail(e, "cannot set the owner of", f.path);
+            af.file.setOwner(f.io, o.uid, o.gid) catch |e| return ioFail(f.report, e, "cannot set the owner of", f.path);
         }
-        af.file.writeStreamingAll(f.io, data) catch |e| return f.ioFail(e, "cannot write", f.path);
+        af.file.writeStreamingAll(f.io, data) catch |e| return ioFail(f.report, e, "cannot write", f.path);
         // On disk before it takes the old file's place, or a crash could
         // leave an empty or cut-short file there.
-        af.file.sync(f.io) catch |e| return f.ioFail(e, "cannot write", f.path);
+        af.file.sync(f.io) catch |e| return ioFail(f.report, e, "cannot write", f.path);
         // What was written, which the next look must find to see no change:
         // its own descriptor's stamp, not whatever another writer put there
         // since.
-        const wrote = af.file.stat(f.io) catch |e| return f.ioFail(e, "cannot stat", f.path);
-        af.replace(f.io) catch |e| return f.ioFail(e, "cannot replace", f.path);
+        const wrote = af.file.stat(f.io) catch |e| return ioFail(f.report, e, "cannot stat", f.path);
+        af.replace(f.io) catch |e| return ioFail(f.report, e, "cannot replace", f.path);
         // And the rename, or a crash could bring the old file back.
         if (!syncDir(t.dir)) return fail(f.report, "cannot sync the directory of {s}; the change is written but may not survive a crash", .{f.path});
         f.stamp = .{ .inode = @intCast(wrote.inode), .size = wrote.size, .mtime = wrote.mtime.nanoseconds, .exists = true };
@@ -336,7 +352,7 @@ pub const File = struct {
     /// symbolic link by the kernel, as realpath(3) resolves it, but
     /// following a link only where root or this process's user put it.
     /// The name is kept in `buf`.
-    fn target(f: *File, comptime verb: []const u8, buf: *[std.fs.max_path_bytes]u8) Error!Target {
+    fn target(f: *File, to: ?*Problem, comptime verb: []const u8, buf: *[std.fs.max_path_bytes]u8) Error!Target {
         const io = f.io;
         const self = std.c.geteuid();
         var phys: std.ArrayList(u8) = .empty;
@@ -345,13 +361,13 @@ pub const File = struct {
             try phys.append(f.gpa, '/');
         } else {
             var cwd: [std.fs.max_path_bytes]u8 = undefined;
-            const r = std.c.getcwd(&cwd, cwd.len) orelse return fail(f.report, "cannot resolve {s}: no current directory", .{f.path});
+            const r = std.c.getcwd(&cwd, cwd.len) orelse return fail(to, "cannot resolve {s}: no current directory", .{f.path});
             try phys.appendSlice(f.gpa, std.mem.sliceTo(r, 0));
         }
         var todo = try f.gpa.dupe(u8, f.path);
         defer f.gpa.free(todo);
         var pos: usize = 0;
-        var dir = try f.openPhysical(phys.items);
+        var dir = try f.openPhysical(to, phys.items);
         errdefer dir.close(io);
         var links: usize = 0;
         var via_link = false;
@@ -363,15 +379,15 @@ pub const File = struct {
             const last = std.mem.trim(u8, todo[rest_at..], "/").len == 0;
             pos = rest_at;
             if (comp.len == 0 or std.mem.eql(u8, comp, ".")) {
-                if (last) return fail(f.report, verb ++ " {s}: expected a file name", .{f.path});
+                if (last) return fail(to, verb ++ " {s}: expected a file name", .{f.path});
                 continue;
             }
             if (std.mem.eql(u8, comp, "..")) {
-                if (last) return fail(f.report, verb ++ " {s}: expected a file name", .{f.path});
+                if (last) return fail(to, verb ++ " {s}: expected a file name", .{f.path});
                 // `phys` is physical, so its parent is lexical.
                 const slash = std.mem.lastIndexOfScalar(u8, phys.items, '/').?;
                 phys.shrinkRetainingCapacity(@max(slash, 1));
-                const up = try f.openPhysical(phys.items);
+                const up = try f.openPhysical(to, phys.items);
                 dir.close(io);
                 dir = up;
                 continue;
@@ -380,22 +396,22 @@ pub const File = struct {
                 error.FileNotFound => {
                     // A new file, unless a link led here: replacing a
                     // link to nothing would quietly make it a file.
-                    if (!last) return fail(f.report, verb ++ " {s}: {s}/{s} doesn't exist", .{ f.path, phys.items, comp });
-                    if (via_link) return fail(f.report, verb ++ " {s}: it is a symbolic link to a missing file", .{f.path});
-                    return f.found(dir, comp, buf);
+                    if (!last) return fail(to, verb ++ " {s}: {s}/{s} doesn't exist", .{ f.path, phys.items, comp });
+                    if (via_link) return fail(to, verb ++ " {s}: it is a symbolic link to a missing file", .{f.path});
+                    return f.found(to, dir, comp, buf);
                 },
-                else => return f.ioFail(e, "cannot resolve", f.path),
+                else => return ioFail(to, e, "cannot resolve", f.path),
             };
             switch (st.kind) {
                 .sym_link => {
-                    const d = try f.dirOwner(dir);
+                    const d = try f.dirOwner(to, dir);
                     if (!trust.linksTrusted(d.uid, d.mode, self))
-                        return fail(f.report, verb ++ " {s}: it goes through a symbolic link in {s}, which another user can write", .{ f.path, phys.items });
+                        return fail(to, verb ++ " {s}: it goes through a symbolic link in {s}, which another user can write", .{ f.path, phys.items });
                     links += 1;
-                    if (links > max_links) return fail(f.report, verb ++ " {s}: too many symbolic links", .{f.path});
+                    if (links > max_links) return fail(to, verb ++ " {s}: too many symbolic links", .{f.path});
                     var t: [std.fs.max_path_bytes]u8 = undefined;
-                    const n = dir.readLink(io, comp, &t) catch |e| return f.ioFail(e, "cannot resolve", f.path);
-                    if (n == 0) return fail(f.report, verb ++ " {s}: it is a symbolic link to a missing file", .{f.path});
+                    const n = dir.readLink(io, comp, &t) catch |e| return ioFail(to, e, "cannot resolve", f.path);
+                    if (n == 0) return fail(to, verb ++ " {s}: it is a symbolic link to a missing file", .{f.path});
                     if (last) via_link = true;
                     // The target, then what was left after the link.
                     const next = try std.fmt.allocPrint(f.gpa, "{s}/{s}", .{ t[0..n], todo[rest_at..] });
@@ -405,49 +421,49 @@ pub const File = struct {
                     if (t[0] == '/') {
                         phys.clearRetainingCapacity();
                         try phys.append(f.gpa, '/');
-                        const top = try f.openPhysical("/");
+                        const top = try f.openPhysical(to, "/");
                         dir.close(io);
                         dir = top;
                     }
                 },
                 .directory => {
-                    if (last) return fail(f.report, verb ++ " {s}: it is a directory", .{f.path});
-                    const next = dir.openDir(io, comp, .{ .follow_symlinks = false }) catch |e| return f.ioFail(e, "cannot open", f.path);
+                    if (last) return fail(to, verb ++ " {s}: it is a directory", .{f.path});
+                    const next = dir.openDir(io, comp, .{ .follow_symlinks = false }) catch |e| return ioFail(to, e, "cannot open", f.path);
                     dir.close(io);
                     dir = next;
                     if (phys.items.len > 1) try phys.append(f.gpa, '/');
                     try phys.appendSlice(f.gpa, comp);
                 },
                 else => {
-                    if (!last) return fail(f.report, verb ++ " {s}: {s}/{s} isn't a directory", .{ f.path, phys.items, comp });
-                    return f.found(dir, comp, buf);
+                    if (!last) return fail(to, verb ++ " {s}: {s}/{s} isn't a directory", .{ f.path, phys.items, comp });
+                    return f.found(to, dir, comp, buf);
                 },
             }
         }
     }
 
     /// `target`'s result: `name` in `dir`, copied to `buf`.
-    fn found(f: *File, dir: Io.Dir, name: []const u8, buf: *[std.fs.max_path_bytes]u8) Error!Target {
+    fn found(f: *File, to: ?*Problem, dir: Io.Dir, name: []const u8, buf: *[std.fs.max_path_bytes]u8) Error!Target {
         @memcpy(buf[0..name.len], name);
-        return .{ .dir = dir, .name = buf[0..name.len], .dir_owner = try f.dirOwner(dir) };
+        return .{ .dir = dir, .name = buf[0..name.len], .dir_owner = try f.dirOwner(to, dir) };
     }
 
     /// Absolute physical path `p`, opened a component at a time from `/`,
     /// following no symbolic link.
-    fn openPhysical(f: *File, p: []const u8) Error!Io.Dir {
-        var dir = Io.Dir.openDirAbsolute(f.io, "/", .{}) catch |e| return f.ioFail(e, "cannot open", "/");
+    fn openPhysical(f: *File, to: ?*Problem, p: []const u8) Error!Io.Dir {
+        var dir = Io.Dir.openDirAbsolute(f.io, "/", .{}) catch |e| return ioFail(to, e, "cannot open", "/");
         errdefer dir.close(f.io);
         var it = std.mem.tokenizeScalar(u8, p, '/');
         while (it.next()) |comp| {
-            const next = dir.openDir(f.io, comp, .{ .follow_symlinks = false }) catch |e| return f.ioFail(e, "cannot open", p);
+            const next = dir.openDir(f.io, comp, .{ .follow_symlinks = false }) catch |e| return ioFail(to, e, "cannot open", p);
             dir.close(f.io);
             dir = next;
         }
         return dir;
     }
 
-    fn dirOwner(f: *File, dir: Io.Dir) Error!Owned {
-        return statOwner(dir.handle, ".") catch fail(f.report, "cannot stat the directory of {s}", .{f.path});
+    fn dirOwner(f: *File, to: ?*Problem, dir: Io.Dir) Error!Owned {
+        return statOwner(dir.handle, ".") catch fail(to, "cannot stat the directory of {s}", .{f.path});
     }
 
     pub const Owned = struct { uid: std.posix.uid_t, gid: std.posix.gid_t, mode: std.posix.mode_t };
@@ -798,7 +814,7 @@ test "a canceled read is Canceled, not a failed file" {
     var f = try File.open(testing.allocator, testing.io, try tmpPath(&tmp, &buf, "c"), null);
     defer f.close();
     const spin = struct {
-        fn run(file: *File) Error!void {
+        fn run(file: *File) anyerror!void {
             while (true) _ = try file.current();
         }
     }.run;
