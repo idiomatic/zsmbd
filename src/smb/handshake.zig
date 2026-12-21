@@ -334,15 +334,21 @@ fn setupStep(c: *Conn, s: *Session, client_mode: u8, token: []const u8, out: *Bu
     }
 
     if (kind != 3) return logonFailure(c, null);
+    // Known before any proof: refused at once, whatever the password.
+    if (c.neg.cipher == null and c.srv.encryptRequired()) {
+        c.srv.log(c.id, .auth, "refused a logon: encryption is required, and the client negotiated no cipher", .{});
+        return .{ .status = Status.access_denied };
+    }
     var lookup: Lookup = .{ .c = c };
     defer std.crypto.secureZero(u8, &lookup.digest);
     const epoch = c.srv.userEpoch();
     // Slow guessing: each proof takes a slot behind the client host's
     // earlier ones on any connection (`Server.logonWait`), and a failure's
     // answer waits for it; each guess needs a new session, so a host's
-    // guesses average one per `logon_delay`, however many it sends at once. A slot past the sign-in deadline isn't
-    // taken, nor the proof checked: the connection waits for its deadline,
-    // when `serve` drops it unanswered.
+    // guesses average one per `logon_delay`, however many it sends at
+    // once. A slot past the sign-in deadline isn't taken, nor the proof
+    // checked: the connection waits for its deadline, when `serve` drops
+    // it unanswered.
     const io = c.srv.io;
     const now = std.Io.Clock.awake.now(io);
     const by: ?std.Io.Clock.Timestamp = if (c.pendingDeadline()) |d| d.toClock(io, .awake) else null;
@@ -373,10 +379,8 @@ fn setupStep(c: *Conn, s: *Session, client_mode: u8, token: []const u8, out: *Bu
         if (!std.crypto.timing_safe.eql([16]u8, want, ct.mech_list_mic[0..16].*)) return slot.fail(c, nm, &failed);
     }
     const encrypt = c.srv.encryptRequired();
-    if (encrypt and (res.anonymous or c.neg.cipher == null)) {
-        c.srv.log(c.id, .auth, "refused {s}: encryption is required", .{if (res.anonymous) "anonymous logon" else res.user});
-        return .{ .status = Status.access_denied };
-    }
+    // No cipher: turned on since the check before the proof.
+    if (encrypt and (res.anonymous or c.neg.cipher == null)) return slot.refuse(c, &res, &failed);
 
     var flags: u16 = 0;
     s.anonymous = res.anonymous;
@@ -394,16 +398,14 @@ fn setupStep(c: *Conn, s: *Session, client_mode: u8, token: []const u8, out: *Bu
     const digest: [32]u8 = if (res.anonymous) @splat(0) else lookup.digest;
     c.srv.admitSession(c.id, s.id, res.user, digest, s.protect == .seal) catch |e| switch (e) {
         // Turned on since `encrypt` was read.
-        error.EncryptionRequired => {
-            c.srv.log(c.id, .auth, "refused {s}: encryption is required", .{if (res.anonymous) "anonymous logon" else res.user});
-            return .{ .status = Status.access_denied };
-        },
+        error.EncryptionRequired => return slot.refuse(c, &res, &failed),
         error.OutOfMemory => return error.OutOfMemory,
     };
     if (!res.anonymous and c.srv.userEpoch() != epoch and !hashStill(c, res.user, &digest)) {
         // The user changed while this logon ran, and that change's scan may
         // have missed the row: the password it signed in with is gone.
         // `sessionSetup` removes the session and its row.
+        slot.wait(&failed);
         _ = c.srv.stats.logon_failures.fetchAdd(1, .monotonic);
         c.srv.log(c.id, .auth, "logon failure for {s}: the user changed during the logon", .{res.user});
         return .{ .status = Status.logon_failure };
@@ -428,22 +430,34 @@ fn setupStep(c: *Conn, s: *Session, client_mode: u8, token: []const u8, out: *Bu
     return .{ .status = Status.success, .signer = .{ .key = s.signKey(), .always = true } };
 }
 
-/// Count and log a failed logon; the status never says which part was wrong.
 /// A host's logon slot (`Server.logonWait`), which a failure's answer
 /// waits for.
 const Slot = struct {
     io: std.Io,
     at: std.Io.Timestamp,
 
-    /// A failure answered at the slot, which it keeps (`failed`).
-    fn fail(slot: Slot, c: *Conn, authenticate: []const u8, failed: *bool) SetupOutcome {
+    /// Waits for the slot, which a failure keeps (`failed`).
+    fn wait(slot: Slot, failed: *bool) void {
         failed.* = true;
         const until: std.Io.Timeout = .{ .deadline = .{ .raw = slot.at, .clock = .awake } };
         until.sleep(slot.io) catch {};
+    }
+
+    /// A failure answered at the slot.
+    fn fail(slot: Slot, c: *Conn, authenticate: []const u8, failed: *bool) SetupOutcome {
+        slot.wait(failed);
         return logonFailure(c, authenticate);
+    }
+
+    /// A proof refused at the slot as encryption is required.
+    fn refuse(slot: Slot, c: *Conn, res: *const ntlm.AuthResult, failed: *bool) SetupOutcome {
+        slot.wait(failed);
+        c.srv.log(c.id, .auth, "refused {s}: encryption is required", .{if (res.anonymous) "anonymous logon" else res.user});
+        return .{ .status = Status.access_denied };
     }
 };
 
+/// Count and log a failed logon; the status never says which part was wrong.
 fn logonFailure(c: *Conn, authenticate: ?[]const u8) SetupOutcome {
     _ = c.srv.stats.logon_failures.fetchAdd(1, .monotonic);
     const user = if (authenticate) |m| ntlm.userName(c.gpa, m) else null;
@@ -1219,19 +1233,22 @@ test "SESSION_SETUP: failures, anonymous logons, and policy" {
     try testing.expectEqual(@as(u32, 0), t.conn.sessions.count());
     try testing.expectEqual(@as(u64, 3), t.srv.stats.logon_failures.load(.monotonic));
 
-    // Encryption required, but no cipher was negotiated.
+    // Encryption required, but no cipher was negotiated: refused before
+    // the proof, so a right password and a wrong one are answered alike.
     t.srv.cfg.encrypt = true;
     try testing.expectEqual(Status.access_denied, try logon(&t, 6, "hal", "daisy", &out));
+    try testing.expectEqual(Status.access_denied, try logon(&t, 8, "hal", "dave", &out));
+    try testing.expectEqual(@as(u64, 3), t.srv.stats.logon_failures.load(.monotonic));
     try testing.expectEqual(@as(u32, 0), t.conn.sessions.count());
     // With a cipher, the session encrypts.
     t.conn.neg.cipher = .aes128_gcm;
-    try testing.expectEqual(Status.success, try logon(&t, 8, "hal", "daisy", &out));
+    try testing.expectEqual(Status.success, try logon(&t, 10, "hal", "daisy", &out));
     try testing.expectEqual(proto.SessionFlags.encrypt_data, wire.get16(out.items(), hdr + 2));
     try testing.expect(t.conn.sessions.get(wire.get64(out.items(), 40)).?.protect == .seal);
     t.srv.cfg.encrypt = false;
 
     // Raw NTLMSSP, anonymous: a null session with an unsigned response.
-    var id: u64 = 10;
+    var id: u64 = 12;
     const neg = ntlmNegotiate();
     const r1 = try setupRequest(gpa, id, 0, 0, &neg);
     defer gpa.free(r1);
@@ -1699,6 +1716,22 @@ test "a right password whose mechListMIC fails waits for its slot, as a wrong on
     const took = start.untilNow(testing.io).raw.toMilliseconds();
     try testing.expectEqual(Status.logon_failure, conn_mod.statusAt(&out, 0));
     try testing.expect(took >= 250);
+}
+
+test "a refusal once the proof is checked waits for its slot" {
+    const gpa = testing.allocator;
+    var t: TestConn = undefined;
+    try t.init();
+    defer t.deinit();
+    t.srv.logon_delay = .fromMilliseconds(300);
+    t.srv.cfg.encrypt = true;
+    t.conn.neg.cipher = .aes128_gcm;
+    var out = Buf.init(gpa);
+    defer out.deinit();
+    // An anonymous logon, refused as encryption is required.
+    const start: std.Io.Clock.Timestamp = .now(testing.io, .awake);
+    try testing.expectEqual(Status.access_denied, try logon(&t, 0, "", null, &out));
+    try testing.expect(start.untilNow(testing.io).raw.toMilliseconds() >= 250);
 }
 
 test "a session is refused if encryption became required since its logon began" {

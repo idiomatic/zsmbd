@@ -218,7 +218,6 @@ fn refused(opt: []const u8, name: []const u8, e: anyerror) error{Reported} {
     return error.Reported;
 }
 
-/// Reports a bad `--share`; a usage error.
 /// A `--share` refused: a malformed one is a usage error (exit 2); one
 /// that parses but can't be served (a missing directory, a bad name, a
 /// name given twice) fails (exit 1).

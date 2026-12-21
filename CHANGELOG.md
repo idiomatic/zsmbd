@@ -31,7 +31,7 @@ All notable changes to zsmbd are documented here. The format follows [Keep a Cha
 ### Fixed
 - Under `serve --run-as NAME`, a file with another hard link is refused where its directory is writable by anyone but root and NAME, so a local user can no longer link in a file of NAME's from elsewhere on the volume for clients to read or overwrite; NAME's own links are still served.
 - A sign-in with the right password but a bad mechListMIC, or a key exchange without its key, is answered at the host's next slot like any failure, rather than at once, which confirmed the password without making a session.
-- Names, paths, comments, and setting values refuse C1 control characters (U+0080 to U+009F), and messages about the config file escape the text it supplies, so a file another user can write can't send escape sequences to root's terminal; `zsmbd user` and `zsmbd share` refuse a running `serve`'s list lines that hold them.
+- Names, paths, comments, and setting values, and the control socket's requests, refuse C1 control characters (U+0080 to U+009F), and messages about the config file escape the text it supplies, so a file another user can write can't send escape sequences to root's terminal; `zsmbd user` and `zsmbd share` refuse a running `serve`'s list lines that hold them.
 - The console's share API refuses unknown fields, so a misspelled `read_only` no longer saves a share writable with its comment cleared; the page sends only the share's own fields.
 - One client renaming files in a loop no longer makes other clients' renames fail: only a directory's rename sends another to walk its paths again. A share root replaced over and over holds at most 8 directories for the trees still using them, rather than one per tree, which could fill the server's opens.
 - `serve` warns about a guest share while encryption is required, as it did while signing is, and names the command that admits guests (`zsmbd set signing_required no`, or `encrypt no`).
@@ -45,6 +45,7 @@ All notable changes to zsmbd are documented here. The format follows [Keep a Cha
 - A host's successful logon could shorten the failed-logon wait of its later logons, once its earlier turns had run out; it now gives back only its own turn.
 - The interoperability tests no longer print the console's sign-in token, and pass it and the session token to `curl` in files rather than its arguments.
 - A sign-in deadline test no longer fails on slow machines, whose timers fit fewer echoes in its 300 ms.
+- While encryption was required, a client that negotiated no cipher learned at once whether a password was right, without waiting its turn; such logons are now refused before the password is checked, and refusals after it wait their turn.
 
 ### Converting from 0.4
 0.5 refuses 0.4's files, naming the first line it can't read. Write one file in their place, mode 0600, line for line:

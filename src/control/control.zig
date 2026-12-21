@@ -78,7 +78,7 @@ pub fn parse(line: []const u8) ?Request {
     const space = std.mem.indexOfScalar(u8, l, ' ') orelse return null;
     const arg = l[space + 1 ..];
     if (arg.len == 0 or arg.len > max_name) return null;
-    for (arg) |ch| if (ch < 0x20 or ch == 0x7f) return null;
+    if (store.names.hasControl(arg)) return null;
     if (std.mem.eql(u8, l[0..space], "share")) return .{ .share = arg };
     if (std.mem.eql(u8, l[0..space], "user")) return .{ .user = arg };
     return null;
@@ -868,6 +868,7 @@ test "requests parse, and everything else is refused" {
     try testing.expect(parse("share ") == null);
     try testing.expect(parse("shutdown now") == null);
     try testing.expect(parse("share a\x00b") == null);
+    try testing.expect(parse("share a\xc2\x85b") == null);
     try testing.expect(parse("") == null);
     try testing.expect(parse("share " ++ &long) == null);
 }

@@ -183,34 +183,6 @@ From the code review and security audit of `709bcb4` (2026-12-20,
 covering `ee5299f..709bcb4`). Earlier rounds' findings are fixed or
 `Limit:` lines; the commits and [CHANGELOG.md](CHANGELOG.md) record them.
 
-* **R36 (medium):** a right password is answered at once when
-  encryption is required: with no cipher negotiated, the logon is
-  refused `STATUS_ACCESS_DENIED` after the proof is checked, not at its
-  slot, and the slot is given back
-  ([handshake.zig:376](src/smb/handshake.zig:376)); a wrong one waits
-  for `STATUS_LOGON_FAILURE`. A host learns a password is right without
-  a session or a "logged on" line, though no faster. It breaks the
-  reference's Logons bullet. Fix: refuse `cipher == null` under
-  `encrypt` before `logonWait` and the proof; send the remaining
-  refusals after the proof (`EncryptionRequired` at
-  [:397](src/smb/handshake.zig:397), a user changed at
-  [:403](src/smb/handshake.zig:403)) through `slot.fail`; test it as
-  the mechListMIC one is.
-* **R37:** the 8-root hold cap counts every client's trees
-  ([server.zig:543](src/smb/server.zig:543)): a client that can replace
-  a nested share's root through an outer share, holding 8 trees on old
-  roots, makes others' TREE_CONNECTs to it fail
-  `STATUS_INSUFFICIENT_RESOURCES` until it leaves. Fix: always hold
-  the directory the path names now, capping only older ones, or count
-  per connection; else a `Limit:` line.
-* **R38:** `control.parse` refuses only C0 and DEL in a NAME
-  ([control.zig:81](src/control/control.zig:81)); the reference's
-  Requests bullet says no control characters, and the store counts C1.
-  Fix: `names.hasControl(arg)`.
-* **R39:** hard links are served, not as root, in directories whose
-  mode bits are trusted (`trust.linksTrusted`), so a macOS ACL letting
-  others write isn't seen; the ACL `Limit:` line speaks only of
-  symlinks. Fix: extend it to hard links.
 * **R40:** untested changes (none fails a test when reverted):
   `serveShare` showing and refusing `serve`'s own shares and
   `sameStore`/`listFromServe` ([cli.zig:333](src/cli.zig:333),
@@ -232,10 +204,6 @@ covering `ee5299f..709bcb4`). Earlier rounds' findings are fixed or
   `.share` branches repeat `putSetting` and `putShare` without their
   find ([textconf.zig:731](src/store/textconf.zig:731)), to drift
   apart. Fix: `NodeKey = vfs.Ident`; one append-without-find.
-* **R43:** comments: `logonFailure`'s doc line sits above `Slot`'s,
-  merging into it ([handshake.zig:431](src/smb/handshake.zig:431));
-  [:343](src/smb/handshake.zig:343) overruns the width; `badSpec`
-  keeps a stale first line ([serve.zig:221](src/serve.zig:221)).
 * **Notes:** `dropReplacedDir`'s ctime check can't help (the held
   descriptor keeps the inode from reuse); `cli.subject` needs
   `unreachable` for `.kick` and `.list` where a narrower type would do;
