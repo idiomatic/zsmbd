@@ -3966,6 +3966,34 @@ test "a delete through a link to a read-only file removes the link, asked either
     try testing.expectEqual(Status.cannot_delete, (try f.create("ro", Access.delete, share_all, Disposition.open, CreateOptions.delete_on_close)).status);
 }
 
+test "attribute changes without a descriptor refuse a name that now holds another file" {
+    // Root opens any file, so every open has a descriptor.
+    if (std.c.geteuid() == 0) return error.SkipZigTest;
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const io = testing.io;
+    // A file the server can't read: its open has no descriptor.
+    try f.tmp.dir.writeFile(io, .{ .sub_path = "a", .data = "a" });
+    try f.chmod("a", 0o200);
+    const o = try f.create("a", Access.write_attributes, share_all, Disposition.open, 0);
+    try testing.expectEqual(Status.success, o.status);
+    var basic: [40]u8 = @splat(0);
+    wire.put64(&basic, 16, proto.nt_epoch_delta + 10_000_000);
+    try testing.expectEqual(Status.success, try f.setInfo(o.fid, FileInfo.basic, &basic));
+    // Then another file is renamed over the name.
+    try f.tmp.dir.writeFile(io, .{ .sub_path = "b", .data = "b" });
+    try f.tmp.dir.rename("b", f.tmp.dir, "a", io);
+    try testing.expectEqual(Status.access_denied, try f.setInfo(o.fid, FileInfo.basic, &basic));
+    var ro: [40]u8 = @splat(0);
+    wire.put32(&ro, 32, proto.Attr.readonly);
+    try testing.expectEqual(Status.access_denied, try f.setInfo(o.fid, FileInfo.basic, &ro));
+    const after = try f.tmp.dir.statFile(io, "a", .{});
+    try testing.expect(after.permissions.toMode() & 0o222 != 0);
+    try testing.expect(after.mtime.toSeconds() != 1);
+    _ = try f.close(o.fid);
+}
+
 test "FileDispositionInformationEx may ignore the read-only attribute" {
     var f: Fixture = undefined;
     try f.init();

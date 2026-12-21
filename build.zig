@@ -113,6 +113,33 @@ pub fn build(b: *std.Build) void {
     const zsmbw_tests = b.addTest(.{ .root_module = zsmbw_host.root_module });
     test_step.dependOn(&b.addRunArtifact(zsmbw_tests).step);
     test_step.dependOn(&b.addRunArtifact(c_test).step);
+    // The command line, which exits from main: each case's status and
+    // what it says (docs/reference.md, CLI, Behavior; serve, --share).
+    const Case = struct { args: []const []const u8, code: u8, stderr: []const u8 = "", stdout: []const u8 = "" };
+    for ([_]Case{
+        .{ .args = &.{}, .code = 2, .stderr = "zsmbd: give a command\n" },
+        .{ .args = &.{"--bogus"}, .code = 2, .stderr = "zsmbd: unknown option --bogus\n" },
+        .{ .args = &.{"--config"}, .code = 2, .stderr = "zsmbd: --config needs FILE or -\n" },
+        .{ .args = &.{"--socket"}, .code = 2, .stderr = "zsmbd: --socket needs PATH or none\n" },
+        .{ .args = &.{"bogus"}, .code = 2, .stderr = "zsmbd: unknown command bogus\n" },
+        .{ .args = &.{ "help", "extra" }, .code = 2, .stderr = "usage: zsmbd" },
+        .{ .args = &.{ "share", "--help" }, .code = 0, .stdout = "  share NAME [PATH] [OPTION...]\n" },
+        .{ .args = &.{"share"}, .code = 2, .stderr = "zsmbd: give --config FILE\n" },
+        .{ .args = &.{ "--config", "-", "user" }, .code = 2, .stderr = "zsmbd: --config - works only with serve\n" },
+        .{ .args = &.{"--version"}, .code = 0, .stdout = b.fmt("zsmbd {s}\n", .{@import("build.zig.zon").version}) },
+        .{ .args = &.{ "serve", "--share", "docs" }, .code = 2, .stderr = "zsmbd: --share: " },
+        .{ .args = &.{ "serve", "--share", "docs /tmp bogus" }, .code = 2, .stderr = "zsmbd: --share: " },
+        .{ .args = &.{ "serve", "--share", "docs /nonexistent-zsmbd-test" }, .code = 1, .stderr = "zsmbd: --share: " },
+        .{ .args = &.{ "serve", "--share", "a /tmp", "--share", "A /tmp" }, .code = 1, .stderr = "zsmbd: --share: " },
+    }) |case| {
+        const run = b.addRunArtifact(exe);
+        run.addArgs(case.args);
+        run.expectExitCode(case.code);
+        if (case.stderr.len > 0) run.expectStdErrMatch(case.stderr);
+        if (case.stdout.len > 0) run.expectStdOutMatch(case.stdout);
+        run.skip_foreign_checks = true;
+        test_step.dependOn(&run.step);
+    }
     // dist.sh's link fixer, run by the release jobs.
     const distlinks_tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path(".github/distlinks.zig"),

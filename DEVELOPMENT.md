@@ -183,21 +183,8 @@ From the code review and security audit of `709bcb4` (2026-12-20,
 covering `ee5299f..709bcb4`). Earlier rounds' findings are fixed or
 `Limit:` lines; the commits and [CHANGELOG.md](CHANGELOG.md) record them.
 
-* **R40:** untested changes (none fails a test when reverted):
-  `serveShare` showing and refusing `serve`'s own shares and
-  `sameStore`/`listFromServe` ([cli.zig:333](src/cli.zig:333),
-  [:440](src/cli.zig:440)); [main.zig](src/main.zig)'s option parsing
-  (no command exits 2, `--help` after a command, missing values,
-  unknown options); `readPassword`'s too-long message; `badSpec`'s
-  exit 2 or 1; the guest warning's wording; `setBasic` calling
-  `chmodPathOf` and `setTimesPathOf`
-  ([files.zig:1652](src/smb/files.zig:1652)), tested only in `vfs`.
-* **R41:** `changed` points `f.report` at `f.parse_error` to steer
-  `readNow`'s errors ([textfile.zig:177](src/store/textfile.zig:177));
-  pass the `*Problem` instead. Inferred: `dropReplacedDir`, run before
-  that, turns a failed `stat` of the directory into `error.Store` on
-  every lookup, not the reported-once failure the reference's Reads
-  bullet promises.
+* **R40:** untested still: the guest warning's wording, which only a
+  running `serve` prints.
 * **Notes:** `dropReplacedDir`'s ctime check can't help (the held
   descriptor keeps the inode from reuse); `cli.subject` needs
   `unreachable` for `.kick` and `.list` where a narrower type would do;

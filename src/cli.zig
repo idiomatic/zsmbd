@@ -815,6 +815,48 @@ test "user adds, shows, clears a password, and deletes" {
     try testing.expectError(error.InvalidUserName, run_(&db, &w, &.{"a/b"}));
 }
 
+/// A stand-in `serve` for tests, on a control socket: it reads its store
+/// from `from`, and lists `shares`.
+const TestServe = struct {
+    from: db_mod.Source = .stdin,
+    shares: []const db_mod.Share = &.{},
+
+    fn start(t: *TestServe, gpa: Allocator, io: Io, sock: []const u8) !*control.Listener {
+        return control.Listener.start(gpa, io, sock, .{ .ctx = t, .share = n, .user = n, .settings = settings, .kick = kick, .users = serveUsers, .shares = serveShares, .activity = activity, .source = source }, null);
+    }
+    fn n(_: ?*anyopaque, _: []const u8) anyerror!usize {
+        return 0;
+    }
+    fn settings(_: ?*anyopaque) anyerror!usize {
+        return 0;
+    }
+    fn kick(_: ?*anyopaque, _: u64) bool {
+        return false;
+    }
+    fn serveUsers(_: ?*anyopaque, g: Allocator) anyerror![]db_mod.User {
+        return g.alloc(db_mod.User, 0);
+    }
+    fn serveShares(ctx: ?*anyopaque, g: Allocator) anyerror![]db_mod.Share {
+        const t: *TestServe = @ptrCast(@alignCast(ctx.?));
+        const out = try g.alloc(db_mod.Share, t.shares.len);
+        var done: usize = 0;
+        errdefer db_mod.freeShares(g, out[0..done]);
+        for (t.shares, out) |sh, *o| {
+            o.* = try sh.dupe(g);
+            o.ephemeral = sh.ephemeral;
+            done += 1;
+        }
+        return out;
+    }
+    fn activity(_: ?*anyopaque, g: Allocator) anyerror![]u8 {
+        return g.dupe(u8, "{}\n");
+    }
+    fn source(ctx: ?*anyopaque, g: Allocator) anyerror!db_mod.Source {
+        const t: *TestServe = @ptrCast(@alignCast(ctx.?));
+        return if (t.from == .file) .{ .file = try g.dupe(u8, t.from.file) } else t.from;
+    }
+};
+
 test "a change a running serve wouldn't read is refused; one it reads goes through" {
     const testing = std.testing;
     const gpa = testing.allocator;
@@ -834,32 +876,8 @@ test "a change a running serve wouldn't read is refused; one it reads goes throu
     var db = try Db.openAt(gpa, io, .{ .file = try std.fmt.bufPrint(&rbuf, "{s}/./zsmbd.conf", .{dir}) });
     defer db.close();
 
-    // A stand-in serve reading its store from `Serve.from`.
-    const Serve = struct {
-        var from: db_mod.Source = .stdin;
-        fn n(_: ?*anyopaque, _: []const u8) anyerror!usize {
-            return 0;
-        }
-        fn settings(_: ?*anyopaque) anyerror!usize {
-            return 0;
-        }
-        fn kick(_: ?*anyopaque, _: u64) bool {
-            return false;
-        }
-        fn listUsers(_: ?*anyopaque, g: Allocator) anyerror![]db_mod.User {
-            return g.alloc(db_mod.User, 0);
-        }
-        fn listShares(_: ?*anyopaque, g: Allocator) anyerror![]db_mod.Share {
-            return g.alloc(db_mod.Share, 0);
-        }
-        fn activity(_: ?*anyopaque, g: Allocator) anyerror![]u8 {
-            return g.dupe(u8, "{}\n");
-        }
-        fn source(_: ?*anyopaque, g: Allocator) anyerror!db_mod.Source {
-            return if (from == .file) .{ .file = try g.dupe(u8, from.file) } else from;
-        }
-    };
-    const l = try control.Listener.start(gpa, io, sock, .{ .share = Serve.n, .user = Serve.n, .settings = Serve.settings, .kick = Serve.kick, .users = Serve.listUsers, .shares = Serve.listShares, .activity = Serve.activity, .source = Serve.source }, null);
+    var serve: TestServe = .{};
+    const l = try serve.start(gpa, io, sock);
     defer l.stop();
 
     var buf: [256]u8 = undefined;
@@ -868,11 +886,79 @@ test "a change a running serve wouldn't read is refused; one it reads goes throu
     try testing.expectError(error.Reported, userCmd(&c));
     try testing.expectEqual(null, try db.findUser(gpa, "hal"));
 
-    Serve.from = .{ .file = conf };
+    serve.from = .{ .file = conf };
     c.pos = 0;
     try userCmd(&c);
     const hal = (try db.findUser(gpa, "hal")).?;
     gpa.free(hal.name);
+}
+
+test "a share only serve has shows, refuses changes, and lists only from a serve on this store" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = dbuf[0..try tmp.dir.realPath(io, &dbuf)];
+    var ubuf: [std.fs.max_path_bytes]u8 = undefined;
+    const conf = try std.fmt.bufPrint(&ubuf, "{s}/zsmbd.conf", .{dir});
+    var sbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const sock = try std.fmt.bufPrint(&sbuf, "{s}/zsmbd.conf.sock", .{dir});
+    if (sock.len > control.max_path) return error.SkipZigTest;
+    var db = try Db.openAt(gpa, io, .{ .file = conf });
+    defer db.close();
+    try db.putShare(.{ .name = "docs", .path = "/" });
+
+    // `serve` has its stored share and one from `--share`.
+    var serve: TestServe = .{ .from = .{ .file = conf }, .shares = &.{
+        .{ .name = "docs", .path = "/" },
+        .{ .name = "tmp", .path = "/tmp", .ephemeral = true },
+    } };
+    const l = try serve.start(gpa, io, sock);
+    defer l.stop();
+    var buf: [512]u8 = undefined;
+    var w: Io.Writer = .fixed(&buf);
+    const run_ = struct {
+        fn f(d: *Db, out: *Io.Writer, path: []const u8, args: []const [:0]const u8) !void {
+            var c: Cli = .{ .gpa = testing.allocator, .io = testing.io, .db = d, .out = out, .args = args, .control = path };
+            return shareCmd(&c);
+        }
+    }.f;
+    try run_(&db, &w, sock, &.{"TMP"});
+    try testing.expectEqualStrings("# ephemeral (serve --share), so not in the file:\n# share tmp /tmp\n", w.buffered());
+    try testing.expectError(error.Ephemeral, run_(&db, &w, sock, &.{ "tmp", "ro" }));
+    try testing.expectError(error.Ephemeral, run_(&db, &w, sock, &.{ "tmp", "del" }));
+    w = .fixed(&buf);
+    try run_(&db, &w, sock, &.{});
+    try testing.expectEqualStrings("share docs /\n# ephemeral (serve --share), so not in the file:\n# share tmp /tmp\n", w.buffered());
+
+    // A `serve` reading another store: its shares aren't this one's.
+    serve.from = .stdin;
+    try testing.expectError(error.NotFound, run_(&db, &w, sock, &.{"tmp"}));
+    w = .fixed(&buf);
+    try run_(&db, &w, sock, &.{});
+    try testing.expectEqualStrings("share docs /\n", w.buffered());
+}
+
+test "a password too long is refused, and nothing is set" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const long: [max_password + 1]u8 = @splat('x');
+    try tmp.dir.writeFile(io, .{ .sub_path = "pw", .data = &long ++ "\n" });
+    const file = try tmp.dir.openFile(io, "pw", .{});
+    defer file.close(io);
+    var db = try Db.memory(gpa, io);
+    defer db.close();
+    var buf: [64]u8 = undefined;
+    var w: Io.Writer = .fixed(&buf);
+    var c: Cli = .{ .gpa = gpa, .io = io, .db = &db, .out = &w, .args = &.{ "hal", "passwd" } };
+    c.stdin = file.reader(io, &c.stdin_buf);
+    try testing.expectError(error.Reported, userCmd(&c));
+    try testing.expectEqual(null, try db.findUser(gpa, "hal"));
 }
 
 test "a share's misplaced or relative path, and a repeated option, say so" {
