@@ -236,9 +236,6 @@ From the documentation audit of `709bcb4` (2026-12-20, covering
   in [ARCHITECTURE.md](ARCHITECTURE.md)'s platform table; the
   reference's File Sharing bullet says any user. Verify the `0.0.0.0`
   part in a VM, then state it in the reference or drop it.
-* **D19:** long bullets: [ARCHITECTURE.md](ARCHITECTURE.md)'s Layering
-  test (about 120 words), and the reference's Logons and Hard links;
-  split them.
 * **D21:** still unchecked: [DEVELOPMENT.md](DEVELOPMENT.md)'s Layout
   table (directories, which rarely move); [SECURITY.md](SECURITY.md)'s
   frame and RPC limits (4 MiB + 64 KiB, 256 KiB, 64 KiB); the
