@@ -91,15 +91,18 @@ const Parsed = struct {
     }
 
     fn putSetting(p: *Parsed, gpa: Allocator, key: []const u8, value: []const u8) Allocator.Error!void {
+        const i = p.findSetting(key) orelse return p.addSetting(gpa, key, value);
         const v = try gpa.dupe(u8, value);
-        errdefer gpa.free(v);
-        if (p.findSetting(key)) |i| {
-            gpa.free(p.settings.items[i].value);
-            p.settings.items[i].value = v;
-            return;
-        }
+        gpa.free(p.settings.items[i].value);
+        p.settings.items[i].value = v;
+    }
+
+    /// Appends a setting, not looking for one of its key (`parse` has).
+    fn addSetting(p: *Parsed, gpa: Allocator, key: []const u8, value: []const u8) Allocator.Error!void {
         try p.settings.ensureUnusedCapacity(gpa, 1);
-        p.settings.appendAssumeCapacity(.{ .key = try gpa.dupe(u8, key), .value = v });
+        const k = try gpa.dupe(u8, key);
+        errdefer gpa.free(k);
+        p.settings.appendAssumeCapacity(.{ .key = k, .value = try gpa.dupe(u8, value) });
     }
 
     fn addUser(p: *Parsed, gpa: Allocator, name: []const u8, nt_hash: ?[16]u8) Allocator.Error!void {
@@ -111,15 +114,19 @@ const Parsed = struct {
     /// Replaces the share of `s`'s name (under folding, taking `s`'s
     /// spelling), or adds it.
     fn putShare(p: *Parsed, gpa: Allocator, s: Share) Allocator.Error!void {
+        const i = p.findShare(s.name) orelse return p.addShare(gpa, s);
         var copy = try s.dupe(gpa);
         copy.ephemeral = false;
-        if (p.findShare(s.name)) |i| {
-            p.shares.items[i].free(gpa);
-            p.shares.items[i] = copy;
-            return;
-        }
-        errdefer copy.free(gpa);
-        try p.shares.append(gpa, copy);
+        p.shares.items[i].free(gpa);
+        p.shares.items[i] = copy;
+    }
+
+    /// Appends a share, not looking for one of its name (`parse` has).
+    fn addShare(p: *Parsed, gpa: Allocator, s: Share) Allocator.Error!void {
+        try p.shares.ensureUnusedCapacity(gpa, 1);
+        var copy = try s.dupe(gpa);
+        copy.ephemeral = false;
+        p.shares.appendAssumeCapacity(copy);
     }
 };
 
@@ -728,24 +735,16 @@ fn parse(gpa: Allocator, prob: ?*Problem, file: []const u8, text: []const u8) Er
         };
         switch (rec) {
             .set => |x| {
-                try ix.settings.ensureUnusedCapacity(gpa, 1);
-                try p.settings.ensureUnusedCapacity(gpa, 1);
-                const key = try gpa.dupe(u8, x.key);
-                errdefer gpa.free(key);
-                const value = try gpa.dupe(u8, x.value);
-                p.settings.appendAssumeCapacity(.{ .key = key, .value = value });
-                ix.settings.putAssumeCapacity(key, p.settings.items.len - 1);
+                try p.addSetting(gpa, x.key, x.value);
+                try ix.settings.put(gpa, p.settings.items[p.settings.items.len - 1].key, p.settings.items.len - 1);
             },
             .user => |u| {
                 try p.addUser(gpa, u.name, u.nt_hash);
                 try ix.users.put(gpa, p.users.items[p.users.items.len - 1].name, p.users.items.len - 1);
             },
             .share => |x| {
-                try p.shares.ensureUnusedCapacity(gpa, 1);
-                var copy = try x.dupe(gpa);
-                copy.ephemeral = false;
-                p.shares.appendAssumeCapacity(copy);
-                try ix.shares.put(gpa, copy.name, p.shares.items.len - 1);
+                try p.addShare(gpa, x);
+                try ix.shares.put(gpa, p.shares.items[p.shares.items.len - 1].name, p.shares.items.len - 1);
             },
         }
     }

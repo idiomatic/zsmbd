@@ -1651,8 +1651,7 @@ fn setBasic(ctx: *Ctx, o: *Open, data: []const u8) !?u32 {
         defer gpa.free(p);
         // Still the file this open found: a hard link to another, renamed
         // in since, is refused.
-        const key = o.node.?.key;
-        const id: vfs.Ident = .{ .dev = key.dev, .ino = key.ino };
+        const id = o.node.?.key;
         if (set_times) try vfs.setTimesPathOf(p, at, mt, id);
         if (mode != i.mode) try vfs.chmodPathOf(p, mode, id);
     }

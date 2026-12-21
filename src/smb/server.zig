@@ -36,7 +36,8 @@ pub const Config = struct {
     }
 };
 
-pub const NodeKey = struct { dev: u64, ino: u64 };
+/// A file's identity, which keys its node.
+pub const NodeKey = vfs.Ident;
 
 pub const Lock = struct {
     off: u64,

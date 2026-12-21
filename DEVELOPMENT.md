@@ -198,12 +198,6 @@ covering `ee5299f..709bcb4`). Earlier rounds' findings are fixed or
   that, turns a failed `stat` of the directory into `error.Store` on
   every lookup, not the reported-once failure the reference's Reads
   bullet promises.
-* **R42:** duplication: `vfs.Ident` repeats `NodeKey`
-  ([vfs.zig:492](src/smb/vfs.zig:492),
-  [server.zig:39](src/smb/server.zig:39)); `parse`'s `.set` and
-  `.share` branches repeat `putSetting` and `putShare` without their
-  find ([textconf.zig:731](src/store/textconf.zig:731)), to drift
-  apart. Fix: `NodeKey = vfs.Ident`; one append-without-find.
 * **Notes:** `dropReplacedDir`'s ctime check can't help (the held
   descriptor keeps the inode from reuse); `cli.subject` needs
   `unreachable` for `.kick` and `.list` where a narrower type would do;
