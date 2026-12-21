@@ -92,6 +92,7 @@ examples/            example --config file
 src/
   main.zig           global flags, store, dispatch
   cli.zig            commands; Command, printUsage
+  usage.txt          help's text, embedded
   serve.zig          libsmbd's host; control hooks
   shutdown.zig       signals via a pipe
   runas.zig          serve --run-as
@@ -1357,7 +1358,13 @@ Build targets: macOS and Linux on x86_64 and aarch64.
 * **Package:** [build.zig.zon](build.zig.zon)'s `.paths` is what embedders fetch; it carries [LICENSE](LICENSE) and [CaseFolding.txt](src/shared/CaseFolding.txt), kept beside [shared/fold.zig](src/shared/fold.zig), which embeds it.
 * **Version:** semantic, in [build.zig.zon](build.zig.zon) only (code reads `build_options.version`; `zsmbd --version` prints it); releases get a [CHANGELOG.md](CHANGELOG.md) section and a `vX.Y.Z` tag.
 * **Hardware AES:** release builds name a CPU with hardware AES (`-Dcpu`, per target in [ci.yml](.github/workflows/ci.yml)), and `serve` warns when a build has none; x86_64 Linux also gets `-compat` archives (baseline `x86_64`, software AES), as Zig's AES needs AVX.
-* **Layering test:** [test/layering/](test/layering/layering.zig) (in `zig build test`) checks every `@import` (found by Zig's tokenizer, escapes decoded), refuses named modules but `std`, `builtin`, and `build_options`, and refuses symlinks under [src/](src/); it also holds [docs/reference.md](docs/reference.md)'s Usage block identical to [src/usage.txt](src/usage.txt), `help`'s text, [README.md](README.md)'s settings and limits tables (and its deadlines), and the reference's stated limits (each a section, term, and constant), to the values declared in the source, read as text so a renamed constant fails it too; the reference's control requests to `control.zig`'s; and [examples/zsmbd.conf](examples/zsmbd.conf), loaded by zsmbd's own parser (a host build of `src/main.zig`, through its `docs_check`), to the passwords its comment names.
+* **Layering test:** [test/layering/](test/layering/layering.zig), in `zig build test`, holds the code to its layering and the docs to the code:
+  * **Imports:** every `@import` (found by Zig's tokenizer, escapes decoded) follows section 3's arrows; named modules but `std`, `builtin`, and `build_options`, and symlinks under [src/](src/), are refused.
+  * **Text:** [docs/reference.md](docs/reference.md)'s Usage block is [src/usage.txt](src/usage.txt), `help`'s text; its control requests are `control.zig`'s.
+  * **Values:** [README.md](README.md)'s settings and limits tables (and its deadlines) and the reference's stated limits (each a section, term, and constant, any bullet with that term) match the constants declared in the source, read as text so a renamed constant fails too.
+  * **Example:** [examples/zsmbd.conf](examples/zsmbd.conf) loads with zsmbd's own parser (a host build of `src/main.zig`, through its `docs_check`), its hashes those of the passwords its comment names.
+  * **Files:** section 3's tree names every file under [src/](src/), and nothing else there; [SECURITY.md](SECURITY.md) names every `fuzz:` test, and no others.
+  * **Markdown:** every document's code blocks fit 60 columns, and its relative links (anchors and `:LINE` dropped) lead to files.
 * **Untrusted input:** mapped, with secrets, in [SECURITY.md](SECURITY.md); each new parser of it gets a fuzz target ([src/shared/fuzz.zig](src/shared/fuzz.zig)) and a row there. A fuzz target lives in one test binary: a `shared/` one in a file only [smbd.zig](src/smbd.zig) imports (like [shared/wire_fuzz.zig](src/shared/wire_fuzz.zig)); zsmbd's tests don't reach `serve`.
 * **zsmbt:** `zig build torture` makes the protocol test client ([test/torture/](test/torture/README.md)); it imports only [smb/proto.zig](src/smb/proto.zig) and [shared/crypto.zig](src/shared/crypto.zig) (and through it [shared/wire.zig](src/shared/wire.zig)); its self-tests run in `zig build test`. `zsmbt --server zig-out/bin/zsmbd` tests a `zsmbd` of its own; `--target` requires `--profile` (zsmbd, samba, windows).
 * **zsmbw:** `zig build clients` makes the client workload ([test/clients/](test/clients/README.md), which gives its commands and limits) for aarch64 and x86_64 macOS and Windows guests (`zig-out/clients/TARGET/`, ReleaseSafe; libc only on macOS) and the host (`zig-out/bin/zsmbw`); it imports only `std`, and its unit tests run in `zig build test`. No shell or PowerShell scripts run in a guest.

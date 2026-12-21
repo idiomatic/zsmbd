@@ -3,9 +3,11 @@
 //! build root; it reads src/ as text, so a backward import fails here even
 //! where the compiler would accept it.
 //!
-//! It also holds docs/reference.md's Usage block to src/usage.txt, the
-//! text `zsmbd help` prints, and README.md's settings and limits tables
-//! to the values the source declares, so the docs can't drift.
+//! It also holds the docs to the code, so they can't drift:
+//! docs/reference.md's Usage block to src/usage.txt, `zsmbd help`'s text;
+//! README.md's tables and the reference's limits to the values the source
+//! declares; ARCHITECTURE.md's source layout to src/; SECURITY.md to the
+//! fuzz tests; and every Markdown file's code blocks and relative links.
 
 const std = @import("std");
 const Io = std.Io;
@@ -347,6 +349,8 @@ const stated = [_]Stated{
     .{ .section = "Resource limits", .term = "Opens", .before = "(", .file = "src/smb/files.zig", .name = "min_files", .after = " to " },
     .{ .section = "Resource limits", .term = "Opens", .before = " to ", .file = "src/smb/files.zig", .name = "max_files", .after = ")" },
     .{ .section = "Resource limits", .term = "Opens", .before = "; ", .file = "src/smb/files.zig", .name = "max_pipes", .after = " pipe opens" },
+    .{ .section = "Resource limits", .term = "Opens", .before = "connection and ", .file = "src/smb/server.zig", .name = "descriptor_reserve", .after = " more" },
+    .{ .section = "Resource limits", .term = "Limit", .before = "wildcard of up to ", .file = "src/smb/vfs.zig", .name = "max_match_len", .after = " bytes" },
     .{ .section = "Resource limits", .term = "Requests", .before = "", .file = "src/smb/files.zig", .name = "max_lock_elements", .after = " lock elements" },
     .{ .section = "Resource limits", .term = "Requests", .before = ", ", .file = "src/smb/files.zig", .name = "max_open_locks", .after = " locks per open" },
     .{ .section = "Resource limits", .term = "Requests", .before = "and ", .file = "src/smb/files.zig", .name = "max_node_locks", .after = " per file" },
@@ -362,6 +366,7 @@ const stated = [_]Stated{
     .{ .section = "Resource limits", .term = "Logons", .before = "one per ", .file = "src/smb/server.zig", .name = "logon_delay", .after = " ms per host" },
     .{ .section = "Resource limits", .term = "Write watchdog", .before = "over ", .file = "src/shared/timed.zig", .name = "max_unwatched_write", .unit = KiB, .after = " KiB" },
     .{ .section = "Files", .term = "Confinement", .before = "at most ", .file = "src/smb/vfs.zig", .name = "max_links", .after = ", by zsmbd" },
+    .{ .section = "Files", .term = "Races", .before = "(up to ", .file = "src/smb/files.zig", .name = "max_rename_walks", .after = " times" },
     .{ .section = "Files", .term = "Held roots", .before = "at most ", .file = "src/smb/server.zig", .name = "max_roots_per_path", .after = " per root path" },
     .{ .section = "Store", .term = "Storage", .before = "at most ", .file = "src/main.zig", .name = "max_stdin", .unit = MiB, .after = " MiB" },
     .{ .section = "Store", .term = "Config file", .before = "At most ", .file = "src/store/textfile.zig", .name = "max_file", .unit = MiB, .after = " MiB" },
@@ -381,18 +386,39 @@ const stated = [_]Stated{
     .{ .section = "Web console", .term = "Limits", .before = "", .file = "src/web/server.zig", .name = "request_timeout", .after = " s for each request" },
     .{ .section = "Web console", .term = "Limits", .before = "at most ", .file = "src/web/server.zig", .name = "max_conns", .after = " console connections" },
     .{ .section = "Web console", .term = "Limits", .before = ", ", .file = "src/web/server.zig", .name = "max_host_conns", .after = " per host" },
+    .{ .section = "Web console", .term = "Sign-in", .before = "random ", .file = "src/web/server.zig", .name = "token_bytes", .after = "-byte token" },
     .{ .section = "Web console", .term = "Sign-in", .before = "lasts ", .file = "src/web/server.zig", .name = "session_ttl_ms", .unit = 60 * 60 * 1000, .after = " hours" },
 };
 
 /// The bullet led by `**term:**` under `## section` of `doc`.
 fn bullet(doc: []const u8, section: []const u8, term: []const u8, buf: []u8) ?[]const u8 {
+    return bulletFrom(doc, section, term, 0, buf);
+}
+
+/// The first such bullet starting at or after `from`.
+fn bulletFrom(doc: []const u8, section: []const u8, term: []const u8, from: usize, buf: []u8) ?[]const u8 {
     const head = std.fmt.bufPrint(buf, "\n## {s}\n", .{section}) catch return null;
     const start = std.mem.indexOf(u8, doc, head) orelse return null;
     const end = std.mem.indexOfPos(u8, doc, start + head.len, "\n## ") orelse doc.len;
     const lead = std.fmt.bufPrint(buf, "\n* **{s}:**", .{term}) catch return null;
-    const at = std.mem.indexOfPos(u8, doc[0..end], start, lead) orelse return null;
+    const at = std.mem.indexOfPos(u8, doc[0..end], @max(start, from), lead) orelse return null;
     const stop = std.mem.indexOfScalarPos(u8, doc, at + 1, '\n') orelse doc.len;
     return doc[at + 1 .. stop];
+}
+
+/// Whether `want` is in a bullet led by `**term:**` under `## section`
+/// (several share a term, as `Limit:` lines do).
+const Stating = enum { states, no_bullet, differs };
+
+fn statedIn(doc: []const u8, section: []const u8, term: []const u8, want: []const u8, buf: []u8) Stating {
+    var from: usize = 0;
+    var any = false;
+    while (bulletFrom(doc, section, term, from, buf)) |b| {
+        any = true;
+        if (std.mem.indexOf(u8, b, want) != null) return .states;
+        from = @intFromPtr(b.ptr) - @intFromPtr(doc.ptr) + b.len;
+    }
+    return if (any) .differs else .no_bullet;
 }
 
 test "docs/reference.md's limits are the values the source declares" {
@@ -418,14 +444,16 @@ test "docs/reference.md's limits are the values the source declares" {
         var wb: [128]u8 = undefined;
         var hb: [128]u8 = undefined;
         const want = try std.fmt.bufPrint(&wb, "{s}{s}{s}", .{ s.before, try grouped(&nb, v / s.unit), s.after });
-        const b = bullet(doc, s.section, s.term, &hb) orelse {
-            std.debug.print("layering: docs/reference.md has no {s} bullet under {s}\n", .{ s.term, s.section });
-            bad += 1;
-            continue;
-        };
-        if (std.mem.indexOf(u8, b, want) == null) {
-            std.debug.print("layering: docs/reference.md, {s}, {s}: expected \"{s}\" ({s} in {s})\n", .{ s.section, s.term, want, s.name, s.file });
-            bad += 1;
+        switch (statedIn(doc, s.section, s.term, want, &hb)) {
+            .states => {},
+            .no_bullet => {
+                std.debug.print("layering: docs/reference.md has no {s} bullet under {s}\n", .{ s.term, s.section });
+                bad += 1;
+            },
+            .differs => {
+                std.debug.print("layering: docs/reference.md, {s}, {s}: expected \"{s}\" ({s} in {s})\n", .{ s.section, s.term, want, s.name, s.file });
+                bad += 1;
+            },
         }
     }
     try std.testing.expectEqual(@as(usize, 0), bad);
@@ -493,4 +521,249 @@ test "examples/zsmbd.conf loads, and its hashes are of the passwords it names" {
         named += 1;
     }
     try std.testing.expect(named >= 2);
+}
+
+// ------------------------------------------------ Markdown, layout, fuzzing
+
+/// Directories the Markdown walk skips: build output, local files, and
+/// hidden ones but CI's.
+fn skipped(name: []const u8) bool {
+    if (std.mem.eql(u8, name, ".github")) return false;
+    if (name.len > 0 and name[0] == '.') return true;
+    if (std.mem.endsWith(u8, name, ".egress")) return true;
+    for ([_][]const u8{ "zig-out", "var", "local" }) |n| if (std.mem.eql(u8, name, n)) return true;
+    return false;
+}
+
+/// `line` without its inline code spans, so links shown as code aren't
+/// taken for links.
+fn withoutCode(buf: []u8, line: []const u8) []const u8 {
+    var n: usize = 0;
+    var in_code = false;
+    for (line) |ch| {
+        if (ch == '`') {
+            in_code = !in_code;
+            continue;
+        }
+        if (!in_code and n < buf.len) {
+            buf[n] = ch;
+            n += 1;
+        }
+    }
+    return buf[0..n];
+}
+
+/// The file a relative link names, from the directory `dir` of the
+/// document: its anchor and a `:LINE` suffix dropped; null for links that
+/// leave the repository's files (a URL, an anchor in the same document).
+fn linkTarget(buf: []u8, dir: []const u8, target: []const u8) ?[]const u8 {
+    if (target.len == 0 or target[0] == '#') return null;
+    if (std.mem.indexOf(u8, target, "://") != null or std.mem.startsWith(u8, target, "mailto:")) return null;
+    var t = target[0 .. std.mem.indexOfScalar(u8, target, '#') orelse target.len];
+    if (std.mem.lastIndexOfScalar(u8, t, ':')) |colon| {
+        const digits = t[colon + 1 ..];
+        if (digits.len > 0) for (digits) |ch| {
+            if (!std.ascii.isDigit(ch)) break;
+        } else {
+            t = t[0..colon];
+        };
+    }
+    if (dir.len == 0) return t;
+    return std.fmt.bufPrint(buf, "{s}/{s}", .{ dir, t }) catch null;
+}
+
+/// Problems in Markdown document `rel` (`text`): code-block lines over
+/// 60 columns, and relative links to missing files.
+fn checkMarkdown(io: Io, rel: []const u8, text: []const u8) usize {
+    const dir = std.fs.path.dirname(rel) orelse "";
+    var bad: usize = 0;
+    var in_block = false;
+    var it = std.mem.splitScalar(u8, text, '\n');
+    var n: usize = 0;
+    while (it.next()) |line| {
+        n += 1;
+        if (std.mem.startsWith(u8, std.mem.trimStart(u8, line, " "), "```")) {
+            in_block = !in_block;
+            continue;
+        }
+        if (in_block) {
+            const cols = std.unicode.utf8CountCodepoints(line) catch line.len;
+            if (cols > 60) {
+                std.debug.print("layering: {s}:{d}: a code block's line is {d} columns, over 60\n", .{ rel, n, cols });
+                bad += 1;
+            }
+            continue;
+        }
+        var lb: [4096]u8 = undefined;
+        const plain = withoutCode(&lb, line);
+        var at: usize = 0;
+        while (std.mem.indexOfPos(u8, plain, at, "](")) |open| {
+            const start = open + 2;
+            const close = std.mem.indexOfScalarPos(u8, plain, start, ')') orelse break;
+            at = close;
+            var pb: [1024]u8 = undefined;
+            const path = linkTarget(&pb, dir, plain[start..close]) orelse continue;
+            Io.Dir.cwd().access(io, path, .{}) catch {
+                std.debug.print("layering: {s}:{d}: the link to {s} leads to no file\n", .{ rel, n, plain[start..close] });
+                bad += 1;
+            };
+        }
+    }
+    return bad;
+}
+
+test "Markdown code blocks fit 60 columns, and relative links lead to files" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var root = try Io.Dir.cwd().openDir(io, ".", .{ .iterate = true });
+    defer root.close(io);
+    var walker = try root.walkSelectively(gpa);
+    defer walker.deinit();
+    var docs: usize = 0;
+    var bad: usize = 0;
+    while (try walker.next(io)) |e| {
+        if (e.kind == .directory) {
+            if (!skipped(e.basename)) try walker.enter(io, e);
+            continue;
+        }
+        if (e.kind != .file or !std.mem.endsWith(u8, e.path, ".md")) continue;
+        docs += 1;
+        const text = try root.readFileAlloc(io, e.path, gpa, .limited(4 * 1024 * 1024));
+        defer gpa.free(text);
+        bad += checkMarkdown(io, e.path, text);
+    }
+    try std.testing.expect(docs > 10);
+    try std.testing.expectEqual(@as(usize, 0), bad);
+}
+
+test "linkTarget drops anchors and line numbers, and skips URLs" {
+    var b: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("docs/a.md", linkTarget(&b, "docs", "a.md#x").?);
+    try std.testing.expectEqualStrings("src/cli.zig", linkTarget(&b, "", "src/cli.zig:333").?);
+    try std.testing.expectEqualStrings("a:b", linkTarget(&b, "", "a:b").?);
+    try std.testing.expect(linkTarget(&b, "", "https://example.com/a") == null);
+    try std.testing.expect(linkTarget(&b, "", "#usage") == null);
+    var c: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("a b", withoutCode(&c, "a `[x](y)`b"));
+}
+
+/// The files ARCHITECTURE.md section 3's tree names, as paths from the
+/// repository root (`dir/` lines open a directory, by indentation; a line
+/// indented past the names continues a description).
+fn layoutPaths(arena: std.mem.Allocator, tree: []const u8) !std.StringHashMapUnmanaged(void) {
+    var paths: std.StringHashMapUnmanaged(void) = .empty;
+    var dirs: [8][]const u8 = undefined;
+    // Directories open at the current line; a line deeper is a
+    // description's continuation.
+    var open: usize = 0;
+    var it = std.mem.splitScalar(u8, tree, '\n');
+    while (it.next()) |line| {
+        const indent = line.len - std.mem.trimStart(u8, line, " ").len;
+        if (indent % 2 != 0 or indent > 12 or indent == line.len) continue;
+        const depth = indent / 2;
+        if (depth > open) continue;
+        const rest = line[indent..];
+        const name_end = std.mem.indexOf(u8, rest, "  ") orelse rest.len;
+        var names = std.mem.splitSequence(u8, rest[0..name_end], ", ");
+        while (names.next()) |name| {
+            var full: std.ArrayList(u8) = .empty;
+            for (dirs[0..depth]) |d| try full.appendSlice(arena, d);
+            try full.appendSlice(arena, name);
+            if (std.mem.endsWith(u8, name, "/")) {
+                dirs[depth] = name;
+                open = depth + 1;
+            } else {
+                try paths.put(arena, full.items, {});
+                open = depth;
+            }
+        }
+    }
+    return paths;
+}
+
+test "ARCHITECTURE.md's source layout names every file under src/" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = std.testing.io;
+    const src: ReadSource = .{ .arena = arena };
+    const tree = fencedBlock(try src.get("ARCHITECTURE.md"), "\n## 3. Source layout\n") orelse return error.TestUnexpectedResult;
+    var listed = try layoutPaths(arena, tree);
+    var dir = try Io.Dir.cwd().openDir(io, "src", .{ .iterate = true });
+    defer dir.close(io);
+    var walker = try dir.walk(arena);
+    defer walker.deinit();
+    var bad: usize = 0;
+    var found: usize = 0;
+    while (try walker.next(io)) |e| {
+        if (e.kind != .file) continue;
+        const p = try std.fmt.allocPrint(arena, "src/{s}", .{e.path});
+        if (listed.remove(p)) {
+            found += 1;
+        } else {
+            std.debug.print("layering: {s} is missing from ARCHITECTURE.md's source layout\n", .{p});
+            bad += 1;
+        }
+    }
+    var left = listed.keyIterator();
+    while (left.next()) |p| if (std.mem.startsWith(u8, p.*, "src/")) {
+        std.debug.print("layering: ARCHITECTURE.md's source layout names {s}, which isn't there\n", .{p.*});
+        bad += 1;
+    };
+    try std.testing.expect(found > 30);
+    try std.testing.expectEqual(@as(usize, 0), bad);
+}
+
+test "layoutPaths reads a tree" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    var p = try layoutPaths(arena_state.allocator(), "src/\n  a.zig   x\n            more\n  b/\n    c.zig\n.github/\n  d.sh, e.sh   y\n");
+    for ([_][]const u8{ "src/a.zig", "src/b/c.zig", ".github/d.sh", ".github/e.sh" }) |k| try std.testing.expect(p.remove(k));
+    try std.testing.expectEqual(@as(u32, 0), p.count());
+}
+
+test "SECURITY.md names every fuzz target, and only those" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = std.testing.io;
+    var named: std.StringHashMapUnmanaged(void) = .empty;
+    const doc = try (ReadSource{ .arena = arena }).get("SECURITY.md");
+    var at: usize = 0;
+    while (std.mem.indexOfPos(u8, doc, at, "`fuzz: ")) |i| {
+        const end = std.mem.indexOfScalarPos(u8, doc, i + 1, '`') orelse break;
+        try named.put(arena, doc[i + 1 .. end], {});
+        at = end + 1;
+    }
+    var bad: usize = 0;
+    var targets: usize = 0;
+    for ([_][]const u8{ "src", "test" }) |top| {
+        var dir = try Io.Dir.cwd().openDir(io, top, .{ .iterate = true });
+        defer dir.close(io);
+        var walker = try dir.walk(arena);
+        defer walker.deinit();
+        while (try walker.next(io)) |e| {
+            if (e.kind != .file or !std.mem.endsWith(u8, e.path, ".zig")) continue;
+            const text = try dir.readFileAlloc(io, e.path, arena, .limited(4 * 1024 * 1024));
+            var lines = std.mem.splitScalar(u8, text, '\n');
+            while (lines.next()) |line| {
+                const lead = "test \"fuzz: ";
+                if (!std.mem.startsWith(u8, line, lead)) continue;
+                const end = std.mem.indexOfScalarPos(u8, line, lead.len, '"') orelse continue;
+                const name = line["test \"".len..end];
+                targets += 1;
+                if (!named.remove(name)) {
+                    std.debug.print("layering: {s}/{s}: `{s}` has no row in SECURITY.md\n", .{ top, e.path, name });
+                    bad += 1;
+                }
+            }
+        }
+    }
+    var left = named.keyIterator();
+    while (left.next()) |n| {
+        std.debug.print("layering: SECURITY.md names `{s}`, which no fuzz test is\n", .{n.*});
+        bad += 1;
+    }
+    try std.testing.expect(targets > 10);
+    try std.testing.expectEqual(@as(usize, 0), bad);
 }

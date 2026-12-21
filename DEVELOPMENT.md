@@ -239,14 +239,11 @@ From the documentation audit of `709bcb4` (2026-12-20, covering
 * **D19:** long bullets: [ARCHITECTURE.md](ARCHITECTURE.md)'s Layering
   test (about 120 words), and the reference's Logons and Hard links;
   split them.
-* **D21:** checks to add to [test/layering](test/layering/layering.zig):
-  code blocks at most 60 columns and relative links resolving;
-  [ARCHITECTURE.md](ARCHITECTURE.md) section 3 and the Layout table
-  against the source files; [SECURITY.md](SECURITY.md)'s `fuzz:` names
-  against the fuzz tests; more of the stated limits
-  (`descriptor_reserve`, the 1,024-byte wildcard, 8 rename retries, a
-  session in progress's 2 KiB, the 32-byte token, the 4 MiB + 64 KiB
-  frame, RPC's 256 KiB and 64 KiB, the 512 events).
+* **D21:** still unchecked: [DEVELOPMENT.md](DEVELOPMENT.md)'s Layout
+  table (directories, which rarely move); [SECURITY.md](SECURITY.md)'s
+  frame and RPC limits (4 MiB + 64 KiB, 256 KiB, 64 KiB); the
+  reference's 2 KiB per session in progress, which no one constant
+  holds; [ARCHITECTURE.md](ARCHITECTURE.md)'s 512 events.
 
 ### Performance baseline
 

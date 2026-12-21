@@ -66,8 +66,11 @@ const no_activity =
     \\{"connections":[],"events":[],"stats":{},"smb_running":false}
 ;
 
-/// A sign-in or session token: 32 random bytes as hex.
-pub const Token = [64]u8;
+/// Random bytes in a sign-in or session token.
+const token_bytes = 32;
+
+/// A sign-in or session token: `token_bytes` random bytes as hex.
+pub const Token = [2 * token_bytes]u8;
 
 /// The host a console connection comes from, as `serve` counts SMB ones: an
 /// IPv4 address (in IPv4-mapped form) or an IPv6 /64, so one host's many
@@ -99,9 +102,9 @@ const Running = struct {
 /// The body of `PUT /api/shares`.
 const ShareIn = struct { name: []const u8, path: []const u8, comment: []const u8 = "", read_only: bool = false, guest_ok: bool = false };
 
-/// 32 bytes from the OS's entropy (no process-held RNG state), as hex.
+/// Random bytes from the OS's entropy (no process-held RNG state), as hex.
 fn randomToken(io: Io) !Token {
-    var raw: [32]u8 = undefined;
+    var raw: [token_bytes]u8 = undefined;
     try io.randomSecure(&raw);
     defer std.crypto.secureZero(u8, &raw);
     return std.fmt.bytesToHex(raw, .lower);

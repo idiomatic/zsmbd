@@ -1740,9 +1740,7 @@ fn rename(ctx: *Ctx, o: *Open, data: []const u8) !?u32 {
     defer gpa.free(new_rel);
     if (new_rel.len == 0) return Status.object_name_invalid;
 
-    // Another client's renames can keep moving the target's directory
-    // between the walk and the lock; after this many, the rename fails.
-    var tries: usize = 8;
+    var tries: usize = max_rename_walks;
     while (true) : (tries -= 1) {
         const old_path, const gen = old: {
             srv.lock();
@@ -2039,6 +2037,10 @@ fn relUnder(root: []const u8, p: []const u8) ?[]const u8 {
 /// Random temporary names a case-only rename tries before giving up: only
 /// chance, or a name planted beside it, takes one.
 const case_rename_tries = 8;
+
+/// Walks a rename makes when another client's renames keep moving its
+/// target's directory between the walk and the lock; then it fails.
+const max_rename_walks = 8;
 
 /// Renames entry `old` to `new`, names that differ only in case, through
 /// a random temporary name in `new`'s directory, never replacing anything
