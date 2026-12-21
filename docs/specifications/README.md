@@ -29,7 +29,7 @@ The specifications that shaped zsmbd, copied here on 2026-10-31 (MS-FSA and the 
 |---|---|---|---|
 | NIST SP 800-108r1: Key Derivation Using Pseudorandom Functions | <https://doi.org/10.6028/NIST.SP.800-108r1> | [NIST.SP.800-108r1.pdf](NIST.SP.800-108r1.pdf) | SMB 3 key derivation, counter mode ([shared/crypto.zig](../../src/shared/crypto.zig)) |
 | NIST SP 800-38C: CCM Mode | <https://doi.org/10.6028/NIST.SP.800-38C> | [NIST.SP.800-38C.pdf](NIST.SP.800-38C.pdf) | AES-128-CCM with SMB's 11-byte nonce ([shared/crypto.zig](../../src/shared/crypto.zig)) |
-| NIST SP 800-38D: GCM Mode | <https://doi.org/10.6028/NIST.SP.800-38D> | [NIST.SP.800-38D.pdf](NIST.SP.800-38D.pdf) | AES-128-GCM ([shared/crypto.zig](../../src/shared/crypto.zig)) |
+| NIST SP 800-38D: GCM Mode | <https://doi.org/10.6028/NIST.SP.800-38D> | [NIST.SP.800-38D.pdf](NIST.SP.800-38D.pdf) | AES-128-GCM, and AES-GMAC signing (its tag) ([shared/crypto.zig](../../src/shared/crypto.zig)) |
 | RFC 4493: AES-CMAC | <https://www.rfc-editor.org/rfc/rfc4493> | [rfc4493.txt](rfc4493.txt) | SMB 3 signing ([shared/crypto.zig](../../src/shared/crypto.zig)) |
 | FIPS 180-4: Secure Hash Standard | <https://doi.org/10.6028/NIST.FIPS.180-4> | [NIST.FIPS.180-4.pdf](NIST.FIPS.180-4.pdf) | SHA-512, the preauthentication integrity hash ([smb/handshake.zig](../../src/smb/handshake.zig), through `std.crypto`) |
 | FIPS 197: AES | <https://doi.org/10.6028/NIST.FIPS.197-upd1> | [NIST.FIPS.197-upd1.pdf](NIST.FIPS.197-upd1.pdf) | AES-128 under CMAC, CCM, and GCM (through `std.crypto`) |

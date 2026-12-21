@@ -84,7 +84,7 @@ Ctrl-C stops the server. To start it at boot, see
 
 ## Everyday tasks
 
-Every command takes `--config zsmbd.conf`; it's left out below. A
+Every command below takes `--config zsmbd.conf`; it's left out. A
 command reads like the line it writes in that file, and a running
 server picks up each change at once.
 

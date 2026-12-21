@@ -23,9 +23,9 @@ accepted as a limit (noted where it applies, with why).
 
 | Task | Scope | Last done | Commit |
 |---|---|---|---|
-| Security review | Untrusted SMB clients (before and after signing in), share confinement and symlink races, authentication and crypto, resource limits, the web console, the control socket, secrets at rest, and the CI and release supply chain | 2026-12-10 | `ee5299f` |
-| Code review | libsmbd and zsmbd: correctness, clarity, and conformance to [docs/reference.md](docs/reference.md) and the [specifications](docs/specifications/README.md) | 2026-12-10 | `ee5299f` |
-| Documentation audit | Every document against current behavior and [docs/reference.md](docs/reference.md) | 2026-12-10 | `23f3dfd` |
+| Security review | Untrusted SMB clients (before and after signing in), share confinement and symlink races, authentication and crypto, resource limits, the web console, the control socket, secrets at rest, and the CI and release supply chain | 2026-12-20 | `709bcb4` |
+| Code review | libsmbd and zsmbd: correctness, clarity, and conformance to [docs/reference.md](docs/reference.md) and the [specifications](docs/specifications/README.md) | 2026-12-20 | `709bcb4` |
+| Documentation audit | Every document against current behavior and [docs/reference.md](docs/reference.md) | 2026-12-20 | `709bcb4` |
 | Interoperability | Current macOS (`mount_smbfs`) and Windows (mapped drives) clients in VMs, running `zsmbw client` ([test/clients](test/clients/README.md)), and Finder and Explorer by hand, with captures; [test/interop](test/interop/README.md) covers Linux in CI; `zsmbt` under `--profile samba` and `--profile windows` against those servers | 2026-12-18 (macOS 27.2, Windows 11: `zsmbw client` signed and encrypted, and the README's LaunchDaemon on macOS, at `641347e`; `serve --run-as` as root last at `67de542`, Finder and Explorer by hand at `633ee8f`) | `641347e` |
 | Performance baseline | Sequential read and write throughput (signed and encrypted), metadata-heavy work (Finder listings, `git status`, `rsync`), server-side copies, and latency by connection count, from Linux and macOS clients; profile the hot paths; record the numbers here ([Performance baseline](#performance-baseline)) | 2026-12-07 (Linux and macOS clients; no Finder) | `d8b36fb` |
 | Crash consistency | Kill `serve` at many points (mid-write, mid-rename, during a config-file rewrite, with delete-on-close pending); check the store, the text files, and the shares afterward, and that clients reconnect | Never | |
@@ -48,7 +48,7 @@ accepted as a limit (noted where it applies, with why).
 | [test/clients/](test/clients/README.md) | `zsmbw`, the client workload for macOS and Windows guests |
 | [test/c/](test/c/smoke.c) | The C test of libsmbd's interface |
 | [test/package/](test/package/build.zig) | A host built against this checkout fetched as a package |
-| [.github/](.github/workflows/ci.yml) | CI ([ci.yml](.github/workflows/ci.yml)), Zig pinned by SHA-256 ([zig.sh](.github/zig.sh)), the package check ([package.sh](.github/package.sh)), and release archives ([dist.sh](.github/dist.sh)) |
+| [.github/](.github/workflows/ci.yml) | CI ([ci.yml](.github/workflows/ci.yml)), Zig pinned by SHA-256 ([zig.sh](.github/zig.sh)), the package check ([package.sh](.github/package.sh)), and release archives ([dist.sh](.github/dist.sh), their links by [distlinks.zig](.github/distlinks.zig)) |
 | [examples/](examples/zsmbd.conf) | An example config file |
 | [docs/specifications/](docs/specifications/README.md) | Copies of the external specifications, indexed in its [README.md](docs/specifications/README.md) |
 
@@ -95,7 +95,7 @@ Bugs fuzzing found, since fixed:
 - Exponential time in the wildcard matcher (found while writing its
   target).
 - Edits to `zsmbd.conf` that did nothing when a key appeared twice or
-  also in a `[global]` section.
+  also in a `[global]` section (0.4's INI config).
 
 ## Test tiers
 
@@ -179,58 +179,111 @@ Bump [build.zig.zon](build.zig.zon)'s version, rename
 
 ### Review findings
 
-From the code review and security audit of `ee5299f` (2026-12-10,
-covering `831ddef..ee5299f` in four parts run in parallel): R19 to R26
-and R28 to R35 are fixed, R24 by correcting the reference; R27 (each
-TREE_CONNECT walks every share's root, and skips one unavailable now)
-is accepted as two `Limit:` lines, as a cache would miss hand edits.
-The round before, of `831ddef`, left R8, R9, and R13 as `Limit:` lines
-and fixed the rest. Still open, all minor:
+From the code review and security audit of `709bcb4` (2026-12-20,
+covering `ee5299f..709bcb4`). Earlier rounds' findings are fixed or
+`Limit:` lines; the commits and [CHANGELOG.md](CHANGELOG.md) record them.
 
-* **Code:** `auth.putUser` looks up and writes under two lock holds;
-  a share change can match more shares than its own for an embedder
-  (`staleOnShare`); TREE_CONNECT walks the root three times.
-* **Local and supply chain:** `serve --run-as`'s account can block the
-  control socket by making all 36 `.N` names first; macOS's mount URL
-  buffer can still grow for a one-character host.
-* **Settled** (2026-12-18): attribute changes by name now check the
-  name still holds the opened file, and `logonRelease` gives back only
-  to its own run of slots (both tested); `bindIn` sets close-on-exec at
-  `socket()` on Linux (macOS can't, and zsmbd runs no other program);
-  `madeDir` following symlinks is a `Limit:` line, the write after it
-  refusing the link; `Server.init`'s key is as intended, its frame's
-  copy wiped and the returned one the server's, which mustn't move.
-  Interop no longer prints the console's tokens, and passes them to
-  `curl` in 0600 files, not its arguments (47 of 47 on Fedora 45).
-* **Look-alikes:** names differing only by edge spaces or Unicode
-  normalization look alike in listings; the console's session map isn't
-  constant-time (its tokens are 256-bit).
-* **Tests:** the activity-cost test counts calls to its hook, not work;
-  a `zig build test` run
-  once failed in the zsmbd suite without naming the test and passed on
-  every rerun (an unconfirmed flake).
-* **Explained** (2026-12-18): CI's macOS job failed `a client that only
-  echoes is dropped at its sign-in deadline`, which wanted four echoes
-  in 300 ms of 20 ms sleeps; a slow runner's timers fit fewer, so it now
-  wants one.
-* **Explained:** interop's intermittent `kernel-dd` failure (EAGAIN at
-  close) was the loopback mount, not zsmbd: the kernel client's dirty
-  pages throttled the server's `pwrite` (`balance_dirty_pages`, seen in
-  its thread's wait channel) while only the server could clean them,
-  until CIFS's 15 s send limit reconnected. The big write is now direct
-  I/O; eight runs in a row passed.
+* **R36 (medium):** a right password is answered at once when
+  encryption is required: with no cipher negotiated, the logon is
+  refused `STATUS_ACCESS_DENIED` after the proof is checked, not at its
+  slot, and the slot is given back
+  ([handshake.zig:376](src/smb/handshake.zig:376)); a wrong one waits
+  for `STATUS_LOGON_FAILURE`. A host learns a password is right without
+  a session or a "logged on" line, though no faster. It breaks the
+  reference's Logons bullet. Fix: refuse `cipher == null` under
+  `encrypt` before `logonWait` and the proof; send the remaining
+  refusals after the proof (`EncryptionRequired` at
+  [:397](src/smb/handshake.zig:397), a user changed at
+  [:403](src/smb/handshake.zig:403)) through `slot.fail`; test it as
+  the mechListMIC one is.
+* **R37:** the 8-root hold cap counts every client's trees
+  ([server.zig:543](src/smb/server.zig:543)): a client that can replace
+  a nested share's root through an outer share, holding 8 trees on old
+  roots, makes others' TREE_CONNECTs to it fail
+  `STATUS_INSUFFICIENT_RESOURCES` until it leaves. Fix: always hold
+  the directory the path names now, capping only older ones, or count
+  per connection; else a `Limit:` line.
+* **R38:** `control.parse` refuses only C0 and DEL in a NAME
+  ([control.zig:81](src/control/control.zig:81)); the reference's
+  Requests bullet says no control characters, and the store counts C1.
+  Fix: `names.hasControl(arg)`.
+* **R39:** hard links are served, not as root, in directories whose
+  mode bits are trusted (`trust.linksTrusted`), so a macOS ACL letting
+  others write isn't seen; the ACL `Limit:` line speaks only of
+  symlinks. Fix: extend it to hard links.
+* **R40:** untested changes (none fails a test when reverted):
+  `serveShare` showing and refusing `serve`'s own shares and
+  `sameStore`/`listFromServe` ([cli.zig:333](src/cli.zig:333),
+  [:440](src/cli.zig:440)); [main.zig](src/main.zig)'s option parsing
+  (no command exits 2, `--help` after a command, missing values,
+  unknown options); `readPassword`'s too-long message; `badSpec`'s
+  exit 2 or 1; the guest warning's wording; `setBasic` calling
+  `chmodPathOf` and `setTimesPathOf`
+  ([files.zig:1652](src/smb/files.zig:1652)), tested only in `vfs`.
+* **R41:** `changed` points `f.report` at `f.parse_error` to steer
+  `readNow`'s errors ([textfile.zig:177](src/store/textfile.zig:177));
+  pass the `*Problem` instead. Inferred: `dropReplacedDir`, run before
+  that, turns a failed `stat` of the directory into `error.Store` on
+  every lookup, not the reported-once failure the reference's Reads
+  bullet promises.
+* **R42:** duplication: `vfs.Ident` repeats `NodeKey`
+  ([vfs.zig:492](src/smb/vfs.zig:492),
+  [server.zig:39](src/smb/server.zig:39)); `parse`'s `.set` and
+  `.share` branches repeat `putSetting` and `putShare` without their
+  find ([textconf.zig:731](src/store/textconf.zig:731)), to drift
+  apart. Fix: `NodeKey = vfs.Ident`; one append-without-find.
+* **R43:** comments: `logonFailure`'s doc line sits above `Slot`'s,
+  merging into it ([handshake.zig:431](src/smb/handshake.zig:431));
+  [:343](src/smb/handshake.zig:343) overruns the width; `badSpec`
+  keeps a stale first line ([serve.zig:221](src/serve.zig:221)).
+* **Notes:** `dropReplacedDir`'s ctime check can't help (the held
+  descriptor keeps the inode from reuse); `cli.subject` needs
+  `unreachable` for `.kick` and `.list` where a narrower type would do;
+  a 1,023-byte password ended by CRLF is refused
+  ([cli.zig:161](src/cli.zig:161)); `docs_check` in
+  [main.zig:12](src/main.zig:12) is a test hook without saying so;
+  `distlinks.rewrite` also rewrites `](` in code and cuts a target at
+  its first `)`; directory-only rename counting
+  ([files.zig:1915](src/smb/files.zig:1915)) is safe only if `entryOf`
+  walks resolved host paths (unconfirmed).
+* **Still open from before:** `auth.putUser` looks up and writes under
+  two lock holds; a share change can match more shares than its own
+  for an embedder (`staleOnShare`); TREE_CONNECT walks the root three
+  times; `serve --run-as`'s account can block the control socket by
+  making all 36 `.N` names first; macOS's mount URL buffer can still
+  grow for a one-character host; names differing only by edge spaces or
+  Unicode normalization look alike in listings; the console's session
+  map isn't constant-time (its tokens are 256-bit); the activity-cost
+  test counts calls to its hook, not work; a `zig build test` run once
+  failed in the zsmbd suite without naming the test (an unconfirmed
+  flake).
 
 ### Documentation audit findings
 
-From the documentation audit of `23f3dfd` (2026-12-10): D6 to D11 are
-fixed, D10 by documenting its split as intended; D14 (the README
-repeating the reference) is settled: its settings and limits tables
-stay, checked by a test, and the rest link to the reference. D15 is
-settled: the reference's limits and control requests, and the example
-config, are checked too. D12 is fixed: archives' links to what they
-lack go to the repository at the tag. D16 is settled, checked in a
-macOS 27.2 VM: File Sharing holds port 445, and a LaunchDaemon raises
-the privacy prompt; the README says both. Unresolved: none.
+From the documentation audit of `709bcb4` (2026-12-20, covering
+`23f3dfd..709bcb4`); its plain errors are fixed.
+
+* **D17:** `zig build test` prints the CLI tests' expected messages
+  under "failed command", though 0.3.0 silenced them; inferred to be the
+  unconfirmed flake above. Silence them again.
+* **D18:** "any user, on `0.0.0.0` only" for port 445 on macOS is only
+  in [ARCHITECTURE.md](ARCHITECTURE.md)'s platform table; the
+  reference's File Sharing bullet says any user. Verify the `0.0.0.0`
+  part in a VM, then state it in the reference or drop it.
+* **D19:** long bullets: [ARCHITECTURE.md](ARCHITECTURE.md)'s Layering
+  test (about 120 words), and the reference's Logons and Hard links;
+  split them.
+* **D20:** [CHANGELOG.md](CHANGELOG.md)'s Unreleased lines on CI, the
+  interop tokens, and the sign-in deadline test aren't user-facing;
+  merge them into one line or drop them before the release.
+* **D21:** checks to add to [test/layering](test/layering/layering.zig):
+  code blocks at most 60 columns and relative links resolving;
+  [ARCHITECTURE.md](ARCHITECTURE.md) section 3 and the Layout table
+  against the source files; [SECURITY.md](SECURITY.md)'s `fuzz:` names
+  against the fuzz tests; more of the stated limits
+  (`descriptor_reserve`, the 1,024-byte wildcard, 8 rename retries, a
+  session in progress's 2 KiB, the 32-byte token, the 4 MiB + 64 KiB
+  frame, RPC's 256 KiB and 64 KiB, the 512 events).
 
 ### Performance baseline
 
