@@ -4,8 +4,8 @@
 
 zsmbd shares folders from a Linux or macOS machine with Macs, Windows
 PCs, and Linux machines over SMB, the protocol their file managers
-already speak. It's one small program with no dependencies: you name a
-folder, add a user, and start it. Everything it knows lives in one text
+already speak. It's one small program with no dependencies: name a
+folder, add a user, and start it. Everything it knows is in one text
 file you can read and edit.
 
 > **USE AT YOUR OWN RISK &mdash; DO NOT USE IN PRODUCTION YET**
@@ -16,14 +16,13 @@ file you can read and edit.
 >
 > Significant portions of this code have been authored by AI.
 
-[docs/reference.md](docs/reference.md) is the complete reference, and
-this page explains it; [ARCHITECTURE.md](ARCHITECTURE.md) explains how
-it works inside, [SECURITY.md](SECURITY.md) what it trusts, and
-[DEVELOPMENT.md](DEVELOPMENT.md) how to build, test, and work on it. The
-protocol specifications zsmbd follows are in
-[docs/specifications](docs/specifications/README.md). The server is
-the libsmbd library, which other programs, in Zig or C, can embed; see
-[its guide](src/smb/README.md).
+[docs/reference.md](docs/reference.md) is the complete reference;
+[ARCHITECTURE.md](ARCHITECTURE.md) covers the internals,
+[SECURITY.md](SECURITY.md) what it trusts,
+[DEVELOPMENT.md](DEVELOPMENT.md) building and testing, and
+[docs/specifications](docs/specifications/README.md) the protocols it
+follows. The server is libsmbd, a library other Zig or C programs can
+embed ([its guide](src/smb/README.md)).
 
 ## What it is
 
@@ -60,11 +59,11 @@ zsmbd --config zsmbd.conf share files ~/Shared
 zsmbd --config zsmbd.conf user "$USER" passwd
 ```
 
-`zsmbd.conf` is made on the first change; keep it, since it holds the
-shares, users, and settings.
+`zsmbd.conf` is made on the first change and holds the shares, users,
+and settings; keep it.
 
-**3. Start the server.** It starts as root to open SMB's port, 445,
-and then runs as you:
+**3. Start the server,** as root to open SMB's port, 445; it then runs
+as you:
 
 ```bash
 sudo zsmbd --config zsmbd.conf serve --run-as "$USER"
@@ -84,9 +83,9 @@ Ctrl-C stops the server. To start it at boot, see
 
 ## Everyday tasks
 
-Every command below takes `--config zsmbd.conf`; it's left out. A
-command reads like the line it writes in that file, and a running
-server picks up each change at once.
+Every command below takes `--config zsmbd.conf`, left out here. Each
+reads like the line it writes in that file, and a running server picks
+up the change at once.
 
 **Shares:**
 
@@ -109,14 +108,13 @@ zsmbd user art del                   # remove
 zsmbd user                           # list
 ```
 
-Passwords are typed when asked, never put on the command line. Anyone
-signed in can reach every share; a read-only share is read-only for
-everyone.
+Passwords are typed when asked, never put on the command line. A
+read-only share is read-only for everyone.
 
 **Guests:** `zsmbd share pub guest` lets people in without signing in,
-but only with signing turned off (`zsmbd set signing_required no`)
-and encryption off (the default), since guests can do neither. Turn
-signing off only on a network you trust.
+but only with signing off (`zsmbd set signing_required no`) and
+encryption off (the default), since guests can do neither. Turn signing
+off only on a network you trust.
 
 **Settings:**
 
@@ -133,8 +131,8 @@ zsmbd set workgroup HOME
 | `signing_required` | `yes` | require signed messages (tamper-proof) |
 | `encrypt` | `no` | require encryption for every connection |
 
-**When a change takes effect:** a change that takes access away (a share
-made read-only, say, or a password changed;
+**When a change takes effect:** one that takes access away (making a
+share read-only, changing a password;
 [the full list](docs/reference.md#serve)) disconnects the clients it
 affects, and they reconnect under the new rules:
 
@@ -144,8 +142,8 @@ zsmbd: photos: 1 connection dropped; each
 reconnects under the new rules
 ```
 
-A change that gives access reaches a client when it next connects (for
-example, after unmounting and mounting again).
+One that gives access reaches a client when it next connects (after
+remounting, say).
 
 ## The web console
 
@@ -155,30 +153,28 @@ A small admin page in your browser, run beside the server:
 zsmbd --config zsmbd.conf web 8445
 ```
 
-It prints a sign-in link, `http://127.0.0.1:8445/#token=…`; open it on
-the same machine. The page shows the shares, with switches for
-read-only and guests, and sets users' passwords. It stops with Ctrl-C,
-and each run prints a new link.
+It prints a sign-in link, `http://127.0.0.1:8445/#token=…`, new each
+run; open it on the same machine. The page lists the shares, with
+switches for read-only and guests, and sets users' passwords. Ctrl-C
+stops it.
 
-It listens only on this machine by default, and without TLS. To use it from
-elsewhere, tunnel to it (`ssh -L 8445:127.0.0.1:8445 HOST`), then open
+It listens only on this machine by default, without TLS. To use it from
+elsewhere, tunnel to it (`ssh -L 8445:127.0.0.1:8445 HOST`) and open
 the link there.
 
 ## Run it as a service
 
 To start zsmbd at boot, run it from your system's service manager.
 Each example keeps its file in a directory a `zsmbd` user owns
-(`/var/lib/zsmbd`; on macOS, `/usr/local/var/zsmbd`), and runs the
-server as that user, never root, once its port is open. Add shares and
+(`/var/lib/zsmbd`; on macOS, `/usr/local/var/zsmbd`), and serves as that
+user, never root, once its port is open. That user must be able to read
+the shared files, and owns the files clients create. Add shares and
 users with the same `--config` path:
 
 ```bash
 sudo zsmbd --config /var/lib/zsmbd/zsmbd.conf \
   share files /srv/files
 ```
-
-That user must be able to read the files it shares, and owns the files
-clients create.
 
 ### systemd (Fedora, Debian, Ubuntu)
 
@@ -257,10 +253,10 @@ rc-service zsmbd start
 
 ### launchd (macOS)
 
-On macOS, run zsmbd as the user who owns the shared files (`hal` here),
-which may open port 445 without root. Turn File Sharing off first
-(System Settings ▸ General ▸ Sharing): while it's on, macOS holds port
-445 and zsmbd can't start. Make its directory:
+On macOS, run zsmbd as the user who owns the shared files (`hal` here);
+it may open port 445 without root. Turn File Sharing off first (System
+Settings ▸ General ▸ Sharing), since it holds port 445. Make the
+directory:
 
 ```bash
 sudo install -d -o hal -g staff -m 700 \
@@ -310,10 +306,9 @@ sudo launchctl bootstrap system \
 **Folders macOS guards:** the first time a client opens a share in
 Desktop, Documents, Downloads, or a removable or network volume, macOS
 asks on the server's screen whether zsmbd may, and the client waits
-until someone answers. If no one allows it, the share still connects,
-but listing it fails with "Permission denied". Share folders elsewhere
-(`/Users/Shared`, say), or give zsmbd Full Disk Access in System
-Settings ▸ Privacy & Security.
+for an answer. Unless someone allows it, listing the share fails with
+"Permission denied". Share folders elsewhere (`/Users/Shared`, say), or
+give zsmbd Full Disk Access (System Settings ▸ Privacy & Security).
 
 ### Other systems
 
@@ -391,14 +386,14 @@ share docs "/srv/Team Docs" ro
   spaces (`"…"`, with `\"` and `\\` inside). Lines starting with `#`
   are comments.
 
-You may edit it by hand while the server runs. Users and shares apply
-without a restart; settings apply when the server restarts or after
-the next `set` or console change. Unlike a command, a hand edit
-disconnects no one. Each line is checked as the commands would check
-it; a bad one is reported as `FILE:LINE`, and changes are refused
-until it's fixed. zsmbd's own edits keep your comments and order.
+You may edit it by hand while the server runs: users and shares apply
+at once, settings at the next restart, `set`, or console change. Unlike
+a command, a hand edit disconnects no one. Each line is checked as a
+command would check it; a bad one is reported as `FILE:LINE`, and
+changes are refused until it's fixed. zsmbd's own edits keep your
+comments and order.
 
-**A user from another machine:** run `zsmbd hash NAME` there; it asks
+**A user from another machine:** `zsmbd hash NAME`, run there, asks
 for the password and prints the line to add, so the password never
 travels:
 
@@ -406,9 +401,8 @@ travels:
 zsmbd hash hal >> zsmbd.conf
 ```
 
-**Version control:** the file holds password hashes, which are as good
-as passwords. To keep a config in a repository without them, keep the
-`user` lines in a private file of their own, and serve both
+**Version control:** password hashes are as good as passwords, so keep
+the `user` lines in a private file of their own, and serve both
 [from stdin](#serving-from-stdin-and-temporary-shares):
 
 ```bash
@@ -440,9 +434,9 @@ another.
 
 A root `serve` without `--run-as` handles every request as root, and
 warns. `--run-as NAME` (a name, not a number) opens the port as root,
-then runs as NAME before handling any request; NAME must be able to
-read the config file, else `serve` exits 1. Keep it in a directory NAME
-owns: root's commands then leave the file NAME's.
+then becomes NAME before handling any request; NAME must be able to
+read the config file, else `serve` exits 1. Keep the file in a
+directory NAME owns, so root's commands leave it NAME's.
 
 ## How commands reach the server
 
@@ -485,8 +479,7 @@ signal ends it at once. `zsmbd web` stops the same way.
 
 These are from zsmbd on one Apple M2 Mac (macOS 27.2), its clients in
 VMs on the same Mac, so no physical network was in the way; over
-gigabit Ethernet, the link's 110 MB/s or so is the ceiling. zsmbd
-hasn't yet been measured across a real network.
+gigabit Ethernet, the link's 110 MB/s or so is the ceiling.
 
 | Work | macOS client, signed | macOS client, encrypted | Linux client, signed | Linux client, encrypted |
 |---|---|---|---|---|
@@ -496,8 +489,9 @@ hasn't yet been measured across a real network.
 | `find` of a source tree (s) | 19.9 | 19.4 | 0.5 | 0.5 |
 | `rsync -a` of it, unchanged (s) | 1.6 | 1.4 | 2.4 | 2.2 |
 
-- **Reads from Linux:** with `dd bs=1M`; reading 4 MiB at a time
-  reaches about 255 MiB/s.
+- **Reads from Linux:** with `dd bs=1M`, which Linux sends one request
+  at a time, since zsmbd grants no leases; 4 MiB at a time reaches
+  about 255 MiB/s.
 - **Small files from a Mac:** macOS takes about 50 ms to create each
   file, whatever the server (Apple's own included); `rsync` takes about
   6 ms a file.
@@ -594,9 +588,9 @@ A host is an IPv4 address or an IPv6 /64:
   seconds is dropped.
 - **Slow clients:** once a message starts, it must arrive (or be taken)
   within 60 seconds plus its size at 16 KiB/s.
-- **Passwords:** the config file keeps each password's NT hash, which is
-  as good as the password, so it stays mode 0600, and zsmbd warns when
-  group or others have any access to it.
+- **Passwords:** the config file's NT hashes are as good as passwords,
+  so it stays mode 0600, and zsmbd warns when group or others can access
+  it.
 - **Hard links:** a file with more than one hard link is refused where
   a local user could have linked in one they can't read: anywhere when
   the server runs as root, otherwise in folders others can write. Run
