@@ -182,21 +182,21 @@ a link when it starts.
 * **seed DIR [--mib N]:** on the server host, makes DIR (and its parents) if missing and writes `DIR/zsmbd-bench.bin`, N MiB (default 1,024) of bytes from a fixed seed, replacing it; DIR is the share's directory. The read then crosses the network instead of coming from the client's cache, which a file the client just wrote would.[^user-bench]
 * **Server facts:** `seed` also writes `DIR/zsmbd-bench.txt`, `NAME VALUE` lines about its host: `build` (program, version, target, optimize mode, and hardware or software AES), `os` (uname's system, release, and machine), `cpu` (model where the OS gives one, and threads), `fs` (DIR's file system type and free GiB), and `seeded-at` (UTC). A DIR in memory (tmpfs, ramfs) gets a warning, since `write-seq` wouldn't reach a disk.[^user-bench-info]
 * **run ROOT [--mib N] [--block KiB] [--files N]:** on a client, works in `ROOT/zsmbd-bench`, removing one an interrupted run left, and removes it after; defaults 1,024 MiB, 1,024 KiB, and 1,000 files.[^user-bench]
-* **Bounds:** `--mib` 1 to 65,536; `--block` 4 to 16,384 KiB; `--files` 1 to 100,000; each flag at most once, and `seed` takes only `--mib`; anything else is a usage error (exit 2). A failed step prints `zsmbd: bench: STEP: WHY` and exits 1.[^memory]
+* **Bounds:** `--mib` 1 to 65,536; `--block` 4 to 16,384 KiB; `--files` 1 to 100,000; each flag at most once, and `seed` takes only `--mib`; anything else is a usage error (exit 2). A failed step prints `zsmbd: bench: STEP: WHY` and exits 1.[^agent]
 * **Facts:** `run` first prints the share's `zsmbd-bench.txt` as `server-NAME VALUE` lines (a note on stderr if it's missing), then its own host's as `client-build`, `client-os`, `client-cpu`, and `client-mount` (on Linux, the mount's type and its `vers`, `seal`, `sign`, `cache`, `actimeo`, `rsize`, `wsize`, and `rasize` options, from `/proc/self/mountinfo`; on macOS, its type), and on Linux `client-session` (`SMB DIALECT, signed`, `unsigned`, or `encrypted (CIPHER)`, from `/proc/fs/cifs/DebugData`). No host, user, or path names, since results are shared.[^user-bench-info]
-* **Untrusted facts:** whoever serves the share writes `zsmbd-bench.txt`, so `run` reads at most 4,096 bytes and 32 lines of it, keeps only `NAME VALUE` lines whose NAME is at most 32 lowercase letters, digits, and `-`, and escapes anything in VALUE but printable ASCII (`\xNN`, `\\`).[^memory]
-* **Measurements:** one `NAME VALUE UNIT` line each, one decimal, in this order:[^memory]
+* **Untrusted facts:** whoever serves the share writes `zsmbd-bench.txt`, so `run` reads at most 4,096 bytes and 32 lines of it, keeps only `NAME VALUE` lines whose NAME is at most 32 lowercase letters, digits, and `-`, and escapes anything in VALUE but printable ASCII (`\xNN`, `\\`).[^agent]
+* **Measurements:** one `NAME VALUE UNIT` line each, one decimal, in this order:[^agent]
   * `write-seq` (MiB/s): N MiB written in `--block` writes, then synced.
   * `read-seq` (MiB/s): `zsmbd-bench.bin` read in `--block` reads; without it, a note on stderr instead.
   * `create-small`, `stat-small`, `read-small`, `delete-small` (files/s): `--files` files of 4 KiB.
   * `list-small` (entries/s): listing their directory.
   * `stat-latency-p50`, `stat-latency-p99` (us): 1,000 stats of one file.
-* **Repeating:** run `seed` again (or remount) before each repeat, so the client's cache, which keeps `zsmbd-bench.bin` until the file changes, doesn't answer `read-seq`.[^memory]
-* **Prior art:** the measurements follow the 2026-12-07 baseline's ([DEVELOPMENT.md](../DEVELOPMENT.md#performance-baseline)); reads aren't direct I/O, which allows one request in flight and so measured round trips there.[^memory]
-* **Limit:** only Linux says what the client negotiated, and not its signing algorithm (`DebugData` doesn't); zsmbd runs no other program, so on macOS and Windows ask the OS (`smbutil statshares -a`, `Get-SmbConnection`).[^memory]
-* **Limit:** the `server-` lines describe the host as `seed` found it, whatever then serves the share, Samba included; on Windows, zsmbw's `client-` lines give only its build, OS, and threads.[^memory]
-* **Limit:** the client's attribute cache answers what it can, so the stat lines may measure it rather than the server (on Linux, mount with `actimeo=0` to reach the server).[^memory]
-* **Limit:** zsmbd doesn't run on Windows; there, `zsmbw bench run` runs the same code ([test/clients/](../test/clients/README.md)).[^memory]
+* **Repeating:** run `seed` again (or remount) before each repeat, so the client's cache, which keeps `zsmbd-bench.bin` until the file changes, doesn't answer `read-seq`.[^agent]
+* **Prior art:** the measurements follow the 2026-12-07 baseline's ([DEVELOPMENT.md](../DEVELOPMENT.md#performance-baseline)); reads aren't direct I/O, which allows one request in flight and so measured round trips there.[^agent]
+* **Limit:** only Linux says what the client negotiated, and not its signing algorithm (`DebugData` doesn't); zsmbd runs no other program, so on macOS and Windows ask the OS (`smbutil statshares -a`, `Get-SmbConnection`).[^agent]
+* **Limit:** the `server-` lines describe the host as `seed` found it, whatever then serves the share, Samba included; on Windows, zsmbw's `client-` lines give only its build, OS, and threads.[^agent]
+* **Limit:** the client's attribute cache answers what it can, so the stat lines may measure it rather than the server (on Linux, mount with `actimeo=0` to reach the server).[^agent]
+* **Limit:** zsmbd doesn't run on Windows; there, `zsmbw bench run` runs the same code ([test/clients/](../test/clients/README.md)).[^agent]
 
 ## serve
 * **Defaults:** SMB `0.0.0.0:445` for root, else `:4450`.
@@ -248,4 +248,4 @@ a link when it starts.
 
 [^user-bench]: The user's request, 2026-12-24: a portable benchmark in the next release, its server step named (`seed`) rather than a flag.
 [^user-bench-info]: The user's request, 2026-12-24: `seed` writes the server's facts, and `run` relays them, then gives its own.
-[^memory]: Suggested by an agent, with no source.
+[^agent]: Suggested by an agent, with no source.
