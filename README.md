@@ -509,7 +509,6 @@ anyone on the network can sign in meanwhile.
 
 **1. Seed and serve**, as yourself:
 
-<!-- wide -->
 ```bash
 zsmbd bench seed /var/tmp/bench
 echo bench | zsmbd hash bench | zsmbd --config - serve --smb 4450 --share "bench /var/tmp/bench"
@@ -530,7 +529,6 @@ Windows reaches only port 445: drop `--smb 4450`, and run
 zsmbd bench run /var/tmp/bench
 ```
 
-<!-- wide -->
 ```
 server-build zsmbd 0.5.0 aarch64-macos-none safe, hardware AES
 server-os Darwin 27.3.0 arm64

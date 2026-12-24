@@ -27,6 +27,7 @@ All notable changes to zsmbd are documented here. The format follows [Keep a Cha
 - The reference moved from AGENTS.md to [docs/reference.md](docs/reference.md), word for word: scope, protocol, limits, files, store, CLI, `serve`, control socket, and web console, with every `Limit:` line; build and CI rules joined ARCHITECTURE.md section 12, libsmbd's contract its guide, and AGENTS.md is now a map of the docs for agents.
 
 ### Removed
+- The 60-column limit on Markdown code blocks, with its test and `<!-- wide -->` marks.
 - The hint for 0.3's `serve --user LOGIN:PASSWORD` (the flag is now `--run-as NAME`).
 - 0.4's users-file rules for user names: a name may now hold `:`, start with `#` or `;`, or start or end with a space.
 - 0.4's rules for shares: `global` is no longer reserved, and a share name or path may start or end with a space.
