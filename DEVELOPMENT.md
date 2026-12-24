@@ -341,22 +341,96 @@ Findings:
 * **P4. Encrypted small requests cost more than they should**: from
   Linux, creating 1,000 files takes 1.7 to 2.3 s encrypted against 0.5
   signed, with the same request count. Unexplained.
-* **P5. Linux reads cost about 8 ms a request:** buffered reads run
-  at about 98 MiB/s with 1 MiB `read`s and 255 with 4 MiB, whatever the
-  read-ahead (`read_ahead_kb` 8,192 or 65,536; `rasize`), a fixed cost
-  of about 8 ms per request plus 1.8 ms per MiB; 8 direct reads in
-  flight reach 460. `TCP_NODELAY` on the server's sockets changed
-  nothing. Cause unknown: perhaps the kernel client waiting on each
-  `read`; untested against another server (`zsmbd bench run` against
-  Samba from the same container would tell).
+* **P5. Linux reads one request at a time, since zsmbd grants no
+  leases:** buffered reads run at about 98 MiB/s with 1 MiB `read`s and
+  255 with 4 MiB, whatever the read-ahead (`read_ahead_kb` 8,192 or
+  65,536; `rasize`); 8 direct reads in flight reach 460. Without a
+  lease, `cache=strict` (the default) bypasses the page cache, so each
+  `read` is one request the client waits out. Measured 2026-12-24 at
+  `3d1087a`, server and client in Alpine containers on the M2 (4 CPUs,
+  1 GB each), 1 GiB with `dd bs=1M`, all signed:
+
+  | Server | MiB/s |
+  |---|---|
+  | Samba 4, leases on | 261–274 |
+  | Samba 4, `smb2 leases = no`, `oplocks = no` | 98 |
+  | zsmbd | 99–119 |
+  | zsmbd, `cache=loose` mount | 367 |
+  | zsmbd, no write watchdog (`max_unwatched_write` 1 GiB) | 100–117 |
+  | zsmbd, ReleaseFast (no SafeAllocator fill) | 105–116 |
+  | zsmbd, both | 105–111 |
+
+  The client held 1,100 to 3,000 credits with nothing waiting, so
+  credits aren't the limit. `perf` puts 63% of zsmbd's CPU time in
+  AES-CMAC and 9% in SafeAllocator's fill, but zsmbd is mostly idle;
+  CMAC alone runs at 850 to 960 MiB/s there. `TCP_NODELAY` and the
+  per-request costs above changed nothing. Fix: [read leases](#read-leases).
+* **P5 over a real network:** 2026-12-24, at 0.5.0's bench, between two
+  x86_64 Linux hosts (Fedora and Alpine) over 2.5GbE, `zsmbd bench run`
+  from Linux: zsmbd's `read-seq` 81 to 94 MiB/s signed and 152 unsigned,
+  against 276 from a ZFS NAS's Samba, unsigned (signed not measured).
+  Signing costs about 5.8 ms per MiB of reads there, far more than this
+  Mac's CMAC rate; the hosts' CMAC rate is unmeasured
+  (`var/out/cmac.zig` measures it). With requests in flight, as leases
+  allow, signing would overlap the network instead of adding to it.
 * **P6. Linux opens and reads small files at about 22 a second:**
   `zsmbd bench run` from Alpine (2026-12-24, at 0.5.0), signed and
   encrypted alike: `read-small` 23.2 and 20.9 files/s, about 45 ms to
   open, read 4 KiB, and close each file it had just written, against
-  930 creates a second. Cause unknown; perhaps a lease or deferred
-  close the client waits out; untested against another server.
+  930 creates a second. Seen only with zsmbd on macOS: zsmbd on the
+  Linux hosts above reads 800 to 1,360 small files a second. Cause
+  unknown.
 * **Not measured:** Finder listings, a Linux server, and whether macOS's
   `cp -c` reaches the server as a copy-chunk (its time suggests not).
+
+### Read leases
+
+Grant read-caching leases, so Linux's client caches and reads ahead
+([P5](#performance-baseline)); docs/reference.md's "Not supported"
+loses leases, keeping oplocks, handle and write caching, and directory
+leases. Prior art: Samba, which grants leases by default
+and, with `kernel oplocks = no` (its Linux default), doesn't learn of
+local changes either.
+
+* **Negotiate:** advertise `SMB2_GLOBAL_CAP_LEASING` (MS-SMB2 2.2.4),
+  not `DIRECTORY_LEASING`.
+* **Grant:** on a CREATE of a file with OplockLevel `LEASE` and an
+  `RqLs` context, V1 or V2 (MS-SMB2 3.3.5.9.8, 3.3.5.9.11), grant
+  `READ_CACHING` alone when the client asked for it, answering with the
+  same context version (V2's epoch and parent key echoed as the spec
+  says); otherwise grant none. Never to directories or pipes.
+* **Table:** a lease lives on its `Node` (server.zig), keyed by the
+  connection and lease key, listing the opens that share it; it ends
+  with its last open. Scoped to the connection rather than ClientGuid,
+  since zsmbd has no multichannel or durable handles, so a connection's
+  opens end with it; a client's second connection costs only an extra
+  break.
+* **Breaks:** before any open other than the lease's own (another
+  connection, or another lease key) does what MS-FSA 2.1.4.12 says
+  breaks `READ_CACHING` (a WRITE, a LOCK, setting end-of-file or
+  allocation, `FSCTL_SET_ZERO_DATA`, a copy-chunk into the file, or a
+  CREATE that supersedes or overwrites it), the server drops the lease
+  and sends a Lease Break Notification (MS-SMB2 2.2.23.2) to its
+  connection: MessageId all ones, SessionId and TreeId 0, Flags 0,
+  unsigned, NewLeaseState none. Rename and delete break only handle
+  caching, which zsmbd doesn't grant.
+* **No acknowledgment:** breaking from `READ_CACHING` alone needs none
+  (MS-SMB2 3.3.4.7), so the request that caused it goes on at once:
+  no waiting, timeouts, or break-pending state.
+* **Sending:** through the holder connection's outbox, as CHANGE_NOTIFY
+  completions are (`sendAsync`, `drainOutbox` in conn.zig).
+* **Limit:** changes made on the server's disk, not through zsmbd, break
+  no lease, so a client may read stale data until it closes the file;
+  Linux has `F_SETLEASE`, macOS nothing like it.
+* **Tests:** unit tests of grant and each break trigger in files.zig;
+  zsmbt cases for a break between two connections; the Linux read rate
+  from containers before and after; interop with macOS and Windows
+  (which ask for RWH and so would get R).
+* **Unresolved:** whether a notification on an encrypted connection is
+  sealed, given its SessionId of 0 (MS-SMB2 3.3.4.1.4 decides); whether
+  macOS and Windows clients behave well with R alone (they're expected
+  to); the size of the change, guessed at a few
+  hundred lines.
 
 ### Hard-link override
 
