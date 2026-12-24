@@ -6,6 +6,7 @@ All notable changes to zsmbd are documented here. The format follows [Keep a Cha
 
 ### Added
 - README examples for running `serve` under OpenRC (Alpine) and launchd (macOS) beside systemd's, and a note that macOS asks before zsmbd may serve a privacy-protected folder (Documents, say).
+- A README section on what performance to expect, from macOS and Linux clients, and what hasn't been measured.
 
 ### Changed
 - **Breaking:** one config file holds settings, users, and shares, a record per line (`set KEY VALUE`, `user NAME [NT_HASH]`, `share NAME PATH [OPTION...]`), replacing 0.4's INI config file and its users file; see [Converting from 0.4](#converting-from-04). `--users` is gone, `serve --config -` reads the records from stdin in place of `--users -`, and `zsmbd hash LOGIN` prints a `user` line. The file is written mode 0600, since it holds NT hashes, and zsmbd warns when group or others have any access to it; setting values are checked as it loads, as `set` checks them.

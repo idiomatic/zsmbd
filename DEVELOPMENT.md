@@ -258,6 +258,16 @@ Linux client, seconds unless marked:
 | `git status` in the tree, warm | 0.76 | 0.80 |
 | `find` of the tree | 0.46 | 0.47 |
 
+Linux client, buffered `dd` of 1 GiB (as on macOS, reads after a
+remount), with 0.5.0 (2026-12-24), three runs each; both modes
+negotiate AES-128-GCM, and signing is AES-CMAC:
+
+| Work | Signed (MiB/s) | Encrypted (MiB/s) |
+|---|---|---|
+| Write, `bs=1M conv=fsync` | 401–455 | 257–264 |
+| Read, `bs=1M` | 93–97 | 101–102 |
+| Read, `bs=4M` | 254–257 | |
+
 Linux client, `stat` without an attribute cache, one process per
 connection (`nosharesock`):
 
@@ -331,6 +341,13 @@ Findings:
 * **P4. Encrypted small requests cost more than they should**: from
   Linux, creating 1,000 files takes 1.7 to 2.3 s encrypted against 0.5
   signed, with the same request count. Unexplained.
+* **P5. Linux reads cost about 8 ms a request:** buffered reads run
+  at about 98 MiB/s with 1 MiB `read`s and 255 with 4 MiB, whatever the
+  read-ahead (`read_ahead_kb` 8,192 or 65,536; `rasize`), a fixed cost
+  of about 8 ms per request plus 1.8 ms per MiB; 8 direct reads in
+  flight reach 460. `TCP_NODELAY` on the server's sockets changed
+  nothing. Cause unknown: perhaps the kernel client waiting on each
+  `read`; untested against another server.
 * **Not measured:** Finder listings, a Linux server, and whether macOS's
   `cp -c` reaches the server as a copy-chunk (its time suggests not).
 

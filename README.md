@@ -481,6 +481,34 @@ Ctrl-C or SIGTERM stops `serve`: it disconnects its clients (closing
 their files, so files deleted while open go) and exits 0. A second
 signal ends it at once. `zsmbd web` stops the same way.
 
+## What to expect
+
+These are from zsmbd on one Apple M2 Mac (macOS 27.2), its clients in
+VMs on the same Mac, so no physical network was in the way; over
+gigabit Ethernet, the link's 110 MB/s or so is the ceiling. zsmbd
+hasn't yet been measured across a real network.
+
+| Work | macOS client, signed | macOS client, encrypted | Linux client, signed | Linux client, encrypted |
+|---|---|---|---|---|
+| Write a 1 GiB file (MiB/s) | 233–268 | 281 | 401–455 | 257–264 |
+| Read a 1 GiB file (MiB/s) | 277–314 | 379 | 93–97 | 101–102 |
+| Create 1,000 small files (s) | 58.8 | 58.0 | 0.5 | 1.7 |
+| `find` of a source tree (s) | 19.9 | 19.4 | 0.5 | 0.5 |
+| `rsync -a` of it, unchanged (s) | 1.6 | 1.4 | 2.4 | 2.2 |
+
+- **Reads from Linux:** with `dd bs=1M`; reading 4 MiB at a time
+  reaches about 255 MiB/s.
+- **Small files from a Mac:** macOS takes about 50 ms to create each
+  file, whatever the server (Apple's own included); `rsync` takes about
+  6 ms a file.
+- **Trees:** 2,421 files from macOS, 5,018 from Linux.
+- **Hardware AES:** these need a build that has it; a `-compat`
+  archive signs and encrypts many times slower
+  ([Which archive](#which-archive)).
+
+The measurements, and how they were made, are in
+[DEVELOPMENT.md](DEVELOPMENT.md#performance-baseline).
+
 ## Limits worth knowing
 
 zsmbd's memory and descriptors stay bounded whatever clients send.
