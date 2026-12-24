@@ -56,8 +56,9 @@ pub fn main(init: std.process.Init) !void {
     // `--help` after a command (no name may start with `-`): its synopsis.
     for (args[i + 1 ..]) |a| if (std.mem.eql(u8, a, "--help")) return cli.printUsage(out, cmd);
     checkStore(cmd, config);
-    // `hash` makes config-file lines for another machine, so it opens no store.
-    const no_store = cmd == .hash;
+    // `hash` makes config-file lines for another machine, and `bench`
+    // times a client, so they open no store.
+    const no_store = cmd == .hash or cmd == .bench;
     // The control socket sits beside the config file (see control.zig); a
     // path too long for a socket just turns it off.
     const control_path: ?[]const u8 = if (no_store) null else control.pathFor(init.arena.allocator(), .{
@@ -113,7 +114,7 @@ fn checkStore(cmd: cli.Command, config: Config) void {
             .stdin => std.log.info("--config -: settings, users, and shares are from stdin, in memory, so nothing can change them until serve exits", .{}),
             .file => {},
         },
-        .hash, .help => {},
+        .hash, .bench, .help => {},
     }
 }
 
@@ -176,5 +177,6 @@ test {
     _ = @import("control/control.zig");
     _ = @import("store/store.zig");
     _ = @import("store/names.zig");
+    _ = @import("bench/root.zig");
     // libsmbd's own tests run in its test binary (smbd.zig).
 }

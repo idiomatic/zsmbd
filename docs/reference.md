@@ -42,6 +42,13 @@ usage: zsmbd [--config FILE|-] [--socket PATH] COMMAND
   hash [LOGIN]
       hash an SMB password; with LOGIN, print
       a config-file user line
+  bench seed DIR [--mib N]
+      on the server: write DIR/zsmbd-bench.bin,
+      making DIR if missing
+      (N MiB, default 1024) for bench run to read
+  bench run ROOT [--mib N] [--block KiB] [--files N]
+      on a client: time the share mounted at ROOT
+      (defaults: 1024 MiB, 1024 KiB, 1000 files)
   help
 
 Commands read as config-file lines, which hold
@@ -160,7 +167,7 @@ a link when it starts.
 
 ## CLI
 * **Commands as records:** `zsmbd KIND NAME [FIELD...]` reads as the config file's line of that kind, same words, same order, so a line of the file runs as a command (but for a hash, never in argv); its `"…"` quoting isn't a shell's, so a field holding `$`, `` ` ``, or `\` needs the shell's own quoting when pasted. Synopses are in [Usage](#usage).
-* **Commands:** `--version`, `--help` (the full usage, as `help` prints; after a command, that command's synopsis, exit 0), `serve`, `set [KEY [VALUE]]`, `user [NAME [passwd|nopasswd|del]]`, `share [NAME [PATH] [OPTION...]]` and `share NAME del`, `web`, `hash [LOGIN]`, `help`.
+* **Commands:** `--version`, `--help` (the full usage, as `help` prints; after a command, that command's synopsis, exit 0), `serve`, `set [KEY [VALUE]]`, `user [NAME [passwd|nopasswd|del]]`, `share [NAME [PATH] [OPTION...]]` and `share NAME del`, `web`, `hash [LOGIN]`, `bench seed DIR` and `bench run ROOT`, `help`.
 * **set:** no KEY lists the four settings as `set` lines, values in effect (defaults included, the default server name as clients see it); KEY alone shows one; KEY VALUE sets it. An unknown KEY is a usage error; a bad VALUE fails, naming the key.
 * **user:** no NAME lists users as `user NAME passwd` or `user NAME nopasswd` (whether it has a password; never a hash); NAME alone shows it, or adds it without a password; `passwd` (prompted; at most 1,023 bytes) and `nopasswd` set or clear the password, adding a missing user in the same write; `del` deletes. Adding prints `zsmbd: added user NAME` on stderr, so a mistyped name shows.
 * **share:** no NAME lists shares as `share` lines, ephemeral ones commented out after a note; NAME alone shows it, an ephemeral one from `serve`'s list (changing or deleting one fails, as only a restart can).
@@ -168,7 +175,28 @@ a link when it starts.
 * **Storage flag:** `--config FILE`, required by `user`, `share`, `set`, and `web`; `--config -` works only with `serve`. Other flags: listen addresses, `--socket`, `serve --share`, and `serve --run-as`; each new flag needs a reason.
 * **Secrets:** never in argv. SMB passwords enter only through the CLI (one line of stdin, unechoed at a terminal) or the console, and are hashed; NT hashes enter only through the config file and `--config -`.
 * **Exit codes:** usage errors (no command, an unknown command, option, field, or setting, a missing value, an extra argument, a malformed `--share`, a listen host that isn't an IP address) say what was wrong, print that command's synopsis (or the whole usage), and exit 2; other failures (a missing directory, a name or value the rules refuse) exit 1.
-* **Behavior:** unknown commands and `hash` open no store; without a running `serve` the CLI says nothing about it; `zsmbd user` and `zsmbd share` list a running `serve`'s users and shares when it reads this store (`list sources`), else the store's, with a warning when one answers for another; `hash LOGIN` prints a `user` line.
+* **Behavior:** unknown commands, `hash`, and `bench` open no store; without a running `serve` the CLI says nothing about it; `zsmbd user` and `zsmbd share` list a running `serve`'s users and shares when it reads this store (`list sources`), else the store's, with a warning when one answers for another; `hash LOGIN` prints a `user` line.
+
+## bench
+* **Purpose:** times an SMB client, through the OS's file APIs, against a share it has mounted, from any server, so a user can measure their own network and compare servers.[^user-bench]
+* **seed DIR [--mib N]:** on the server host, makes DIR (and its parents) if missing and writes `DIR/zsmbd-bench.bin`, N MiB (default 1,024) of bytes from a fixed seed, replacing it; DIR is the share's directory. The read then crosses the network instead of coming from the client's cache, which a file the client just wrote would.[^user-bench]
+* **Server facts:** `seed` also writes `DIR/zsmbd-bench.txt`, `NAME VALUE` lines about its host: `build` (program, version, target, optimize mode, and hardware or software AES), `os` (uname's system, release, and machine), `cpu` (model where the OS gives one, and threads), `fs` (DIR's file system type and free GiB), and `seeded-at` (UTC). A DIR in memory (tmpfs, ramfs) gets a warning, since `write-seq` wouldn't reach a disk.[^user-bench-info]
+* **run ROOT [--mib N] [--block KiB] [--files N]:** on a client, works in `ROOT/zsmbd-bench`, removing one an interrupted run left, and removes it after; defaults 1,024 MiB, 1,024 KiB, and 1,000 files.[^user-bench]
+* **Bounds:** `--mib` 1 to 65,536; `--block` 4 to 16,384 KiB; `--files` 1 to 100,000; each flag at most once, and `seed` takes only `--mib`; anything else is a usage error (exit 2). A failed step prints `zsmbd: bench: STEP: WHY` and exits 1.[^memory]
+* **Facts:** `run` first prints the share's `zsmbd-bench.txt` as `server-NAME VALUE` lines (a note on stderr if it's missing), then its own host's as `client-build`, `client-os`, `client-cpu`, and `client-mount` (on Linux, the mount's type and its `vers`, `seal`, `sign`, `cache`, `actimeo`, `rsize`, `wsize`, and `rasize` options, from `/proc/self/mountinfo`; on macOS, its type), and on Linux `client-session` (`SMB DIALECT, signed`, `unsigned`, or `encrypted (CIPHER)`, from `/proc/fs/cifs/DebugData`). No host, user, or path names, since results are shared.[^user-bench-info]
+* **Untrusted facts:** whoever serves the share writes `zsmbd-bench.txt`, so `run` reads at most 4,096 bytes and 32 lines of it, keeps only `NAME VALUE` lines whose NAME is at most 32 lowercase letters, digits, and `-`, and escapes anything in VALUE but printable ASCII (`\xNN`, `\\`).[^memory]
+* **Measurements:** one `NAME VALUE UNIT` line each, one decimal, in this order:[^memory]
+  * `write-seq` (MiB/s): N MiB written in `--block` writes, then synced.
+  * `read-seq` (MiB/s): `zsmbd-bench.bin` read in `--block` reads; without it, a note on stderr instead.
+  * `create-small`, `stat-small`, `read-small`, `delete-small` (files/s): `--files` files of 4 KiB.
+  * `list-small` (entries/s): listing their directory.
+  * `stat-latency-p50`, `stat-latency-p99` (us): 1,000 stats of one file.
+* **Repeating:** run `seed` again (or remount) before each repeat, so the client's cache, which keeps `zsmbd-bench.bin` until the file changes, doesn't answer `read-seq`.[^memory]
+* **Prior art:** the measurements follow the 2026-12-07 baseline's ([DEVELOPMENT.md](../DEVELOPMENT.md#performance-baseline)); reads aren't direct I/O, which allows one request in flight and so measured round trips there.[^memory]
+* **Limit:** only Linux says what the client negotiated, and not its signing algorithm (`DebugData` doesn't); zsmbd runs no other program, so on macOS and Windows ask the OS (`smbutil statshares -a`, `Get-SmbConnection`).[^memory]
+* **Limit:** the `server-` lines describe the host as `seed` found it, whatever then serves the share, Samba included; on Windows, zsmbw's `client-` lines give only its build, OS, and threads.[^memory]
+* **Limit:** the client's attribute cache answers what it can, so the stat lines may measure it rather than the server (on Linux, mount with `actimeo=0` to reach the server).[^memory]
+* **Limit:** zsmbd doesn't run on Windows; there, `zsmbw bench run` runs the same code ([test/clients/](../test/clients/README.md)).[^memory]
 
 ## serve
 * **Defaults:** SMB `0.0.0.0:445` for root, else `:4450`.
@@ -217,3 +245,7 @@ a link when it starts.
 * **Removed since 0.4.0:** the INI config file and the users file (`--users`), `get`, 0.4's subcommands (`share add`, `user list`, and the rest), the hints for 0.3's and 0.4's syntax, and the name rules kept for 0.4's files (`global` reserved; `:`, a leading `#` or `;`, and edge spaces refused); see [CHANGELOG.md](../CHANGELOG.md).
 * **Removed in 0.4.0:** SQLite and `--db`, web passwords and the first-run `admin` user, secrets in argv, relaxing-change kicks in zsmbd, the password strength meter, the console's WebAssembly hasher, and `serve --web`.
 * **Unresolved:** none.
+
+[^user-bench]: The user's request, 2026-12-24: a portable benchmark in the next release, its server step named (`seed`) rather than a flag.
+[^user-bench-info]: The user's request, 2026-12-24: `seed` writes the server's facts, and `run` relays them, then gives its own.
+[^memory]: Suggested by an agent, with no source.

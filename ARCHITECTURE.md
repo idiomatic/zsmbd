@@ -96,6 +96,10 @@ src/
   serve.zig          libsmbd's host; control hooks
   shutdown.zig       signals via a pipe
   runas.zig          serve --run-as
+  bench/
+    root.zig         bench: seed, run, relay
+    host.zig         a host's facts
+    linux.zig        /proc's cpuinfo, mountinfo, DebugData
   smbd.zig           libsmbd's root (public API)
   smbd_c.zig         libsmbd's C interface
   shared/
@@ -162,13 +166,14 @@ docs/
 
 Dependencies point one way; top-level files count as `cli` or `smbd`.
 
-* **Layering:** components ([src/](src/) folders) depend one way: main → cli → web, control, policy, smbd; web → control, policy; policy → store → shared; control → store; smbd (`smb/`) → shared only. Arrows are transitive; [serve.zig](src/serve.zig), [runas.zig](src/runas.zig), and [shutdown.zig](src/shutdown.zig) sit with cli, [smbd.zig](src/smbd.zig) and [smbd_c.zig](src/smbd_c.zig) with smbd.
+* **Layering:** components ([src/](src/) folders) depend one way: main → cli → web, control, policy, smbd, bench; web → control, policy; policy → store → shared; control → store; smbd (`smb/`) → shared only; bench → nothing. Arrows are transitive; [serve.zig](src/serve.zig), [runas.zig](src/runas.zig), and [shutdown.zig](src/shutdown.zig) sit with cli, [smbd.zig](src/smbd.zig) and [smbd_c.zig](src/smbd_c.zig) with smbd; [bench/](src/bench/root.zig) is a component of its own.
 
 ```
 main ──► cli ──┬──► web ──┬──► control ──► store
                │          └──► policy ──► store
                ├──► control
                ├──► policy
+               ├──► bench
                └──► smbd (smb/) ──► shared
 store ──► shared
 ```
@@ -193,6 +198,9 @@ store ──► shared
   [accept.zig](src/shared/accept.zig), and
   [fuzz.zig](src/shared/fuzz.zig). It reaches SMB only through its `Hooks`
   (section 8).
+- **`bench/`:** [root.zig](src/bench/root.zig) and its files use std (and libc's `statfs` and `sysctlbyname` on macOS) only, since
+  zsmbw ([test/clients/](test/clients/README.md)) builds it as its
+  own module, for Windows.
 - **`web/`:** uses `control/`, `policy/`'s validation and settings, and
   the store; never the SMB side.
 - **`smb/`:** libsmbd (the `smbd` module of [build.zig](build.zig)), the
@@ -1366,7 +1374,7 @@ Build targets: macOS and Linux on x86_64 and aarch64.
   * **Values:** [README.md](README.md)'s settings and limits tables (and its deadlines) and the reference's stated limits (each a section, term, and constant, any bullet with that term) match the constants declared in the source, read as text so a renamed constant fails too.
   * **Example:** [examples/zsmbd.conf](examples/zsmbd.conf) loads with zsmbd's own parser (a host build of `src/main.zig`, through its `docs_check`), its hashes those of the passwords its comment names.
   * **Files:** section 3's tree names every file under [src/](src/), and nothing else there; [SECURITY.md](SECURITY.md) names every `fuzz:` test, and no others.
-  * **Markdown:** every document's code blocks fit 60 columns, and its relative links (anchors and `:LINE` dropped) lead to files.
+  * **Markdown:** every document's code blocks fit 60 columns, but for one right after a `<!-- wide -->` line, and its relative links (anchors and `:LINE` dropped) lead to files.
 * **Untrusted input:** mapped, with secrets, in [SECURITY.md](SECURITY.md); each new parser of it gets a fuzz target ([src/shared/fuzz.zig](src/shared/fuzz.zig)) and a row there. A fuzz target lives in one test binary: a `shared/` one in a file only [smbd.zig](src/smbd.zig) imports (like [shared/wire_fuzz.zig](src/shared/wire_fuzz.zig)); zsmbd's tests don't reach `serve`.
 * **zsmbt:** `zig build torture` makes the protocol test client ([test/torture/](test/torture/README.md)); it imports only [smb/proto.zig](src/smb/proto.zig) and [shared/crypto.zig](src/shared/crypto.zig) (and through it [shared/wire.zig](src/shared/wire.zig)); its self-tests run in `zig build test`. `zsmbt --server zig-out/bin/zsmbd` tests a `zsmbd` of its own; `--target` requires `--profile` (zsmbd, samba, windows).
 * **zsmbw:** `zig build clients` makes the client workload ([test/clients/](test/clients/README.md), which gives its commands and limits) for aarch64 and x86_64 macOS and Windows guests (`zig-out/clients/TARGET/`, ReleaseSafe; libc only on macOS) and the host (`zig-out/bin/zsmbw`); it imports only `std`, and its unit tests run in `zig build test`. No shell or PowerShell scripts run in a guest.

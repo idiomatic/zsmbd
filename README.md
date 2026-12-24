@@ -509,6 +509,75 @@ hasn't yet been measured across a real network.
 The measurements, and how they were made, are in
 [DEVELOPMENT.md](DEVELOPMENT.md#performance-baseline).
 
+### Measure your own network
+
+This serves an empty `/var/tmp/bench` to user `bench`, password `bench`;
+anyone on the network can sign in meanwhile.
+
+**1. Seed and serve**, as yourself:
+
+<!-- wide -->
+```bash
+zsmbd bench seed /var/tmp/bench
+echo bench | zsmbd hash bench | zsmbd --config - serve --smb 4450 --share "bench /var/tmp/bench"
+```
+
+Windows reaches only port 445: drop `--smb 4450`, and run
+`sudo zsmbd ... --run-as "$USER"`.
+
+**2. Install zsmbd on the client, mount, and run:**
+
+| Client | Mount |
+|---|---|
+| macOS | `mkdir -p /var/tmp/bench && mount_smbfs //bench:bench@HOST:4450/bench /var/tmp/bench` |
+| Linux | `mkdir -p /var/tmp/bench && sudo mount -t cifs //HOST/bench /var/tmp/bench -o username=bench,password=bench,port=4450,uid=$(id -u),gid=$(id -g),vers=3.1.1` |
+| Windows | `net use Z: \\HOST\bench bench /user:bench` |
+
+```bash
+zsmbd bench run /var/tmp/bench
+```
+
+<!-- wide -->
+```
+server-build zsmbd 0.5.0 aarch64-macos-none safe, hardware AES
+server-os Darwin 27.3.0 arm64
+server-cpu Apple M2, 8 threads
+server-fs apfs, 74.4 GiB free
+server-seeded-at 2026-12-24T11:59:39Z
+client-build zsmbd 0.5.0 aarch64-linux-musl safe, hardware AES
+client-os Linux 6.18.56 aarch64
+client-cpu 5 threads
+client-mount cifs vers=3.1.1 cache=strict actimeo=1 rsize=4194304 wsize=4194304
+client-session SMB 3.1.1, signed
+write-seq 407.8 MiB/s
+read-seq 100.4 MiB/s
+create-small 1229.0 files/s
+stat-small 1348390.4 files/s
+list-small 235636.0 entries/s
+read-small 22.5 files/s
+delete-small 571.9 files/s
+stat-latency-p50 0.4 us
+stat-latency-p99 0.5 us
+```
+
+On Windows, run `zsmbw bench run Z:\`
+([test/clients](test/clients/README.md#zsmbw-bench)). Reseed before
+repeating; clients cache.
+
+**3. Clean up:** unmount, stop the server, and remove the share:
+
+| Client | Unmount |
+|---|---|
+| macOS | `umount /var/tmp/bench && rmdir /var/tmp/bench` |
+| Linux | `sudo umount /var/tmp/bench && rmdir /var/tmp/bench` |
+| Windows | `net use Z: /delete` |
+
+```bash
+rm -r /var/tmp/bench
+```
+
+Options, output, and limits: [reference](docs/reference.md#bench).
+
 ## Limits worth knowing
 
 zsmbd's memory and descriptors stay bounded whatever clients send.

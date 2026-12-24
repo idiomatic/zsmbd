@@ -347,7 +347,14 @@ Findings:
   of about 8 ms per request plus 1.8 ms per MiB; 8 direct reads in
   flight reach 460. `TCP_NODELAY` on the server's sockets changed
   nothing. Cause unknown: perhaps the kernel client waiting on each
-  `read`; untested against another server.
+  `read`; untested against another server (`zsmbd bench run` against
+  Samba from the same container would tell).
+* **P6. Linux opens and reads small files at about 22 a second:**
+  `zsmbd bench run` from Alpine (2026-12-24, at 0.5.0), signed and
+  encrypted alike: `read-small` 23.2 and 20.9 files/s, about 45 ms to
+  open, read 4 KiB, and close each file it had just written, against
+  930 creates a second. Cause unknown; perhaps a lease or deferred
+  close the client waits out; untested against another server.
 * **Not measured:** Finder listings, a Linux server, and whether macOS's
   `cp -c` reaches the server as a copy-chunk (its time suggests not).
 

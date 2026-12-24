@@ -12,22 +12,23 @@
 const std = @import("std");
 const Io = std.Io;
 
-const Component = enum { main, cli, web, control, policy, store, smbd, shared };
+const Component = enum { main, cli, web, control, policy, store, smbd, shared, bench };
 
-/// The arrows, made transitive: main → cli → web, control, policy, smbd;
-/// web → control, policy; policy → store → shared; control → store; smbd
-/// (smb/) → shared only.
+/// The arrows, made transitive: main → cli → web, control, policy, smbd,
+/// bench; web → control, policy; policy → store → shared; control →
+/// store; smbd (smb/) → shared only; bench → nothing (zsmbw builds it
+/// alone).
 fn allowed(from: Component, to: Component) bool {
     if (from == to) return true;
     const reach: []const Component = switch (from) {
-        .main => &.{ .cli, .web, .control, .policy, .store, .smbd, .shared },
-        .cli => &.{ .web, .control, .policy, .store, .smbd, .shared },
+        .main => &.{ .cli, .web, .control, .policy, .store, .smbd, .shared, .bench },
+        .cli => &.{ .web, .control, .policy, .store, .smbd, .shared, .bench },
         .web => &.{ .control, .policy, .store, .shared },
         .policy => &.{ .store, .shared },
         .control => &.{ .store, .shared },
         .store => &.{.shared},
         .smbd => &.{.shared},
-        .shared => &.{},
+        .shared, .bench => &.{},
     };
     return std.mem.indexOfScalar(Component, reach, to) != null;
 }
@@ -128,6 +129,8 @@ test "backward and outside imports are caught" {
     try std.testing.expect(try check(gpa, "smb/auth/ntlm.zig", "const a = @import(\"../../store/store.zig\");\n") != null);
     try std.testing.expect(try check(gpa, "smb/auth/ntlm.zig", "const a = @import(\"../../shared/wire.zig\");\n") == null);
     try std.testing.expect(try check(gpa, "web/server.zig", "const a = @import(\"../smb/server.zig\");\n") != null);
+    try std.testing.expect(try check(gpa, "bench/root.zig", "const a = @import(\"../shared/wire.zig\");\n") != null);
+    try std.testing.expect(try check(gpa, "cli.zig", "const a = @import(\"bench/root.zig\");\n") == null);
     try std.testing.expect(try check(gpa, "control/control.zig", "const a = @import(\"../policy/auth.zig\");\n") != null);
     try std.testing.expect(try check(gpa, "serve.zig", "const a = @import(\"smbd.zig\");\n") == null);
     try std.testing.expect(try check(gpa, "smbd.zig", "const a = @import(\"cli.zig\");\n") != null);
@@ -572,27 +575,48 @@ fn linkTarget(buf: []u8, dir: []const u8, target: []const u8) ?[]const u8 {
     return std.fmt.bufPrint(buf, "{s}/{s}", .{ dir, t }) catch null;
 }
 
+/// What each Markdown line is, fed in order: fences, prose, and code
+/// lines, which are held to 60 columns but in a block right after a
+/// `<!-- wide -->` line.
+const Fences = struct {
+    in_block: bool = false,
+    wide: bool = false,
+
+    const Kind = enum { fence, prose, code, wide_code };
+
+    fn kind(f: *Fences, prev: []const u8, line: []const u8) Kind {
+        if (std.mem.startsWith(u8, std.mem.trimStart(u8, line, " "), "```")) {
+            f.in_block = !f.in_block;
+            if (f.in_block) f.wide = std.mem.eql(u8, std.mem.trim(u8, prev, " "), "<!-- wide -->");
+            return .fence;
+        }
+        if (!f.in_block) return .prose;
+        return if (f.wide) .wide_code else .code;
+    }
+};
+
 /// Problems in Markdown document `rel` (`text`): code-block lines over
-/// 60 columns, and relative links to missing files.
+/// 60 columns (see `Fences`), and relative links to missing files.
 fn checkMarkdown(io: Io, rel: []const u8, text: []const u8) usize {
     const dir = std.fs.path.dirname(rel) orelse "";
     var bad: usize = 0;
-    var in_block = false;
+    var fences: Fences = .{};
+    var prev: []const u8 = "";
     var it = std.mem.splitScalar(u8, text, '\n');
     var n: usize = 0;
-    while (it.next()) |line| {
+    while (it.next()) |line| : (prev = line) {
         n += 1;
-        if (std.mem.startsWith(u8, std.mem.trimStart(u8, line, " "), "```")) {
-            in_block = !in_block;
-            continue;
-        }
-        if (in_block) {
-            const cols = std.unicode.utf8CountCodepoints(line) catch line.len;
-            if (cols > 60) {
-                std.debug.print("layering: {s}:{d}: a code block's line is {d} columns, over 60\n", .{ rel, n, cols });
-                bad += 1;
-            }
-            continue;
+        switch (fences.kind(prev, line)) {
+            .fence, .wide_code => continue,
+            .prose => {},
+            .code => {
+                const cols = std.unicode.utf8CountCodepoints(line) catch line.len;
+                if (cols > 60) {
+                    std.debug.print("layering: {s}:{d}: a code block's line is {d} columns, over 60\n", .{ rel, n, cols });
+                    bad += 1;
+                }
+                continue;
+            },
         }
         var lb: [4096]u8 = undefined;
         const plain = withoutCode(&lb, line);
@@ -610,6 +634,28 @@ fn checkMarkdown(io: Io, rel: []const u8, text: []const u8) usize {
         }
     }
     return bad;
+}
+
+test "only a block right after a wide mark may pass 60 columns" {
+    var f: Fences = .{};
+    const lines = [_]struct { []const u8, Fences.Kind }{
+        .{ "x", .prose },
+        .{ "```", .fence },
+        .{ "a", .code },
+        .{ "```", .fence },
+        .{ "<!-- wide -->", .prose },
+        .{ "```bash", .fence },
+        .{ "a", .wide_code },
+        .{ "```", .fence },
+        .{ "```", .fence },
+        .{ "a", .code },
+        .{ "```", .fence },
+    };
+    var prev: []const u8 = "";
+    for (lines) |l| {
+        try std.testing.expectEqual(l[1], f.kind(prev, l[0]));
+        prev = l[0];
+    }
 }
 
 test "Markdown code blocks fit 60 columns, and relative links lead to files" {

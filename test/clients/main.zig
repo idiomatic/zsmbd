@@ -16,6 +16,7 @@ const client = @import("client.zig");
 const Report = @import("report.zig").Report;
 const macos = @import("macos.zig");
 const windows = @import("windows.zig");
+const bench = @import("bench");
 
 const version = @import("build_options").version;
 
@@ -24,6 +25,7 @@ const usage =
     \\                         [--port N] < password
     \\       zsmbw run RW_ROOT RO_ROOT
     \\       zsmbw seed RW_DIR RO_DIR
+    \\       zsmbw bench run ROOT [OPTION...]
     \\       zsmbw --help | --version
     \\
     \\  client  (macOS and Windows) mount HOST's shares pub and ro, check
@@ -34,6 +36,8 @@ const usage =
     \\  seed    make the fixture, on the server host, in two empty or
     \\          missing directories: the read-write share's and the
     \\          read-only one's
+    \\  bench   zsmbd bench run, for Windows, which zsmbd doesn't run on
+    \\          (see `zsmbd help`)
     \\
     \\Prints PASS, FAIL, or SKIP per step. Exit status: 0 if no step
     \\failed, 1 if any did (or seed failed), 2 for a usage error.
@@ -89,7 +93,7 @@ const all_steps = [_]Step{
     .{ .name = "fcntl-lock", .only = .macos, .run = if (is_macos) macos.fcntlLock else null },
 };
 
-const Command = enum { client, run, seed };
+const Command = enum { client, run, seed, bench };
 
 fn usageExit(msg: ?[]const u8) noreturn {
     if (msg) |m| std.debug.print("zsmbw: {s}\n", .{m});
@@ -125,7 +129,7 @@ pub fn main(init: std.process.Init) !void {
     // Internal, for the flock step; not in the usage.
     if (is_macos and args.len == 3 and std.mem.eql(u8, args[1], "flock-probe")) std.process.exit(macos.flockProbe(init.io, args[2]));
     const command = std.meta.stringToEnum(Command, args[1]) orelse usageExit("unknown command");
-    const code = switch (command) {
+    const code: u8 = switch (command) {
         .seed => blk: {
             if (args.len != 4) usageExit("seed takes two directories");
             break :blk try seed(init.gpa, init.io, args[2], args[3]);
@@ -138,6 +142,18 @@ pub fn main(init: std.process.Init) !void {
             break :blk r.report.status();
         },
         .client => try clientCommand(init, args[2..]),
+        .bench => blk: {
+            const o = bench.Options.parse(args[2..]) catch usageExit("bench takes run ROOT [--mib N] [--block KiB] [--files N]");
+            if (o.mode != .run) usageExit("bench seed is zsmbd's, on the server");
+            var buf: [256]u8 = undefined;
+            var w = Io.File.stdout().writerStreaming(init.io, &buf);
+            var why: bench.Failure = .{};
+            bench.run(init.gpa, init.io, o, "zsmbw " ++ version, &w.interface, &why) catch |e| {
+                std.debug.print("zsmbw: bench: {s}: {s}\n", .{ why.step, bench.describe(e) });
+                break :blk 1;
+            };
+            break :blk 0;
+        },
     };
     if (code != 0) std.process.exit(code);
 }

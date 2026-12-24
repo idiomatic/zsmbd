@@ -131,6 +131,8 @@ pub fn build(b: *std.Build) void {
         .{ .args = &.{ "serve", "--share", "docs /tmp bogus" }, .code = 2, .stderr = "zsmbd: --share: " },
         .{ .args = &.{ "serve", "--share", "docs /nonexistent-zsmbd-test" }, .code = 1, .stderr = "zsmbd: --share: " },
         .{ .args = &.{ "serve", "--share", "a /tmp", "--share", "A /tmp" }, .code = 1, .stderr = "zsmbd: --share: " },
+        .{ .args = &.{ "bench", "run" }, .code = 2, .stderr = "  bench run ROOT" },
+        .{ .args = &.{ "bench", "run", "/nonexistent-zsmbd-test" }, .code = 1, .stderr = "zsmbd: bench: /nonexistent-zsmbd-test: " },
     }) |case| {
         const run = b.addRunArtifact(exe);
         run.addArgs(case.args);
@@ -179,8 +181,9 @@ pub fn build(b: *std.Build) void {
     check_step.dependOn(&lib_static.step);
 }
 
-/// zsmbw for one target: std only (no libc on Windows; macOS's libc for
-/// copyfile, statfs, and xattrs), with zsmbd's version.
+/// zsmbw for one target: std and src/bench.zig only (no libc on
+/// Windows; macOS's libc for copyfile, statfs, and xattrs), with zsmbd's
+/// version.
 fn addZsmbw(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, options: *std.Build.Step.Options) *std.Build.Step.Compile {
     const mod = b.createModule(.{
         .root_source_file = b.path("test/clients/main.zig"),
@@ -189,5 +192,7 @@ fn addZsmbw(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.built
         .link_libc = target.result.os.tag == .macos,
     });
     mod.addOptions("build_options", options);
+    // zsmbd bench's code, which needs std only.
+    mod.addImport("bench", b.createModule(.{ .root_source_file = b.path("src/bench/root.zig") }));
     return b.addExecutable(.{ .name = "zsmbw", .root_module = mod });
 }

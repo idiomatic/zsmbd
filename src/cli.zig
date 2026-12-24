@@ -13,6 +13,7 @@ const shutdown = @import("shutdown.zig");
 const control = @import("control/control.zig");
 const crypto = @import("shared/crypto.zig");
 const textconf = @import("store/textconf.zig");
+const bench = @import("bench/root.zig");
 
 /// `help`'s text, also docs/reference.md's Usage block, which
 /// test/layering/ holds identical to it.
@@ -33,6 +34,7 @@ pub const Command = enum {
     web,
     set,
     hash,
+    bench,
     help,
 
     pub fn parse(s: []const u8) ?Command {
@@ -108,6 +110,7 @@ pub fn run(c: *Cli, cmd: Command) !void {
         .web => webCmd(c),
         .set => setCmd(c),
         .hash => hashCmd(c),
+        .bench => benchCmd(c),
         .help => c.out.writeAll(usage),
     };
 }
@@ -326,6 +329,23 @@ fn hashCmd(c: *Cli) !void {
         return c.out.writeAll(line);
     }
     try c.out.print("{s}\n", .{std.fmt.bytesToHex(nt, .lower)});
+}
+
+/// `bench seed DIR ...` or `bench run ROOT ...`. Uses no store: `c.db`
+/// is unset.
+fn benchCmd(c: *Cli) !void {
+    const program = "zsmbd " ++ @import("build_options").version;
+    const o = try bench.Options.parse(c.args[c.pos..]);
+    c.pos = c.args.len;
+    var why: bench.Failure = .{};
+    (switch (o.mode) {
+        .seed => bench.seed(c.gpa, c.io, o, program, &why),
+        .run => bench.run(c.gpa, c.io, o, program, c.out, &why),
+    }) catch |e| {
+        c.out.flush() catch {};
+        say("zsmbd: bench: {s}: {s}\n", .{ why.step, bench.describe(e) });
+        return error.Reported;
+    };
 }
 
 /// `share [NAME [PATH] [OPTION...]]`, or `share NAME del`.

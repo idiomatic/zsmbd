@@ -6,7 +6,8 @@ SMB client against a running zsmbd through the OS's file APIs, one
 [zsmbt](../torture/README.md) speaks SMB itself and
 [test/interop](../interop/README.md) automates Linux's clients, `zsmbw`
 covers the redirectors of macOS (`mount_smbfs`) and Windows. It is Zig,
-cross-compiled, and imports only `std`: a guest may lack Python or Perl
+cross-compiled, and imports only `std` and zsmbd's
+[src/bench/](../../src/bench/root.zig): a guest may lack Python or Perl
 (the macOS 27.2 image has no `python3`), so nothing else runs there, no
 shell or PowerShell script included (agentic's Guest tools rule).
 `zsmbw client` mounts the shares, checks the connection, runs the
@@ -52,6 +53,14 @@ removing `zsmbw-work`, leaving the share as seeded. A run stopped midway
 leaves `zsmbw-work`, which the next run removes first. The exit status
 is 0 if no step failed, 1 if any did, and 2 for a usage error; `--help`
 and `--version` print to stdout.
+
+## zsmbw bench
+
+`zsmbw bench run ROOT [--mib N] [--block KiB] [--files N]` is
+`zsmbd bench run`, the same code, for Windows guests, where zsmbd
+doesn't run; seed with `zsmbd bench seed` on the server host. Its
+lines and limits are in the
+[reference](../../docs/reference.md#bench).
 
 ## zsmbw client
 
