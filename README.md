@@ -35,8 +35,8 @@ embed ([its guide](src/smb/README.md)).
 - **Runs as one user:** started as root for port 445, it drops to the
   account `--run-as` names; files clients create are that account's.
 - **Not supported:** SMB 1, 2, and 3.0; domains and Kerberos;
-  per-file permissions (Windows ACLs); oplocks and leases;
-  multichannel; DFS; named streams; and durable handles.
+  per-file permissions (Windows ACLs); oplocks, and leases beyond
+  read caching; multichannel; DFS; named streams; and durable handles.
 
 ## Quick start
 
@@ -484,14 +484,13 @@ gigabit Ethernet, the link's 110 MB/s or so is the ceiling.
 | Work | macOS client, signed | macOS client, encrypted | Linux client, signed | Linux client, encrypted |
 |---|---|---|---|---|
 | Write a 1 GiB file (MiB/s) | 233–268 | 281 | 401–455 | 257–264 |
-| Read a 1 GiB file (MiB/s) | 277–314 | 379 | 93–97 | 101–102 |
+| Read a 1 GiB file (MiB/s) | 277–314 | 379 | 426–441 | 260–273 |
 | Create 1,000 small files (s) | 58.8 | 58.0 | 0.5 | 1.7 |
 | `find` of a source tree (s) | 19.9 | 19.4 | 0.5 | 0.5 |
 | `rsync -a` of it, unchanged (s) | 1.6 | 1.4 | 2.4 | 2.2 |
 
-- **Reads from Linux:** with `dd bs=1M`, which Linux sends one request
-  at a time, since zsmbd grants no leases; 4 MiB at a time reaches
-  about 255 MiB/s.
+- **Reads from Linux:** with `dd bs=1M`, measured 2026-12-24; Linux
+  reads ahead only on a file it holds a lease on.
 - **Small files from a Mac:** macOS takes about 50 ms to create each
   file, whatever the server (Apple's own included); `rsync` takes about
   6 ms a file.
@@ -536,22 +535,22 @@ zsmbd bench run /var/tmp/bench
 server-build zsmbd 0.5.0 aarch64-macos-none safe, hardware AES
 server-os Darwin 27.3.0 arm64
 server-cpu Apple M2, 8 threads
-server-fs apfs, 74.4 GiB free
-server-seeded-at 2026-12-24T11:59:39Z
+server-fs apfs, 75.1 GiB free
+server-seeded-at 2026-12-24T21:57:43Z
 client-build zsmbd 0.5.0 aarch64-linux-musl safe, hardware AES
 client-os Linux 6.18.56 aarch64
 client-cpu 5 threads
 client-mount cifs vers=3.1.1 cache=strict actimeo=1 rsize=4194304 wsize=4194304
 client-session SMB 3.1.1, signed
-write-seq 407.8 MiB/s
-read-seq 100.4 MiB/s
-create-small 1229.0 files/s
-stat-small 1348390.4 files/s
-list-small 235636.0 entries/s
-read-small 22.5 files/s
-delete-small 571.9 files/s
-stat-latency-p50 0.4 us
-stat-latency-p99 0.5 us
+write-seq 413.4 MiB/s
+read-seq 420.1 MiB/s
+create-small 2495.5 files/s
+stat-small 2077382.5 files/s
+list-small 307862.1 entries/s
+read-small 2533.2 files/s
+delete-small 3593.8 files/s
+stat-latency-p50 0.3 us
+stat-latency-p99 0.4 us
 ```
 
 On Windows, run `zsmbw bench run Z:\`

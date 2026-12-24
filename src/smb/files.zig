@@ -351,7 +351,31 @@ fn lockConflict(srv: *Server, o: *Open, off: u64, len: u64, transfer: Transfer) 
 
 // ---------------------------------------------------------------- CREATE
 
-const CreateCtxs = struct { mxac: bool = false, qfid: bool = false };
+const CreateCtxs = struct { mxac: bool = false, qfid: bool = false, lease: ?LeaseRequest = null };
+
+/// An `RqLs` create context (MS-SMB2 2.2.13.2.8, 2.2.13.2.10): 32 bytes
+/// for V1, 52 for V2.
+const LeaseRequest = struct {
+    key: [16]u8,
+    state: u32,
+    v2: bool,
+    /// V2's ParentLeaseKey, when its flag says it's set; echoed back.
+    parent: ?[16]u8,
+    epoch: u16,
+
+    fn parse(d: []const u8) !LeaseRequest {
+        if (d.len < 32) return error.Malformed;
+        const v2 = d.len >= 52;
+        const has_parent = v2 and wire.get32(d, 20) & proto.LeaseFlags.parent_lease_key_set != 0;
+        return .{
+            .key = d[0..16].*,
+            .state = wire.get32(d, 16),
+            .v2 = v2,
+            .parent = if (has_parent) d[32..48].* else null,
+            .epoch = if (v2) wire.get16(d, 48) else 0,
+        };
+    }
+};
 
 fn parseCreateContexts(blob: []const u8) !CreateCtxs {
     var r: CreateCtxs = .{};
@@ -361,6 +385,7 @@ fn parseCreateContexts(blob: []const u8) !CreateCtxs {
         const name = try wire.slice(blob, p + wire.get16(c, 4), wire.get16(c, 6));
         if (std.mem.eql(u8, name, "MxAc")) r.mxac = true;
         if (std.mem.eql(u8, name, "QFid")) r.qfid = true;
+        if (std.mem.eql(u8, name, "RqLs")) r.lease = try .parse(try wire.slice(blob, p + wire.get16(c, 10), wire.get32(c, 12)));
         const next = wire.get32(c, 0);
         if (next == 0) return r;
         if (next < 16) return error.Malformed;
@@ -516,7 +541,11 @@ fn create(ctx: *Ctx, msg: []const u8, b: []const u8, out: *Buf) !Reply {
         if (p.make) unmake(ctx.srv(), res.path, info);
     }
 
+    // A lease asked for on a file, as OplockLevel says (MS-SMB2 3.3.5.9.8);
+    // ignored on a directory, without directory leasing.
+    const lease: ?Granted = if (ctxs.lease) |l| if (b[3] == proto.OplockLevel.lease and !p.is_dir) try takeLease(ctx.srv(), o, l) else null else null;
     if (p.trunc) {
+        try breakLeases(ctx.srv(), o);
         vfs.truncate(o.fd, 0) catch |e| {
             closeOpen(ctx.conn, o);
             return st(vfs.status(e));
@@ -531,9 +560,10 @@ fn create(ctx: *Ctx, msg: []const u8, b: []const u8, out: *Buf) !Reply {
     }
 
     const fid: FileId = .of(o);
-    try createResponse(out, p.action, info, attrsOf(ctx.srv(), info, o), fid);
-    if (ctxs.mxac or ctxs.qfid) {
-        try createContexts(out, ctxs, maximumAccess(ctx.tree, readOnlyFile(info)), info, ctx.tree.dev);
+    const oplock = if (lease != null) proto.OplockLevel.lease else proto.OplockLevel.none;
+    try createResponse(out, oplock, p.action, info, attrsOf(ctx.srv(), info, o), fid);
+    if (ctxs.mxac or ctxs.qfid or lease != null) {
+        try createContexts(out, ctxs, lease, maximumAccess(ctx.tree, readOnlyFile(info)), info, ctx.tree.dev);
     }
     // Last, once nothing can fail: a failed CREATE's close deletes nothing.
     o.delete_on_close = req.has(CreateOptions.delete_on_close);
@@ -667,10 +697,10 @@ fn register(ctx: *Ctx, o: *Open, info: vfs.Info) !?u32 {
     return null;
 }
 
-fn createResponse(out: *Buf, action: u32, info: vfs.Info, attrs: u32, fid: FileId) !void {
+fn createResponse(out: *Buf, oplock: u8, action: u32, info: vfs.Info, attrs: u32, fid: FileId) !void {
     const sz = sizes(info);
     try out.u16_(89);
-    try out.u8_(0); // OplockLevel: none
+    try out.u8_(oplock);
     try out.u8_(0);
     try out.u32_(action);
     try times(out, info);
@@ -683,9 +713,24 @@ fn createResponse(out: *Buf, action: u32, info: vfs.Info, attrs: u32, fid: FileI
     try out.u32_(0); // CreateContextsLength (patched)
 }
 
-fn createContexts(out: *Buf, ctxs: CreateCtxs, max_access: u32, info: vfs.Info, root_dev: u64) !void {
+fn createContexts(out: *Buf, ctxs: CreateCtxs, lease: ?Granted, max_access: u32, info: vfs.Info, root_dev: u64) !void {
     const start = out.len();
     var prev: ?usize = null;
+    if (lease) |g| {
+        // SMB2_CREATE_RESPONSE_LEASE or _V2 (MS-SMB2 2.2.14.2.10, 2.2.14.2.11),
+        // as asked.
+        const r = g.req;
+        try contextHeader(out, &prev, "RqLs", if (r.v2) 52 else 32);
+        try out.bytes(&r.key);
+        try out.u32_(g.state);
+        try out.u32_(if (r.parent != null) proto.LeaseFlags.parent_lease_key_set else 0);
+        try out.u64_(0); // LeaseDuration
+        if (r.v2) {
+            try out.bytes(&(r.parent orelse @as([16]u8, @splat(0))));
+            try out.u16_(g.epoch);
+            try out.u16_(0);
+        }
+    }
     if (ctxs.mxac) {
         try contextHeader(out, &prev, "MxAc", 8);
         try out.u32_(Status.success);
@@ -734,7 +779,7 @@ fn createPipe(ctx: *Ctx, name: []const u8, req: CreateRequest, out: *Buf) !Reply
     };
     errdefer closeOpen(ctx.conn, o);
     const fid: FileId = .of(o);
-    try createResponse(out, proto.CreateAction.opened, pipe_info, proto.Attr.normal, fid);
+    try createResponse(out, proto.OplockLevel.none, proto.CreateAction.opened, pipe_info, proto.Attr.normal, fid);
     return .{ .status = Status.success, .fid = fid };
 }
 
@@ -749,6 +794,87 @@ fn attachPipe(ctx: *Ctx, o: *Open) !void {
     defer srv.unlock();
     try ctx.conn.opens.map.put(gpa, o.volatile_id, o);
     ctx.conn.opens.pipes += 1;
+}
+
+// ---------------------------------------------------------------- leases
+
+/// A lease as a CREATE answers it.
+const Granted = struct { req: LeaseRequest, state: u32, epoch: u16 };
+
+/// Give `o`, registered, the lease `req` names on its file, made if it's
+/// new: `READ_CACHING` when asked for, else none (MS-SMB2 3.3.5.9.8,
+/// 3.3.5.9.11). Not while the file has byte-range locks, which a cached
+/// read would bypass.
+fn takeLease(srv: *Server, o: *Open, req: LeaseRequest) !Granted {
+    srv.lock();
+    defer srv.unlock();
+    const n = o.node.?;
+    const l = for (n.leases.items) |*l| {
+        if (l.conn == o.conn and std.mem.eql(u8, &l.key, &req.key)) break l;
+    } else l: {
+        try n.leases.append(srv.gpa, .{ .conn = o.conn, .key = req.key, .read = false, .v2 = req.v2, .epoch = req.epoch });
+        break :l &n.leases.items[n.leases.items.len - 1];
+    };
+    o.lease_key = req.key;
+    if (!l.read and req.state & proto.LeaseState.read_caching != 0 and n.locks.items.len == 0) {
+        l.read = true;
+        if (l.v2) l.epoch +%= 1;
+    }
+    return .{ .req = req, .state = if (l.read) proto.LeaseState.read_caching else 0, .epoch = l.epoch };
+}
+
+/// Whether lease `l` is the one `o` was opened under.
+fn ownLease(l: *const state.Lease, o: *const Open) bool {
+    const k = o.lease_key orelse return false;
+    return l.conn == o.conn and std.mem.eql(u8, &l.key, &k);
+}
+
+/// Break to none every read lease on `o`'s file but its own, before `o`
+/// changes the file's data, as MS-FSA 2.1.4.12 lists (a write, a
+/// byte-range lock, setting the end of file or allocation, an
+/// overwriting open), and tell each holder. From `READ_CACHING` no
+/// acknowledgment is due (MS-SMB2 3.3.4.7), so the change goes on at once.
+fn breakLeases(srv: *Server, o: *const Open) !void {
+    const Due = struct { conn: *Conn, b: conn_mod.LeaseBreak };
+    var due: std.ArrayList(Due) = .empty;
+    defer due.deinit(srv.gpa);
+    {
+        srv.lock();
+        defer srv.unlock();
+        const n = o.node orelse return;
+        var count: usize = 0;
+        for (n.leases.items) |*l| {
+            if (l.read and !ownLease(l, o)) count += 1;
+        }
+        if (count == 0) return;
+        try due.ensureTotalCapacity(srv.gpa, count);
+        for (n.leases.items) |*l| {
+            if (!l.read or ownLease(l, o)) continue;
+            l.read = false;
+            if (l.v2) l.epoch +%= 1;
+            // Held past the lock, which is all that keeps the holder's
+            // opens, and so the connection, alive.
+            l.conn.ref();
+            due.appendAssumeCapacity(.{ .conn = l.conn, .b = .{ .key = l.key, .epoch = if (l.v2) l.epoch else 0 } });
+        }
+    }
+    for (due.items) |d| {
+        d.conn.postBreak(d.b);
+        d.conn.unref();
+    }
+}
+
+/// Under the server lock, as `o` leaves node `n`: end its lease when no
+/// other open there holds it.
+fn releaseLease(n: *Node, o: *const Open) void {
+    const k = o.lease_key orelse return;
+    for (n.opens.items) |x| {
+        if (x.conn == o.conn and x.lease_key != null and std.mem.eql(u8, &x.lease_key.?, &k)) return;
+    }
+    for (n.leases.items, 0..) |*l, i| if (ownLease(l, o)) {
+        _ = n.leases.swapRemove(i);
+        return;
+    };
 }
 
 // ---------------------------------------------------------------- CLOSE
@@ -790,6 +916,7 @@ fn releaseNode(srv: *Server, gpa: Allocator, n: *Node, o: *Open, walked: *const 
         _ = n.opens.swapRemove(i);
         break;
     };
+    releaseLease(n, o);
     var i: usize = 0;
     while (i < n.locks.items.len) {
         if (n.locks.items[i].owner == o) _ = n.locks.swapRemove(i) else i += 1;
@@ -1058,6 +1185,7 @@ fn write(ctx: *Ctx, msg: []const u8, b: []const u8, out: *Buf) !Reply {
             if (o.access & write_rights == 0) return st(Status.access_denied);
             if (off == std.math.maxInt(u64)) off = (try vfs.statFd(o.fd)).size;
             if (lockConflict(ctx.srv(), o, off, len, .write)) return st(Status.file_lock_conflict);
+            try breakLeases(ctx.srv(), o);
             try vfs.pwriteAll(o.fd, data, off);
             if (flags & 1 != 0 or o.create_options & CreateOptions.write_through != 0) try vfs.sync(o.fd);
             o.position = off + len;
@@ -1097,6 +1225,7 @@ fn lock(ctx: *Ctx, b: []const u8, out: *Buf) !Reply {
         const len = wire.get64(elems, k * 24 + 8);
         if (len != 0 and off +% (len - 1) < off) return st(Status.invalid_lock_range);
     }
+    try breakLeases(srv, o);
 
     srv.lock();
     defer srv.unlock();
@@ -1596,6 +1725,7 @@ fn setFile(ctx: *Ctx, o: *Open, class: u8, data: []const u8) !?u32 {
             if (o.kind != .file) return Status.invalid_parameter;
             const v = wire.get64(data, 0);
             if (class == FileInfo.allocation and v >= (try vfs.statFd(o.fd)).size) return null;
+            try breakLeases(ctx.srv(), o);
             try vfs.truncate(o.fd, v);
             o.modified = true;
         },
@@ -2144,6 +2274,7 @@ fn copyChunk(ctx: *Ctx, dst: *Open, dst_rights: u32, input: []const u8, out: *Bu
     if (src.access & Access.read_data == 0) return st(Status.access_denied);
     if (dst.access & dst_rights != dst_rights) return st(Status.access_denied);
 
+    try breakLeases(srv, dst);
     const buf = try gpa.alloc(u8, max_chunk_size);
     defer gpa.free(buf);
     var written: u32 = 0;
@@ -2238,6 +2369,7 @@ const Fixture = struct {
         closeEveryOpen(f.conn);
         f.conn.opens.map.deinit(gpa);
         f.conn.notifies.deinit(gpa);
+        f.conn.breaks.deinit(gpa);
         gpa.destroy(f.conn);
         f.srv.deinit();
         f.host.deinit();
@@ -2285,6 +2417,64 @@ const Fixture = struct {
         const s = try f.call(.create, b.items());
         if (s != Status.success) return .{ .status = s, .fid = .none };
         return .{ .status = s, .fid = FileId.get(f.body(), 64) };
+    }
+
+    const Leased = struct { fid: FileId, oplock: u8, state: ?u32, epoch: u16 };
+
+    /// A CREATE with OplockLevel `oplock` and an `RqLs` context (V2 when
+    /// `v2`, epoch 3) asking for read, handle, and write caching under
+    /// `key`, as Linux asks; `state` is the lease answered, if any.
+    fn createLeased(f: *Fixture, name: []const u8, disp: u32, opts: u32, oplock: u8, key: [16]u8, v2: bool) !Leased {
+        const gpa = testing.allocator;
+        var b = Buf.init(gpa);
+        defer b.deinit();
+        try b.u16_(57);
+        try b.u8_(0);
+        try b.u8_(oplock);
+        try b.zeros(20);
+        try b.u32_(Access.read_data | Access.write_data);
+        try b.u32_(0);
+        try b.u32_(ShareAccess.read | ShareAccess.write);
+        try b.u32_(disp);
+        try b.u32_(opts);
+        try b.u16_(hdr + 56);
+        try b.u16_(@intCast(wire.utf16Len(name)));
+        const ctx_at = b.len();
+        try b.zeros(8);
+        _ = try b.utf16(name);
+        try b.alignTo(8);
+        const data_len: u32 = if (v2) 52 else 32;
+        wire.put32(b.items(), ctx_at, @intCast(hdr + b.len()));
+        wire.put32(b.items(), ctx_at + 4, 24 + data_len);
+        try b.u32_(0); // Next
+        try b.u16_(16);
+        try b.u16_(4);
+        try b.u16_(0);
+        try b.u16_(24);
+        try b.u32_(data_len);
+        try b.bytes("RqLs");
+        try b.zeros(4);
+        try b.bytes(&key);
+        try b.u32_(proto.LeaseState.read_caching | proto.LeaseState.handle_caching | proto.LeaseState.write_caching);
+        try b.zeros(12); // Flags, LeaseDuration
+        if (v2) {
+            try b.zeros(16);
+            try b.u16_(3);
+            try b.u16_(0);
+        }
+        const st_ = try f.call(.create, b.items());
+        try testing.expectEqual(Status.success, st_);
+        const r = f.body();
+        var got: Leased = .{ .fid = FileId.get(r, 64), .oplock = r[2], .state = null, .epoch = 0 };
+        if (wire.get32(r, 84) == 0) return got;
+        const c = f.out.items()[wire.get32(r, 80)..];
+        try testing.expectEqualStrings("RqLs", c[16..20]);
+        try testing.expectEqual(data_len, wire.get32(c, 12));
+        const d = c[24..];
+        try testing.expectEqualSlices(u8, &key, d[0..16]);
+        got.state = wire.get32(d, 16);
+        if (v2) got.epoch = wire.get16(d, 48);
+        return got;
     }
 
     fn withFid(f: *Fixture, comptime n: usize, prefix: []const u8, fid: FileId, at: usize) ![n]u8 {
@@ -2517,6 +2707,123 @@ test "create, write, read, and list" {
     try testing.expectEqualStrings("notes.txt", names.items[2]);
     try testing.expectEqual(Status.no_more_files, try f.list(d.fid, 0, "*", &names));
     try testing.expectEqual(Status.no_such_file, try f.list(d.fid, proto.QueryDirFlags.restart_scans, "*.doc", &names));
+}
+
+test "a read lease is granted only on a file, and only when asked for" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const key: [16]u8 = @splat(0xA1);
+    // docs/reference.md, Protocol, Leases: READ_CACHING alone, of RWH.
+    const v2 = try f.createLeased("a", Disposition.create, 0, proto.OplockLevel.lease, key, true);
+    try testing.expectEqual(proto.OplockLevel.lease, v2.oplock);
+    try testing.expectEqual(@as(?u32, proto.LeaseState.read_caching), v2.state);
+    // MS-SMB2 3.3.5.9.11: the epoch the client sent, plus one for the grant.
+    try testing.expectEqual(@as(u16, 4), v2.epoch);
+    // A second open under the same key shares the lease, unchanged.
+    const again = try f.createLeased("a", Disposition.open, 0, proto.OplockLevel.lease, key, true);
+    try testing.expectEqual(@as(u16, 4), again.epoch);
+    const n = f.conn.opens.map.get(v2.fid.volatile_).?.node.?;
+    try testing.expectEqual(@as(usize, 1), n.leases.items.len);
+    try testing.expectEqual(Status.success, try f.close(again.fid));
+    try testing.expectEqual(@as(usize, 1), n.leases.items.len);
+
+    const v1 = try f.createLeased("b", Disposition.create, 0, proto.OplockLevel.lease, @splat(0xB1), false);
+    try testing.expectEqual(@as(?u32, proto.LeaseState.read_caching), v1.state);
+    // MS-SMB2 3.3.5.9.8: without OplockLevel LEASE, the context is ignored.
+    const plain = try f.createLeased("c", Disposition.create, 0, proto.OplockLevel.none, @splat(0xC1), true);
+    try testing.expectEqual(proto.OplockLevel.none, plain.oplock);
+    try testing.expectEqual(@as(?u32, null), plain.state);
+    // No directory leasing.
+    const dir = try f.createLeased("d", Disposition.create, CreateOptions.directory_file, proto.OplockLevel.lease, @splat(0xD1), true);
+    try testing.expectEqual(proto.OplockLevel.none, dir.oplock);
+    try testing.expectEqual(@as(?u32, null), dir.state);
+    // Not while the file has byte-range locks, which cached reads would skip.
+    const locked = try f.create("e", Access.read_data | Access.write_data, ShareAccess.read | ShareAccess.write, Disposition.create, 0);
+    try testing.expectEqual(Status.success, try f.lockRange(locked.fid, 0, 1, proto.LockFlags.shared | proto.LockFlags.fail_immediately));
+    const none = try f.createLeased("e", Disposition.open, 0, proto.OplockLevel.lease, @splat(0xE1), true);
+    try testing.expectEqual(proto.OplockLevel.lease, none.oplock);
+    try testing.expectEqual(@as(?u32, 0), none.state);
+
+    // The last open under the key ends the lease.
+    try testing.expectEqual(Status.success, try f.close(v2.fid));
+    try testing.expect(!f.srv.nodes.contains(n.key));
+}
+
+test "another open's change breaks a read lease, and its own don't" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const addr: std.Io.net.IpAddress = try .parse("127.0.0.1", 0);
+    var listener = try addr.listen(io, .{});
+    defer listener.deinit(io);
+    const client = try listener.socket.address.connect(io, .{ .mode = .stream });
+    defer client.close(io);
+    f.conn.stream = try listener.accept(io);
+    defer f.conn.stream.close(io);
+    var r = client.reader(io, &.{});
+    var other: Conn = .{ .gpa = gpa, .srv = &f.srv, .id = 2, .stream = undefined };
+    defer {
+        closeEveryOpen(&other);
+        other.opens.map.deinit(gpa);
+    }
+    const key: [16]u8 = @splat(0xA1);
+    const share = ShareAccess.read | ShareAccess.write;
+
+    const held = try f.createLeased("a", Disposition.create, 0, proto.OplockLevel.lease, key, true);
+    const n = f.conn.opens.map.get(held.fid.volatile_).?.node.?;
+    // Its own writes, locks, and truncations keep it.
+    try testing.expectEqual(Status.success, try f.write(held.fid, 0, "one"));
+    try testing.expectEqual(Status.success, try f.lockRange(held.fid, 0, 1, proto.LockFlags.shared | proto.LockFlags.fail_immediately));
+    try testing.expectEqual(Status.success, try f.setInfo(held.fid, FileInfo.end_of_file, &@as([8]u8, @splat(0))));
+    try testing.expect(n.leases.items[0].read);
+    try testing.expectEqual(Status.success, try f.lockRange(held.fid, 0, 1, proto.LockFlags.unlock));
+
+    // MS-FSA 2.1.4.12: each of these, through another connection's open,
+    // breaks it; the holder asks again before the next.
+    const Change = enum { write, lock, end_of_file, overwrite };
+    var epoch: u16 = held.epoch;
+    for (std.enums.values(Change)) |change| {
+        f.ctx.conn = &other;
+        const o = try f.create("a", rw, share, if (change == .overwrite) Disposition.overwrite_if else Disposition.open, 0);
+        try testing.expectEqual(Status.success, o.status);
+        try testing.expectEqual(Status.success, switch (change) {
+            .write => try f.write(o.fid, 0, "two"),
+            .lock => try f.lockRange(o.fid, 8, 1, proto.LockFlags.shared | proto.LockFlags.fail_immediately),
+            .end_of_file => try f.setInfo(o.fid, FileInfo.end_of_file, &@as([8]u8, @splat(0))),
+            .overwrite => Status.success,
+        });
+        try testing.expectEqual(Status.success, try f.close(o.fid));
+        f.ctx.conn = f.conn;
+
+        // MS-SMB2 2.2.23.2, as 3.3.4.7 fills it.
+        var buf: [4 + hdr + 44]u8 = undefined;
+        try r.interface.readSliceAll(&buf);
+        const m = buf[4..];
+        try testing.expectEqual(@backingInt(proto.Command.oplock_break), wire.get16(m, 12));
+        try testing.expectEqual(std.math.maxInt(u64), wire.get64(m, 24));
+        try testing.expectEqual(@as(u64, 0), wire.get64(m, 40)); // SessionId
+        try testing.expectEqualSlices(u8, &@as([16]u8, @splat(0)), m[48..64]); // unsigned
+        const b = m[hdr..];
+        try testing.expectEqual(@as(u16, 44), wire.get16(b, 0));
+        epoch += 1;
+        try testing.expectEqual(epoch, wire.get16(b, 2));
+        try testing.expectEqual(@as(u32, 0), wire.get32(b, 4)); // no ack required
+        try testing.expectEqualSlices(u8, &key, b[8..24]);
+        try testing.expectEqual(proto.LeaseState.read_caching, wire.get32(b, 24));
+        try testing.expectEqual(@as(u32, 0), wire.get32(b, 28));
+        try testing.expect(!n.leases.items[0].read);
+
+        const back = try f.createLeased("a", Disposition.open, 0, proto.OplockLevel.lease, key, true);
+        epoch += 1;
+        try testing.expectEqual(epoch, back.epoch);
+        try testing.expectEqual(Status.success, try f.close(back.fid));
+    }
+    try f.srv.group.await(io);
+    try testing.expectEqual(@as(usize, 0), f.conn.breaks.items.len);
+    try testing.expectEqual(@as(u32, 1), f.conn.refs.load(.acquire));
 }
 
 test "names that leave the share are refused" {
@@ -3267,9 +3574,11 @@ fn fuzzSeeds(gpa: Allocator) ![][]u8 {
     const ones: [16]u8 = @splat(0xff);
     var b = Buf.init(gpa);
     defer b.deinit();
-    // CREATE "perihelion\art.txt" with MxAc and QFid contexts.
+    // CREATE "perihelion\art.txt" with MxAc, QFid, and V2 lease contexts.
     try b.u16_(57);
-    try b.zeros(22);
+    try b.u8_(0);
+    try b.u8_(proto.OplockLevel.lease);
+    try b.zeros(20);
     try b.u32_(Access.maximum_allowed);
     try b.u32_(0);
     try b.u32_(7);
@@ -3279,12 +3588,12 @@ fn fuzzSeeds(gpa: Allocator) ![][]u8 {
     try b.u16_(hdr + 56);
     try b.u16_(@intCast(wire.utf16Len(name)));
     try b.u32_(@intCast(hdr + 56 + 40));
-    try b.u32_(48);
+    try b.u32_(48 + 24 + 52);
     _ = try b.utf16(name);
     try b.alignFrom(0, 8);
     while (b.len() < 56 + 40) try b.u8_(0);
-    for ([_][]const u8{ "MxAc", "QFid" }, 0..) |tag, i| {
-        try b.u32_(if (i == 0) 24 else 0);
+    for ([_][]const u8{ "MxAc", "QFid" }) |tag| {
+        try b.u32_(24);
         try b.u16_(16);
         try b.u16_(4);
         try b.u16_(0);
@@ -3293,6 +3602,17 @@ fn fuzzSeeds(gpa: Allocator) ![][]u8 {
         try b.bytes(tag);
         try b.zeros(4);
     }
+    try b.u32_(0);
+    try b.u16_(16);
+    try b.u16_(4);
+    try b.u16_(0);
+    try b.u16_(24);
+    try b.u32_(52);
+    try b.bytes("RqLs");
+    try b.zeros(4);
+    try b.bytes(&ones);
+    try b.u32_(proto.LeaseState.read_caching);
+    try b.zeros(32);
     try list.append(gpa, try seed(gpa, .create, b.items()));
     // CLOSE, FLUSH, CHANGE_NOTIFY: fixed bodies around a FileId.
     b.clear();

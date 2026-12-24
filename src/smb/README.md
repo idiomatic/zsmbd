@@ -302,6 +302,6 @@ leaves a descriptor for each of 1,024 connections and 64 for the
 listeners, the host, and brief opens.
 
 Only POSIX directories on Linux and macOS can be served; there is no
-pluggable file system. Not supported: Kerberos, SMB before 3.1.1, oplocks
-and leases, multichannel, DFS, named streams, durable handles, and Windows
-ACLs (see [docs/reference.md](../../docs/reference.md)).
+pluggable file system. Not supported: Kerberos, SMB before 3.1.1, oplocks,
+leases beyond read caching, multichannel, DFS, named streams, durable
+handles, and Windows ACLs (see [docs/reference.md](../../docs/reference.md)).

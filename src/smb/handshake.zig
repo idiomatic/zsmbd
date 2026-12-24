@@ -59,7 +59,7 @@ fn negotiateBody(c: *Conn, out: *Buf, dialect: u16, ctx_count: u16, signing_requ
     try out.u16_(dialect);
     try out.u16_(ctx_count);
     try out.bytes(&c.srv.guid);
-    try out.u32_(proto.Cap.large_mtu);
+    try out.u32_(proto.Cap.large_mtu | proto.Cap.leasing);
     try out.u32_(conn_mod.max_io_size); // MaxTransactSize
     try out.u32_(conn_mod.max_io_size); // MaxReadSize
     try out.u32_(conn_mod.max_io_size); // MaxWriteSize

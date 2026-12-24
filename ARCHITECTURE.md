@@ -27,7 +27,9 @@ this document by section (§).
 
 Left out to keep the server small; each has a client fallback.
 
-- **Oplocks and leases:** CREATE grants none; clients cache less.
+- **Oplocks and most leasing:** CREATE grants only read-caching leases
+  (section 7.6), no oplocks, handle or write caching, or directory
+  leases; clients cache less.
 - **Multichannel, RDMA, and QUIC:** one TCP connection per session.
 - **DFS:** never advertised; referral FSCTLs fail.
 - **Named streams and extended attributes:** only `::$DATA`; macOS clients
@@ -476,6 +478,10 @@ file, other clients' included; POSIX lacks them, so the server keeps a
   conflicting locks. They bind SMB clients only. `max_node_locks` caps a
   file, since READ, WRITE, and copy chunks scan under the lock (section
   7.6).
+- **Leases:** `Lease` entries, one per connection and lease key, each
+  held by the opens there that name it (`Open.lease_key`), with whether
+  it holds read caching and its epoch; `releaseLease` drops one with its
+  last open (section 7.6).
 - **Lifetime:** created on first open, freed by `dropNodeIfUnused` at the
   last close; all node operations hold the server lock.
 
@@ -496,6 +502,8 @@ file, other clients' included; POSIX lacks them, so the server keeps a
 - **Delivery:** a connection writes its own completions; others go to the
   watcher's `outbox`, written by one `drainOutbox` task per watcher in the
   server's group, so a client that stops reading blocks only that task.
+  Lease breaks (`breaks`, `postBreak`) go out by the same task, even to
+  the connection that caused them.
 - **Status:** completions report `STATUS_NOTIFY_ENUM_DIR` ("re-list"),
   which every client accepts; changes made directly on the host go
   unseen.
@@ -843,8 +851,15 @@ Commands:
     attribute-only OVERWRITE is `STATUS_ACCESS_DENIED`.
   - **Other:** an overwrite reports a change at close; on `IPC$`, CREATE
     opens the `srvsvc` pipe; metadata comes from `vfs.Info`. Of the create
-    contexts, only `MxAc` and `QFid` are answered (asked on nearly every
-    open); the rest are ignored ("not granted").
+    contexts, only `MxAc`, `QFid`, and `RqLs` are answered (asked on
+    nearly every open); the rest are ignored ("not granted").
+  - **Leases:** `takeLease`, once the open is registered, finds or adds
+    the node's entry for its connection and key and grants read caching
+    when asked and the file has no byte-range locks; V2 epochs count each
+    grant and break. `breakLeases` runs before WRITE, LOCK, end of file
+    and allocation, copy chunks, and an overwriting CREATE: under the
+    server lock it clears every other entry's read caching and refs its
+    connection, then, unlocked, posts each a break.
 - **READ and WRITE:** `pread`/`pwrite`, up to 4 MiB, uncached, after a
   byte-range lock check; offset all-ones appends. Other handles'
   exclusive locks block both; shared locks block writes, the owner's too.

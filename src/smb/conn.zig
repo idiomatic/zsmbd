@@ -189,6 +189,10 @@ pub const Open = struct {
     /// Written, truncated, or overwritten through the handle, so its CLOSE
     /// notifies the directory.
     modified: bool = false,
+    /// The lease key the CREATE asked a lease under: the open shares that
+    /// lease (`state.Lease`, on its node) with the connection's other opens
+    /// of the file under the same key. Under the server lock.
+    lease_key: ?[16]u8 = null,
 
     /// The host path of the open's name, which a delete or rename removes:
     /// the link, when the name is one, else the file's path.
@@ -220,6 +224,14 @@ pub const Notify = struct {
     pub fn wipe(n: *Notify) void {
         std.crypto.secureZero(u8, std.mem.asBytes(&n.protection));
     }
+};
+
+/// A Lease Break Notification to send (MS-SMB2 2.2.23.2), from
+/// `READ_CACHING` to none.
+pub const LeaseBreak = struct {
+    key: [16]u8,
+    /// NewEpoch: the lease's epoch after the break, for a V2 lease; 0 for V1.
+    epoch: u16,
 };
 
 /// The connection core that `state.zig` and `files.zig` rely on: identity,
@@ -261,7 +273,7 @@ pub const Conn = struct {
     /// so later writes (pending notifies completed at stop) fail quietly.
     /// Under `write_mutex`.
     write_failed: bool = false,
-    /// Protects `notifies`, `outbox`, `posting`, and `next_async`.
+    /// Protects `notifies`, `outbox`, `breaks`, `posting`, and `next_async`.
     notify_mutex: Io.Mutex = .init,
     notifies: std.ArrayList(Notify) = .empty,
     /// Completions another connection caused, oldest first, for this
@@ -269,6 +281,9 @@ pub const Conn = struct {
     /// that stops reading blocks only that task, not the one that changed
     /// the directory. Each has its status in `done`.
     outbox: std.ArrayList(Notify) = .empty,
+    /// Lease breaks to send, oldest first, by the same sender task: another
+    /// connection's (or this one's) request broke this connection's lease.
+    breaks: std.ArrayList(LeaseBreak) = .empty,
     /// A `drainOutbox` task is running (and holds a reference).
     posting: bool = false,
     next_async: u64 = 1,
@@ -303,6 +318,7 @@ pub const Conn = struct {
     fn destroy(c: *Conn) void {
         freeNotifies(c.gpa, &c.notifies);
         freeNotifies(c.gpa, &c.outbox);
+        c.breaks.deinit(c.gpa);
         c.gpa.destroy(c);
     }
 
@@ -347,11 +363,37 @@ pub const Conn = struct {
                 for (done) |n| c.gpa.free(n.dir_path);
                 return;
             };
-            const running = c.posting;
-            c.posting = true;
-            break :blk !running;
+            break :blk c.claimSender();
         };
-        if (!start) return;
+        if (start) c.startSender();
+    }
+
+    /// Queue a lease break for the sender task, from any thread. When it
+    /// can't be queued, the connection is shut down instead, so the client
+    /// can't go on reading from a cache it was never told is stale.
+    pub fn postBreak(c: *Conn, b: LeaseBreak) void {
+        const start = blk: {
+            c.notify_mutex.lockUncancelable(c.srv.io);
+            defer c.notify_mutex.unlock(c.srv.io);
+            c.breaks.append(c.gpa, b) catch {
+                c.srv.log(c.id, .smb, "dropped: no memory to send a lease break", .{});
+                c.stream.shutdown(c.srv.io, .both) catch {};
+                return;
+            };
+            break :blk c.claimSender();
+        };
+        if (start) c.startSender();
+    }
+
+    /// Under `notify_mutex`: whether the caller is to start the sender
+    /// task, none running.
+    fn claimSender(c: *Conn) bool {
+        const running = c.posting;
+        c.posting = true;
+        return !running;
+    }
+
+    fn startSender(c: *Conn) void {
         c.ref();
         // Spawned under the server lock, like a connection, so a `stop`
         // waits for it; once stopping, the socket is shut, and writing here
@@ -370,21 +412,49 @@ pub const Conn = struct {
     fn drainOutbox(c: *Conn) void {
         defer c.unref();
         while (true) {
-            var n = blk: {
+            const next: union(enum) { lease: LeaseBreak, notify: Notify } = blk: {
                 c.notify_mutex.lockUncancelable(c.srv.io);
                 defer c.notify_mutex.unlock(c.srv.io);
+                if (c.breaks.items.len > 0) break :blk .{ .lease = c.breaks.orderedRemove(0) };
                 if (c.outbox.items.len == 0) {
                     c.posting = false;
                     return;
                 }
-                break :blk secret.orderedRemove(Notify, &c.outbox, 0);
+                break :blk .{ .notify = secret.orderedRemove(Notify, &c.outbox, 0) };
             };
-            defer {
-                c.gpa.free(n.dir_path);
-                n.wipe();
+            switch (next) {
+                .lease => |b| c.sendBreak(b) catch {},
+                .notify => |n| {
+                    var x = n;
+                    defer {
+                        c.gpa.free(x.dir_path);
+                        x.wipe();
+                    }
+                    c.sendAsync(x) catch {};
+                },
             }
-            c.sendAsync(n) catch {};
         }
+    }
+
+    /// Send a Lease Break Notification (MS-SMB2 3.3.4.7): no session or
+    /// tree, unsigned, and, from `READ_CACHING` alone, needing no
+    /// acknowledgment. Not sealed either: MS-SMB2 3.3.4.1.4 seals responses
+    /// and a session's messages, and this is neither.
+    fn sendBreak(c: *Conn, lb: LeaseBreak) !void {
+        var b: [hdr + 44]u8 = @splat(0);
+        @memcpy(b[0..4], &proto.protocol_id);
+        wire.put16(&b, 4, hdr); // StructureSize
+        wire.put16(&b, 12, @backingInt(Command.oplock_break));
+        wire.put32(&b, 16, proto.Flags.server_to_redir);
+        wire.put64(&b, 24, std.math.maxInt(u64)); // MessageId
+        const body = b[hdr..];
+        wire.put16(body, 0, 44); // StructureSize
+        wire.put16(body, 2, lb.epoch); // NewEpoch
+        // Flags 0: no acknowledgment required.
+        @memcpy(body[8..24], &lb.key);
+        wire.put32(body, 24, proto.LeaseState.read_caching); // CurrentLeaseState
+        // NewLeaseState, BreakReason, AccessMaskHint, ShareMaskHint: 0.
+        try c.writeFrame(&b, null);
     }
 
     /// Point pending notifies on the directory opens `ids` (whatever
@@ -2150,6 +2220,25 @@ fn oomCases(gpa: Allocator) ![]OomCase {
     wire.put32(&fixed, 40, proto.LockFlags.exclusive | proto.LockFlags.fail_immediately);
     try fidBody(&b, fixed[0..48], "");
     try Add.one(&list, gpa, &b, .{ .cmd = .lock, .body = undefined });
+    // CREATE of the file under a V2 lease (its handle written at
+    // SmbCreateFlags, which is ignored).
+    try createBody(&b, "art.txt", false);
+    b.list.items[3] = proto.OplockLevel.lease;
+    try b.alignTo(8);
+    wire.put32(b.items(), 48, @intCast(hdr + b.len()));
+    wire.put32(b.items(), 52, 24 + 52);
+    try b.u32_(0);
+    try b.u16_(16);
+    try b.u16_(4);
+    try b.u16_(0);
+    try b.u16_(24);
+    try b.u32_(52);
+    try b.bytes("RqLs");
+    try b.zeros(4);
+    try b.bytes(&@as([16]u8, @splat(0xA1)));
+    try b.u32_(proto.LeaseState.read_caching);
+    try b.zeros(32);
+    try Add.one(&list, gpa, &b, .{ .cmd = .create, .body = undefined });
     // IOCTL: a resume key.
     @memset(&fixed, 0);
     wire.put16(&fixed, 0, 57);

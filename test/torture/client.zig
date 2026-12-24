@@ -761,7 +761,7 @@ pub const Client = struct {
         defer b.deinit();
         try b.u16_(57);
         try b.u8_(0); // SecurityFlags
-        try b.u8_(0); // RequestedOplockLevel: none
+        try b.u8_(if (o.lease) |l| l.oplock_level else proto.OplockLevel.none);
         try b.u32_(2); // ImpersonationLevel: impersonation
         try b.u64_(0); // SmbCreateFlags
         try b.u64_(0); // Reserved
@@ -778,7 +778,49 @@ pub const Client = struct {
         const n = try b.utf16(name);
         b.set16(len_pos, @intCast(n));
         if (n == 0) try b.u8_(0); // the buffer is at least one byte
+        if (o.lease) |l| {
+            // SMB2_CREATE_REQUEST_LEASE or _V2 (MS-SMB2 2.2.13.2.8, 2.2.13.2.10).
+            try b.alignTo(8);
+            const data_len: u32 = if (l.v2) 52 else 32;
+            b.set32(len_pos + 2, @intCast(hdr + b.len()));
+            b.set32(len_pos + 6, 24 + data_len);
+            try b.u32_(0); // Next
+            try b.u16_(16); // NameOffset
+            try b.u16_(4);
+            try b.u16_(0);
+            try b.u16_(24); // DataOffset
+            try b.u32_(data_len);
+            try b.bytes("RqLs");
+            try b.zeros(4);
+            try b.bytes(&l.key);
+            try b.u32_(l.state);
+            try b.u32_(0); // Flags
+            try b.u64_(0); // LeaseDuration
+            if (l.v2) {
+                try b.zeros(16); // ParentLeaseKey
+                try b.u16_(l.epoch);
+                try b.u16_(0);
+            }
+        }
         return c.fileCall(.create, tree, 0, null, b.items());
+    }
+
+    /// The next Lease Break Notification (MS-SMB2 2.2.23.2), from the
+    /// stash or the connection; what else arrives meanwhile is stashed.
+    pub fn leaseBreak(c: *Client) !Reply {
+        for (c.stash.items, 0..) |r, i| if (isBreak(r)) return c.stash.orderedRemove(i);
+        while (true) {
+            const r = try c.recv();
+            if (isBreak(r)) return r;
+            c.stash.append(c.gpa, r) catch |e| {
+                r.deinit();
+                return e;
+            };
+        }
+    }
+
+    fn isBreak(r: Reply) bool {
+        return r.raw.len >= hdr and r.command() == @backingInt(proto.Command.oplock_break) and r.messageId() == std.math.maxInt(u64);
     }
 
     /// CLOSE; `postquery` asks for the file's attributes in the response.
@@ -1018,6 +1060,51 @@ pub const OpenOptions = struct {
     share: u32 = proto.ShareAccess.read | proto.ShareAccess.write | proto.ShareAccess.delete,
     disposition: u32 = proto.Disposition.open_if,
     options: u32 = 0,
+    /// Ask for a lease, with OplockLevel LEASE.
+    lease: ?LeaseRequest = null,
+};
+
+pub const LeaseRequest = struct {
+    key: [16]u8,
+    state: u32 = proto.LeaseState.read_caching,
+    v2: bool = true,
+    epoch: u16 = 0,
+    /// RequestedOplockLevel; anything but LEASE leaves the context ignored.
+    oplock_level: u8 = proto.OplockLevel.lease,
+};
+
+/// The lease a CREATE response grants: its OplockLevel and `RqLs`
+/// context (MS-SMB2 2.2.14.2.10, 2.2.14.2.11).
+pub const Lease = struct {
+    oplock: u8,
+    /// Null without a lease context.
+    state: ?u32,
+    key: [16]u8,
+    /// A V2 context's.
+    epoch: ?u16,
+
+    pub fn parse(r: Reply) ?Lease {
+        const b = r.body();
+        if (b.len < 88) return null;
+        var l: Lease = .{ .oplock = b[2], .state = null, .key = @splat(0), .epoch = null };
+        var off: usize = get32(b, 80);
+        const total = get32(b, 84);
+        if (total == 0) return l;
+        const end = off + total;
+        while (true) {
+            const c = r.at(off, 16) orelse return null;
+            const name = r.at(off + get16(c, 4), get16(c, 6)) orelse return null;
+            const data = r.at(off + get16(c, 10), get32(c, 12)) orelse return null;
+            if (std.mem.eql(u8, name, "RqLs") and data.len >= 32) {
+                l.key = data[0..16].*;
+                l.state = get32(data, 16);
+                if (data.len >= 52) l.epoch = get16(data, 48);
+            }
+            const next = get32(c, 0);
+            if (next == 0 or off + next >= end) return l;
+            off += next;
+        }
+    }
 };
 
 pub const QueryInfoOptions = struct {

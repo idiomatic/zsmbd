@@ -364,7 +364,10 @@ Findings:
   credits aren't the limit. `perf` puts 63% of zsmbd's CPU time in
   AES-CMAC and 9% in SafeAllocator's fill, but zsmbd is mostly idle;
   CMAC alone runs at 850 to 960 MiB/s there. `TCP_NODELAY` and the
-  per-request costs above changed nothing. Fix: [read leases](#read-leases).
+  per-request costs above changed nothing. Fixed by read leases
+  (docs/reference.md Protocol, Leases): the same reads from the same
+  container against zsmbd on the host, three runs each, went from 99 to
+  426–441 MiB/s signed and from 101 to 260–273 encrypted.
 * **P5 over a real network:** 2026-12-24, at 0.5.0's bench, between two
   x86_64 Linux hosts (Fedora and Alpine) over 2.5GbE, `zsmbd bench run`
   from Linux: zsmbd's `read-seq` 81 to 94 MiB/s signed and 152 unsigned,
@@ -378,59 +381,10 @@ Findings:
   encrypted alike: `read-small` 23.2 and 20.9 files/s, about 45 ms to
   open, read 4 KiB, and close each file it had just written, against
   930 creates a second. Seen only with zsmbd on macOS: zsmbd on the
-  Linux hosts above reads 800 to 1,360 small files a second. Cause
-  unknown.
+  Linux hosts above reads 800 to 1,360 small files a second. Fixed by
+  read leases, cause unexamined: 2,290 and 2,533 files/s in two runs.
 * **Not measured:** Finder listings, a Linux server, and whether macOS's
   `cp -c` reaches the server as a copy-chunk (its time suggests not).
-
-### Read leases
-
-Grant read-caching leases, so Linux's client caches and reads ahead
-([P5](#performance-baseline)); docs/reference.md's "Not supported"
-loses leases, keeping oplocks, handle and write caching, and directory
-leases. Prior art: Samba, which grants leases by default
-and, with `kernel oplocks = no` (its Linux default), doesn't learn of
-local changes either.
-
-* **Negotiate:** advertise `SMB2_GLOBAL_CAP_LEASING` (MS-SMB2 2.2.4),
-  not `DIRECTORY_LEASING`.
-* **Grant:** on a CREATE of a file with OplockLevel `LEASE` and an
-  `RqLs` context, V1 or V2 (MS-SMB2 3.3.5.9.8, 3.3.5.9.11), grant
-  `READ_CACHING` alone when the client asked for it, answering with the
-  same context version (V2's epoch and parent key echoed as the spec
-  says); otherwise grant none. Never to directories or pipes.
-* **Table:** a lease lives on its `Node` (server.zig), keyed by the
-  connection and lease key, listing the opens that share it; it ends
-  with its last open. Scoped to the connection rather than ClientGuid,
-  since zsmbd has no multichannel or durable handles, so a connection's
-  opens end with it; a client's second connection costs only an extra
-  break.
-* **Breaks:** before any open other than the lease's own (another
-  connection, or another lease key) does what MS-FSA 2.1.4.12 says
-  breaks `READ_CACHING` (a WRITE, a LOCK, setting end-of-file or
-  allocation, `FSCTL_SET_ZERO_DATA`, a copy-chunk into the file, or a
-  CREATE that supersedes or overwrites it), the server drops the lease
-  and sends a Lease Break Notification (MS-SMB2 2.2.23.2) to its
-  connection: MessageId all ones, SessionId and TreeId 0, Flags 0,
-  unsigned, NewLeaseState none. Rename and delete break only handle
-  caching, which zsmbd doesn't grant.
-* **No acknowledgment:** breaking from `READ_CACHING` alone needs none
-  (MS-SMB2 3.3.4.7), so the request that caused it goes on at once:
-  no waiting, timeouts, or break-pending state.
-* **Sending:** through the holder connection's outbox, as CHANGE_NOTIFY
-  completions are (`sendAsync`, `drainOutbox` in conn.zig).
-* **Limit:** changes made on the server's disk, not through zsmbd, break
-  no lease, so a client may read stale data until it closes the file;
-  Linux has `F_SETLEASE`, macOS nothing like it.
-* **Tests:** unit tests of grant and each break trigger in files.zig;
-  zsmbt cases for a break between two connections; the Linux read rate
-  from containers before and after; interop with macOS and Windows
-  (which ask for RWH and so would get R).
-* **Unresolved:** whether a notification on an encrypted connection is
-  sealed, given its SessionId of 0 (MS-SMB2 3.3.4.1.4 decides); whether
-  macOS and Windows clients behave well with R alone (they're expected
-  to); the size of the change, guessed at a few
-  hundred lines.
 
 ### Hard-link override
 

@@ -58,6 +58,24 @@ pub const Cap = struct {
     pub const encryption: u32 = 0x40;
 };
 
+/// CREATE's RequestedOplockLevel and OplockLevel (MS-SMB2 2.2.13, 2.2.14).
+pub const OplockLevel = struct {
+    pub const none: u8 = 0x00;
+    pub const lease: u8 = 0xFF;
+};
+
+/// A lease's caching state (MS-SMB2 2.2.13.2.8).
+pub const LeaseState = struct {
+    pub const read_caching: u32 = 0x01;
+    pub const handle_caching: u32 = 0x02;
+    pub const write_caching: u32 = 0x04;
+};
+
+/// A lease context's Flags (MS-SMB2 2.2.13.2.10).
+pub const LeaseFlags = struct {
+    pub const parent_lease_key_set: u32 = 0x04;
+};
+
 pub const NegCtx = struct {
     pub const preauth_integrity: u16 = 0x0001;
     pub const encryption: u16 = 0x0002;

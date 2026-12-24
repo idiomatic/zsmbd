@@ -21,6 +21,7 @@ const suites = .{
     @import("suites/lock.zig"),
     @import("suites/copychunk.zig"),
     @import("suites/notify.zig"),
+    @import("suites/lease.zig"),
 };
 
 const usage =

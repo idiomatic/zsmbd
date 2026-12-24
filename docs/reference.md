@@ -94,7 +94,11 @@ a link when it starts.
 * **Authentication:** SPNEGO with NTLMv2 only; no Kerberos (§7.4).
 * **Guests:** anonymous sessions can neither sign nor encrypt, so guest shares work only with `signing_required` and `encrypt` both `no`; while either is required, `serve`, share changes, and setting changes warn about each one, naming what to turn off (§7.4).
 * **Locks:** byte-range locks never wait: a conflicting LOCK is refused at once with `STATUS_LOCK_NOT_GRANTED`, all or nothing, whether or not it asked to fail immediately; they bind SMB clients only, not the host's own processes (§7.6).
-* **Not supported:** SMB before 3.1.1, oplocks and leases, multichannel, DFS, named streams, durable handles, and Windows ACLs.
+* **Leases:** a CREATE of a file asking for a lease (OplockLevel `LEASE` and an `RqLs` context, V1 or V2) gets `READ_CACHING` when it asks for it, else none, answered in the context's version; never handle or write caching or directory leases, and none while the file has byte-range locks. NEGOTIATE advertises `SMB2_GLOBAL_CAP_LEASING`. With a read lease, Linux's client caches and reads ahead instead of sending one READ at a time (§7.6).[^user-leases]
+* **Lease breaks:** before an open under another lease key, or on another connection, writes, locks, sets the end of file or allocation of, copies chunks into, or supersedes or overwrites a leased file (MS-FSA 2.1.4.12), the lease is broken to none with a Lease Break Notification: unsigned, unsealed (it has no session), and needing no acknowledgment (MS-SMB2 3.3.4.7), so the change goes on at once. A break that can't be queued drops the holder's connection instead (§7.6).[^user-leases]
+* **Limit:** changes made on the host, not through zsmbd, break no lease, so a client may read stale data until it closes the file; Samba's Linux default (`kernel oplocks = no`) shares the weakness, and macOS has nothing like Linux's `F_SETLEASE`.[^agent]
+* **Limit:** leases are kept per connection, not per client GUID, so a client's two connections to one file break each other's lease; and a lease key reused for another file isn't refused (MS-SMB2 3.3.5.9.8's `STATUS_INVALID_PARAMETER`).[^agent]
+* **Not supported:** SMB before 3.1.1, oplocks, handle and write caching, directory leases, multichannel, DFS, named streams, durable handles, and Windows ACLs.
 * **Limit:** a CANCEL is verified only when flagged signed (MS-SMB2 3.3.5.16), so an on-path attacker can end a pending CHANGE_NOTIFY, forcing a re-list; refusing unsigned ones left clients waiting forever.
 * **Limit:** AES nonces are random, not counters (11 bytes for CCM, 12 for GCM, per message): a repeat under one key is negligible, not impossible.
 * **Limit:** each pending CHANGE_NOTIFY keeps a copy of its session's signing or encryption key until it completes, which may be after a LOGOFF wiped the session's own (until the handle's CLOSE or the connection's end).
@@ -248,4 +252,5 @@ a link when it starts.
 
 [^user-bench]: The user's request, 2026-12-24: a portable benchmark in the next release, its server step named (`seed`) rather than a flag.
 [^user-bench-info]: The user's request, 2026-12-24: `seed` writes the server's facts, and `run` relays them, then gives its own.
+[^user-leases]: The user's go-ahead, 2026-12-24, to fix Linux's one-READ-at-a-time reads with read leases, after a measurement showed Samba as slow without them.
 [^agent]: Suggested by an agent, with no source.

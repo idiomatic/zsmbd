@@ -57,11 +57,29 @@ pub const Lock = struct {
 /// A file system object that has at least one open handle: the state its
 /// opens share. It has no path: each open keeps its own (`Open.path`),
 /// since hard links, bind mounts, and spellings name one file many ways.
+/// A lease on a file (MS-SMB2 3.3.1.4), held by one connection under one
+/// lease key, by the opens there that name it (`Open.lease_key`); it ends
+/// with the last of them. Scoped to the connection rather than the
+/// client's GUID: with no multichannel or durable handles, a
+/// connection's opens end with it.
+pub const Lease = struct {
+    conn: *Conn,
+    key: [16]u8,
+    /// `READ_CACHING` is held, the only caching zsmbd grants; false once
+    /// broken, until an open asks again.
+    read: bool,
+    /// Asked for with a V2 context, so answered with one, epochs counted.
+    v2: bool,
+    epoch: u16,
+};
+
 pub const Node = struct {
     key: NodeKey,
     is_dir: bool,
     opens: std.ArrayList(*Open) = .empty,
     locks: std.ArrayList(Lock) = .empty,
+    /// At most one per open, so bounded by `opens`.
+    leases: std.ArrayList(Lease) = .empty,
     /// A delete is pending: the host path of the name to remove at the
     /// last close, that of the open that asked (`Open.namePath`), so one
     /// hard link's delete removes no other.
@@ -1286,6 +1304,7 @@ pub const Server = struct {
         _ = srv.nodes.remove(n.key);
         n.opens.deinit(srv.gpa);
         n.locks.deinit(srv.gpa);
+        n.leases.deinit(srv.gpa);
         if (n.delete_path) |p| srv.gpa.free(p);
         srv.gpa.destroy(n);
     }
