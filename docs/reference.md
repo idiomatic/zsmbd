@@ -10,82 +10,64 @@ What zsmbd does, with exact values, and accepted weaknesses as `Limit:` lines. [
 
 ## Usage
 
-`zsmbd help` and `--help` print this; a usage error prints the header and that command's lines ([src/usage.txt](../src/usage.txt), which a test holds identical to this block).
+`zsmbd help` and `--help` print this; a usage error prints the header and that command's lines ([src/usage.txt](../src/usage.txt), which a test holds identical to this block, at most 78 columns wide).[^user-usage-width]
 
 ```
 usage: zsmbd [--config FILE|-] [--socket PATH] COMMAND
        zsmbd --version
 
-  serve [--smb [ADDR:]PORT]
-          default: 0.0.0.0:445 (0.0.0.0:4450 as user)
+  serve [--smb [ADDR:]PORT]       default 0.0.0.0:445 (0.0.0.0:4450 as user)
         [--share 'NAME PATH [OPTION...]']
-          ephemeral
-        [--run-as NAME]
-          as root: run as NAME once its ports
-          are bound
-  set [KEY [VALUE]]
-      show the settings, or one; or set one
-  user [NAME]
-      list the users; show one, or add it
-  user NAME passwd|nopasswd
-      set its SMB password (prompted), or
-      clear it; adds a missing user
-  user NAME del      delete it
-  share [NAME]       list the shares, or show one
-  share NAME [PATH] [OPTION...]
-      add it (PATH needed), or change it
-  share NAME del     delete it
-  web [ADDR:]PORT
-      run the admin web console (ADDR: 127.0.0.1)
-      until stopped; prints its sign-in link
-  hash [LOGIN]
-      hash an SMB password; with LOGIN, print
-      a config-file user line
-  bench seed DIR [--mib N]
-      on the server: write N MiB (default 1024) to
-      DIR/zsmbd-bench.bin, for bench run to read, and
-      the host's facts to DIR/zsmbd-bench.txt, making
-      DIR if missing
+                                  ephemeral
+        [--run-as NAME]           as root: run as NAME once its ports are
+                                  bound
+  set [KEY [VALUE]]               show the settings, or one; or set one
+  user [NAME]                     list the users; show one, or add it
+  user NAME passwd|nopasswd       set its SMB password (prompted), or clear
+                                  it; adds a missing user
+  user NAME del                   delete it
+  share [NAME]                    list the shares, or show one
+  share NAME [PATH] [OPTION...]   add it (PATH needed), or change it
+  share NAME del                  delete it
+  web [ADDR:]PORT                 run the admin web console (ADDR: 127.0.0.1)
+                                  until stopped; prints its sign-in link
+  hash [LOGIN]                    hash an SMB password; with LOGIN, print a
+                                  config-file user line
+  bench seed DIR [--mib N]        on the server: write N MiB (default 1024) to
+                                  DIR/zsmbd-bench.bin, for bench run to read,
+                                  and the host's facts to DIR/zsmbd-bench.txt,
+                                  making DIR if missing
   bench run ROOT [--mib N] [--block KiB] [--files N]
-      on a client: time the share mounted at ROOT
-      (defaults: 1024 MiB, 1024 KiB, 1000 files)
+                                  on a client: time the share mounted at ROOT
+                                  (defaults: 1024 MiB, 1024 KiB, 1000 files)
   help
 
-Commands read as config-file lines, which hold
-settings (set KEY VALUE), users (user NAME [NT_HASH]),
-and shares (share NAME PATH [OPTION...]). Share
-OPTIONs, each at most once: ro or rw, guest or noguest,
-and comment=TEXT; a change sets only those given. Lists
-print config-file lines; a user's password shows as
-passwd or nopasswd, never its hash.
+Commands read as config-file lines, which hold settings (set KEY VALUE), users
+(user NAME [NT_HASH]), and shares (share NAME PATH [OPTION...]). Share
+OPTIONs, each at most once: ro or rw, guest or noguest, and comment=TEXT; a
+change sets only those given. Lists print config-file lines; a user's password
+shows as passwd or nopasswd, never its hash.
 
---config FILE keeps the settings, users, and shares in
-a plain-text file, which may be edited by hand. It
-holds password hashes, so it is mode 0600. user, share,
-set, and web need it; without it, serve keeps the store
-in memory, so it ends with the run. --config - (serve
-only) reads the file's lines from stdin: in memory, and
-unchangeable until serve exits.
+--config FILE keeps the settings, users, and shares in a plain-text file,
+which may be edited by hand. It holds password hashes, so it is mode 0600.
+user, share, set, and web need it; without it, serve keeps the store in
+memory, so it ends with the run. --config - (serve only) reads the file's
+lines from stdin: in memory, and unchangeable until serve exits.
 
-Ephemeral shares (--share, repeatable, a share line
-without its "share"; PATH may be relative) live in
-memory, can't change, and can't take a stored share's
+Ephemeral shares (--share, repeatable, a share line without its "share"; PATH
+may be relative) live in memory, can't change, and can't take a stored share's
 name.
 
-serve --run-as NAME, started as root, binds its ports,
-then runs as NAME (with NAME's groups) before handling
-any request, so NAME must be able to read the --config
-file; without --run-as, a root serve warns at start.
+serve --run-as NAME, started as root, binds its ports, then runs as NAME (with
+NAME's groups) before handling any request, so NAME must be able to read the
+--config file; without --run-as, a root serve warns at start.
 
-Passwords are read from stdin, one per line, without
-echo at a terminal.
+Passwords are read from stdin, one per line, without echo at a terminal.
 
-A running serve is told of share, user, and setting
-changes, by the CLI and the web console, through a
-control socket beside its config file (FILE.sock);
---socket PATH moves it, none disables it. The web
-console signs in with a token, new each run, printed in
-a link when it starts.
+A running serve is told of share, user, and setting changes, by the CLI and
+the web console, through a control socket beside its config file (FILE.sock);
+--socket PATH moves it, none disables it. The web console signs in with a
+token, new each run, printed in a link when it starts.
 ```
 
 ## Protocol
@@ -289,3 +271,4 @@ a link when it starts.
 [^user-writeback]: The user's go-ahead, 2026-12-25, to improve write speed, choosing this over tuning advice once a lower `vm.dirty_background_bytes` confirmed the gain (DEVELOPMENT.md, P7).
 [^review-15af5df]: The security review of `15af5df`, 2026-12-25 (R51, R52, R57): its proposed fixes.
 [^agent]: Suggested by an agent, with no source.
+[^user-usage-width]: The user's limit, 2026-12-25: help's text may be up to 78 columns wide.

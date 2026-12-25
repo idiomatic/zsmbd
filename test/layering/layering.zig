@@ -176,6 +176,24 @@ test "docs/reference.md's Usage block is help's text" {
     }
 }
 
+test "help's text is at most 78 columns wide" {
+    // docs/reference.md, Usage.
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const usage = try Io.Dir.cwd().readFileAlloc(io, "src/usage.txt", gpa, .limited(64 * 1024));
+    defer gpa.free(usage);
+    var it = std.mem.splitScalar(u8, usage, '\n');
+    var n: usize = 0;
+    while (it.next()) |l| {
+        n += 1;
+        const width = try std.unicode.utf8CountCodepoints(l);
+        if (width > 78) {
+            std.debug.print("layering: src/usage.txt:{d} is {d} columns; help's text is at most 78\n", .{ n, width });
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
 test "fencedBlock takes the first block after its heading" {
     const doc = "# x\n\n## Usage\n\ntext\n```\na\n  b\n```\n\n```\nc\n```\n";
     try std.testing.expectEqualStrings("a\n  b\n", fencedBlock(doc, "\n## Usage\n").?);

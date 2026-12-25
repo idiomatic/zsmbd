@@ -760,7 +760,7 @@ test "usage for one command" {
     var w: Io.Writer = .fixed(&buf);
     try printUsage(&w, .hash);
     const s = w.buffered();
-    try std.testing.expect(std.mem.indexOf(u8, s, "a config-file user line") != null);
+    try std.testing.expect(std.mem.indexOf(u8, s, "config-file user line") != null);
     try std.testing.expect(std.mem.indexOf(u8, s, "hash [LOGIN]") != null);
     try std.testing.expect(std.mem.indexOf(u8, s, "share") == null);
     try std.testing.expect(Command.parse("share") == .share and Command.parse("shares") == null);

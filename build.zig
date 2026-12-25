@@ -123,7 +123,7 @@ pub fn build(b: *std.Build) void {
         .{ .args = &.{"--socket"}, .code = 2, .stderr = "zsmbd: --socket needs PATH or none\n" },
         .{ .args = &.{"bogus"}, .code = 2, .stderr = "zsmbd: unknown command bogus\n" },
         .{ .args = &.{ "help", "extra" }, .code = 2, .stderr = "usage: zsmbd" },
-        .{ .args = &.{ "share", "--help" }, .code = 0, .stdout = "  share NAME [PATH] [OPTION...]\n" },
+        .{ .args = &.{ "share", "--help" }, .code = 0, .stdout = "  share NAME [PATH] [OPTION...]   add it" },
         .{ .args = &.{"share"}, .code = 2, .stderr = "zsmbd: give --config FILE\n" },
         .{ .args = &.{ "--config", "-", "user" }, .code = 2, .stderr = "zsmbd: --config - works only with serve\n" },
         .{ .args = &.{"--version"}, .code = 0, .stdout = b.fmt("zsmbd {s}\n", .{@import("build.zig.zon").version}) },
