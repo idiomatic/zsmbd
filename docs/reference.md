@@ -57,16 +57,17 @@ Examples, in part:
                                   set, and web need it
   serve                           without --config: the store is in memory,
                                   ending with the run
-  --config - serve < zsmbd.conf   serve only: the file's lines from stdin, in
-                                  memory, unchangeable until serve exits
+  --config - serve --run-as ftp < zsmbd.conf
+                                  serve only: the file's lines from stdin, in
+                                  memory, unchangeable until serve exits; as
+                                  root, read before it binds its ports and
+                                  runs as ftp (with its groups), so ftp never
+                                  reads the file, as it must with --config
+                                  FILE; a root serve without --run-as warns
   serve --share 'tmp ./tmp ro'    ephemeral: a share line without its "share",
                                   repeatable, PATH maybe relative; in memory,
                                   unchangeable, and never a stored share's
                                   name
-  serve --run-as zsmbd            as root: binds its ports, then runs as zsmbd
-                                  (with its groups) before any request, so
-                                  zsmbd must read the --config file; a root
-                                  serve without --run-as warns
   user hal passwd < pw.txt        passwords come from stdin, one per line,
                                   unechoed at a terminal
   --socket /run/zsmbd.sock        where a running serve hears share, user, and
