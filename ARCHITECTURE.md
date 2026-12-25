@@ -484,9 +484,11 @@ file, other clients' included; POSIX lacks them, so the server keeps a
   held by the opens there that name it (`Open.lease_key`), with whether
   it holds read caching, its epoch, and the ParentLeaseKey it was made
   with; `releaseLease` drops one with its
-  last open (section 7.6).
+  last open (section 7.6). `max_node_leases` caps a connection's on one
+  file, since grants, breaks, and closes scan them under the lock.
 - **Lifetime:** created on first open, freed by `dropNodeIfUnused` at the
-  last close; all node operations hold the server lock.
+  last close; all node operations hold the server lock, but for the
+  atomic counts `reads` and `changing` (section 7.6).
 
 ### Change notification
 
@@ -509,6 +511,11 @@ file, other clients' included; POSIX lacks them, so the server keeps a
   the connection that caused them. Each needs a grant since the last,
   by a CREATE whose reply shares the stuck socket, so few wait; past
   `max_breaks`, or without memory, the holder is shut down instead.
+  While the connection's own task answers a frame that may grant a lease
+  (`holdBreaks`, from `takeLease` before it grants), the task skips
+  breaks (`breaks_held`); `releaseHeld`, after the reply is written,
+  starts it for them, so no break overtakes its grant. A stuck reply
+  holds them only until its write times out and drops the connection.
 - **Status:** completions report `STATUS_NOTIFY_ENUM_DIR` ("re-list"),
   which every client accepts; changes made directly on the host go
   unseen.
@@ -859,15 +866,22 @@ Commands:
     contexts, only `MxAc`, `QFid`, and `RqLs` are answered (asked on
     nearly every open); the rest are ignored ("not granted").
   - **Leases:** `takeLease`, once the open is registered, finds or adds
-    the node's entry for its connection and key and grants read caching
-    when asked, the file has no byte-range locks, and no change is under
-    way (`Node.changing`); V2 epochs count each grant and break.
-    `beginChange` runs before WRITE, end of file and allocation, copy
-    chunks, and an overwriting CREATE: under the server lock it clears
-    every other entry's read caching (`Breaks.collect`), refs its
-    connection, and counts the change; then, unlocked, it posts each a
-    break, and `endChange` uncounts the change once it's done, so no
-    lease granted in between caches the old data. LOCK collects its
+    the node's entry for its connection and key (past `max_node_leases`
+    keys, none: state 0) and grants read caching when asked, the file has
+    no byte-range locks, and no change is under way (`Node.changing`);
+    V2 epochs count each grant and break. `Node.reads` counts entries
+    with read caching. `beginChange` runs before WRITE, end of file and
+    allocation, copy chunks, and an overwriting CREATE: it counts the
+    change, then, if `reads` isn't 0, under the server lock clears every
+    other entry's read caching (`Breaks.collect`) and refs its
+    connection; then, unlocked, it posts each a break, and `endChange`
+    uncounts the change once it's done, so no lease granted in between
+    caches the old data. The counts are sequentially consistent atomics
+    so a change to a file nobody caches takes no lock: a grant
+    (`countRead`, under the lock) counts `reads` and then checks
+    `changing`, the change the reverse, so either the grant sees the
+    change or the change sees the grant and waits on the lock to break
+    it. LOCK collects its
     breaks under the hold that adds the locks, once they're all in, and
     posts them after; an unlock or a refused lock breaks nothing.
 - **READ and WRITE:** `pread`/`pwrite`, up to 4 MiB, uncached, after a

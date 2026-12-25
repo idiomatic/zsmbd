@@ -216,43 +216,9 @@ Inferred (depends on behavior not tried).
   or delete the client user's own files of those names. `deleteTree` is
   safe. Fix: open `zsmbd-bench` and `small` without following links,
   create with `.exclusive`, and work relative to the `small` handle.
-* **R53, a break can overtake the CREATE reply that granted its lease**
-  (Inferred): `takeLease` grants under the server lock
-  ([files.zig:816](src/smb/files.zig:816)), but the reply is written
-  later by the holder's task, after its whole compound; another
-  connection's `beginChange` in between queues a break that the
-  separate sender task ([conn.zig:404](src/smb/conn.zig:404)) may send
-  first. A client that finds no lease under the key ignores the break
-  (MS-SMB2 3.2.5.19.2), then trusts the reply's `READ_CACHING` and reads
-  stale data until it closes the file. No attacker is needed: any
-  writer on another connection. Linux matches pending opens by key;
-  macOS and Windows untried. Fix: mark a new grant pending until its
-  reply is written, and have the reply's writer post a break held for
-  it; or send breaks from the holder's own task after its reply.
 
 **Low**
 
-* **R54, lease lists grow under the server lock** (Read): one
-  connection can hold up to `max_files` (16,384) leases on one file,
-  one key per open, and every other client's WRITE, LOCK, or truncation
-  of it scans them twice under the global lock
-  ([files.zig:851](src/smb/files.zig:851)), as `takeLease` and
-  `releaseLease` do ([files.zig:822](src/smb/files.zig:822),
-  [files.zig:909](src/smb/files.zig:909)); every WRITE also takes the
-  lock twice more even with no leases. Fix: count read leases on
-  `Node`, skipping the lock at 0; cap leases per connection per node
-  (8, say), past which a CREATE gets state 0; record the cap.
-* **R55, the unsealed-breaks `Limit:` understates it** (Read): an
-  on-path attacker can also drop a break, leaving the client's cache
-  stale until it closes the file, on signed sessions too
-  ([reference.md:103](docs/reference.md:103)); and zsmbd sends
-  SessionId 0 where Samba sends the session's. Fix: say so.
-* **R56, a read-only user can turn off leasing on a file** (Read): one
-  held byte-range lock stops all grants on the file, and each LOCK
-  breaks the leases ([files.zig:829](src/smb/files.zig:829)); MS-FSA
-  2.1.4.12 breaks on LOCK too, while refusing grants is zsmbd's choice.
-  Performance only (Linux back to one READ at a time). Fix: a `Limit:`
-  beside Leases.
 * **R57, bench's reads follow links too** (Inferred, as R52):
   `zsmbd-bench.txt` and `zsmbd-bench.bin`
   ([root.zig:200](src/bench/root.zig:200),
@@ -267,12 +233,7 @@ Inferred (depends on behavior not tried).
   network and hang the test. Fix: add `--smb 127.0.0.1:0`.
 * **R59, SECURITY.md misses the new boundaries**: no Trust rows for a
   share's server as bench sees it or for users who can write seed's
-  DIR; the File commands row omits lease contexts (exactly 32 or 52
-  bytes, one per CREATE); the limits omit `max_breaks`.
-* **R60, `startWriteback` trusts its caller's range**
-  ([vfs.zig:482](src/smb/vfs.zig:482)): it casts `off` and `len` to
-  `i64` unchecked, safe only because `pwriteAll`'s `checkRange` ran
-  first; it's `pub`. Fix: `try checkRange(off, len)`.
+  DIR.
 
 Checked and fine: lease context parsing; connection references held
 across the lock in `Breaks`; lock order (no lock across socket I/O, no
@@ -282,7 +243,7 @@ against MS-SMB2 3.3.4.7; handshake's early refusal (which removes a
 password oracle); `relay`'s escaping and bounds; `/proc` parsing;
 `readPassword`'s wiping and echo; the store's fail-closed `Health`; the
 control socket's C1 refusal. Not covered: anything run (tests, fuzzing,
-clients' handling of R53's early break), Android's `sync_file_range`,
+clients' handling of an early break), Android's `sync_file_range`,
 and code from before `709bcb4`.
 
 From the code review of `ccfc578` (2026-12-25, covering

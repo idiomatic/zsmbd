@@ -81,12 +81,17 @@ pub const Node = struct {
     is_dir: bool,
     opens: std.ArrayList(*Open) = .empty,
     locks: std.ArrayList(Lock) = .empty,
-    /// At most one per open, so bounded by `opens`.
+    /// At most one per open, and `max_node_leases` per connection.
     leases: std.ArrayList(Lease) = .empty,
+    /// How many of `leases` hold `READ_CACHING`, or are about to; written
+    /// under the server lock, read without it, so a change to a file
+    /// nobody caches takes no lock (`files.beginChange`).
+    reads: std.atomic.Value(u32) = .init(0),
     /// Changes to the data under way, each past its lease breaks but not
     /// yet done; while any is, no read lease is granted, since its holder
-    /// could cache what's about to change and hear no break.
-    changing: u32 = 0,
+    /// could cache what's about to change and hear no break. Changed
+    /// without the server lock.
+    changing: std.atomic.Value(u32) = .init(0),
     /// A delete is pending: the host path of the name to remove at the
     /// last close, that of the open that asked (`Open.namePath`), so one
     /// hard link's delete removes no other.

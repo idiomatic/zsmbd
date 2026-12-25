@@ -118,6 +118,11 @@ pub const max_node_locks = 4_096;
 /// file's `max_node_locks`.
 pub const max_open_locks = 1_024;
 
+/// Leases (lease keys) one connection may hold on one file, which every
+/// grant, break, and close scans under the server lock; a client uses one
+/// key per file, so past it a CREATE gets none.
+pub const max_node_leases = 8;
+
 pub const Ctx = struct {
     conn: *Conn,
     session: *Session,
@@ -555,7 +560,7 @@ fn create(ctx: *Ctx, msg: []const u8, b: []const u8, out: *Buf) !Reply {
     if (p.trunc) {
         try beginChange(ctx.srv(), o);
         const truncated = vfs.truncate(o.fd, 0);
-        endChange(ctx.srv(), o);
+        endChange(o);
         truncated catch |e| {
             closeOpen(ctx.conn, o);
             return st(vfs.status(e));
@@ -814,23 +819,42 @@ const Granted = struct { req: LeaseRequest, state: u32, epoch: u16, parent: ?[16
 /// Give `o`, registered, the lease `req` names on its file, made if it's
 /// new: `READ_CACHING` when asked for, else none (MS-SMB2 3.3.5.9.8,
 /// 3.3.5.9.11). Not while the file has byte-range locks, which a cached
-/// read would bypass.
+/// read would bypass, nor past the connection's `max_node_leases` on it.
 fn takeLease(srv: *Server, o: *Open, req: LeaseRequest) !Granted {
+    const want = req.state & proto.LeaseState.read_caching != 0;
+    // Before the grant, so no break queued after it overtakes the reply.
+    if (want) o.conn.holdBreaks();
     srv.lock();
     defer srv.unlock();
     const n = o.node.?;
+    var others: usize = 0;
     const l = for (n.leases.items) |*l| {
-        if (l.conn == o.conn and std.mem.eql(u8, &l.key, &req.key)) break l;
+        if (l.conn != o.conn) continue;
+        if (std.mem.eql(u8, &l.key, &req.key)) break l;
+        others += 1;
     } else l: {
+        if (others >= max_node_leases) return .{ .req = req, .state = 0, .epoch = req.epoch, .parent = req.parent };
         try n.leases.append(srv.gpa, .{ .conn = o.conn, .key = req.key, .read = false, .v2 = req.v2, .epoch = req.epoch, .parent = req.parent });
         break :l &n.leases.items[n.leases.items.len - 1];
     };
     o.lease_key = req.key;
-    if (!l.read and req.state & proto.LeaseState.read_caching != 0 and n.locks.items.len == 0 and n.changing == 0) {
+    if (!l.read and want and n.locks.items.len == 0 and countRead(n)) {
         l.read = true;
         if (l.v2) l.epoch +%= 1;
     }
     return .{ .req = req, .state = if (l.read) proto.LeaseState.read_caching else 0, .epoch = l.epoch, .parent = l.parent };
+}
+
+/// Under the server lock: count a read lease about to be granted on `n`,
+/// unless a change is under way. `beginChange` counts its change, then
+/// reads `reads`, without the lock; in that order on both sides, one sees
+/// the other: a change counted first stops the grant, and one counted
+/// after sees `reads`, so takes the lock and breaks the grant.
+fn countRead(n: *Node) bool {
+    _ = n.reads.fetchAdd(1, .seq_cst);
+    if (n.changing.load(.seq_cst) == 0) return true;
+    _ = n.reads.fetchSub(1, .seq_cst);
+    return false;
 }
 
 /// Whether lease `l` is the one `o` was opened under.
@@ -850,6 +874,7 @@ const Breaks = struct {
     /// (a write, a byte-range lock, setting the end of file or
     /// allocation, an overwriting open). All or nothing.
     fn collect(br: *Breaks, gpa: Allocator, n: *Node, o: *const Open) !void {
+        if (n.reads.load(.monotonic) == 0) return;
         var count: usize = 0;
         for (n.leases.items) |*l| {
             if (l.read and !ownLease(l, o)) count += 1;
@@ -858,6 +883,7 @@ const Breaks = struct {
         for (n.leases.items) |*l| {
             if (!l.read or ownLease(l, o)) continue;
             l.read = false;
+            _ = n.reads.fetchSub(1, .monotonic);
             if (l.v2) l.epoch +%= 1;
             // Held past the lock, which is all that keeps the holder's
             // opens, and so the connection, alive.
@@ -880,28 +906,29 @@ const Breaks = struct {
 
 /// Before `o` changes its file's data: break the other read leases on it,
 /// and grant none until `endChange`, which the caller must call once the
-/// change is done or failed.
+/// change is done or failed (and not when this fails). Without the server
+/// lock when nobody holds a read lease on the file (`countRead`).
 fn beginChange(srv: *Server, o: *const Open) !void {
+    const n = o.node orelse return;
+    _ = n.changing.fetchAdd(1, .seq_cst);
+    if (n.reads.load(.seq_cst) == 0) return;
     var br: Breaks = .{};
     {
         srv.lock();
         defer srv.unlock();
-        const n = o.node orelse return;
         br.collect(srv.gpa, n, o) catch |e| {
             br.list.deinit(srv.gpa);
+            _ = n.changing.fetchSub(1, .seq_cst);
             return e;
         };
-        n.changing += 1;
     }
     br.post(srv.gpa);
 }
 
 /// The change `beginChange` announced is over.
-fn endChange(srv: *Server, o: *const Open) void {
-    srv.lock();
-    defer srv.unlock();
+fn endChange(o: *const Open) void {
     const n = o.node orelse return;
-    n.changing -= 1;
+    _ = n.changing.fetchSub(1, .seq_cst);
 }
 
 /// Under the server lock, as `o` leaves node `n`: end its lease when no
@@ -912,6 +939,7 @@ fn releaseLease(n: *Node, o: *const Open) void {
         if (x.conn == o.conn and x.lease_key != null and std.mem.eql(u8, &x.lease_key.?, &k)) return;
     }
     for (n.leases.items, 0..) |*l, i| if (ownLease(l, o)) {
+        if (l.read) _ = n.reads.fetchSub(1, .monotonic);
         _ = n.leases.swapRemove(i);
         return;
     };
@@ -1226,7 +1254,7 @@ fn write(ctx: *Ctx, msg: []const u8, b: []const u8, out: *Buf) !Reply {
             if (off == std.math.maxInt(u64)) off = (try vfs.statFd(o.fd)).size;
             if (lockConflict(ctx.srv(), o, off, len, .write)) return st(Status.file_lock_conflict);
             try beginChange(ctx.srv(), o);
-            defer endChange(ctx.srv(), o);
+            defer endChange(o);
             try vfs.pwriteAll(o.fd, data, off);
             if (flags & 1 != 0 or o.create_options & CreateOptions.write_through != 0) try vfs.sync(o.fd) else vfs.startWriteback(o.fd, off, len) catch {};
             o.position = off + len;
@@ -1773,7 +1801,7 @@ fn setFile(ctx: *Ctx, o: *Open, class: u8, data: []const u8) !?u32 {
             const v = wire.get64(data, 0);
             if (class == FileInfo.allocation and v >= (try vfs.statFd(o.fd)).size) return null;
             try beginChange(ctx.srv(), o);
-            defer endChange(ctx.srv(), o);
+            defer endChange(o);
             try vfs.truncate(o.fd, v);
             o.modified = true;
         },
@@ -2323,7 +2351,7 @@ fn copyChunk(ctx: *Ctx, dst: *Open, dst_rights: u32, input: []const u8, out: *Bu
     if (dst.access & dst_rights != dst_rights) return st(Status.access_denied);
 
     try beginChange(srv, dst);
-    defer endChange(srv, dst);
+    defer endChange(dst);
     const buf = try gpa.alloc(u8, max_chunk_size);
     defer gpa.free(buf);
     var written: u32 = 0;
@@ -2869,10 +2897,10 @@ test "a read lease is granted only on a file, and only when asked for" {
     try beginChange(&f.srv, w);
     const during = try f.createLeased("f", Disposition.open, 0, proto.OplockLevel.lease, @splat(0xF1), true);
     try testing.expectEqual(@as(?u32, 0), during.state);
-    endChange(&f.srv, w);
+    endChange(w);
     const after = try f.createLeased("f", Disposition.open, 0, proto.OplockLevel.lease, @splat(0xF1), true);
     try testing.expectEqual(@as(?u32, proto.LeaseState.read_caching), after.state);
-    try testing.expectEqual(@as(u32, 0), w.node.?.changing);
+    try testing.expectEqual(@as(u32, 0), w.node.?.changing.load(.monotonic));
     // A lock that fails, and an unlock, change nothing, so break nothing.
     const holder = try f.createLeased("g", Disposition.create, 0, proto.OplockLevel.lease, @splat(0x61), true);
     try testing.expectEqual(Status.success, try f.lockRange(holder.fid, 0, 1, proto.LockFlags.exclusive | proto.LockFlags.fail_immediately));
@@ -2989,6 +3017,8 @@ test "another open's change breaks a read lease, and its own don't" {
     const share = ShareAccess.read | ShareAccess.write;
 
     const held = try f.createLeased("a", Disposition.create, 0, proto.OplockLevel.lease, key, true);
+    // As `answerFrame` does once the CREATE's reply is written.
+    f.conn.releaseHeld();
     const n = f.conn.opens.map.get(held.fid.volatile_).?.node.?;
     // Its own writes, locks, and truncations keep it.
     try testing.expectEqual(Status.success, try f.write(held.fid, 0, "one"));
@@ -3040,6 +3070,7 @@ test "another open's change breaks a read lease, and its own don't" {
         try testing.expect(!n.leases.items[0].read);
 
         const back = try f.createLeased("a", Disposition.open, 0, proto.OplockLevel.lease, key, true);
+        f.conn.releaseHeld();
         epoch += 1;
         try testing.expectEqual(epoch, back.epoch);
         try testing.expectEqual(Status.success, try f.close(back.fid));
@@ -3047,6 +3078,101 @@ test "another open's change breaks a read lease, and its own don't" {
     try f.srv.group.await(io);
     try testing.expectEqual(@as(usize, 0), f.conn.breaks.items.len);
     try testing.expectEqual(@as(u32, 1), f.conn.refs.load(.acquire));
+}
+
+test "a lease break waits for the reply that granted the lease" {
+    // MS-SMB2 3.2.5.19.2: a client ignores a break for a lease it doesn't
+    // hold yet; docs/reference.md, Protocol, Lease breaks: none goes out
+    // before the reply that granted the lease.
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const addr: std.Io.net.IpAddress = try .parse("127.0.0.1", 0);
+    var listener = try addr.listen(io, .{});
+    defer listener.deinit(io);
+    const client = try listener.socket.address.connect(io, .{ .mode = .stream });
+    defer client.close(io);
+    f.conn.stream = try listener.accept(io);
+    defer f.conn.stream.close(io);
+    var r = client.reader(io, &.{});
+    var other: Conn = .{ .gpa = gpa, .srv = &f.srv, .id = 2, .stream = undefined };
+    defer {
+        closeEveryOpen(&other);
+        other.opens.map.deinit(gpa);
+    }
+    const key: [16]u8 = @splat(0xA1);
+    f.ctx.conn = &other;
+    const w = try f.create("a", rw, ShareAccess.read | ShareAccess.write, Disposition.create, 0);
+    f.ctx.conn = f.conn;
+
+    // Granted, its reply not yet written; another connection writes.
+    const held = try f.createLeased("a", Disposition.open, 0, proto.OplockLevel.lease, key, true);
+    try testing.expectEqual(@as(?u32, proto.LeaseState.read_caching), held.state);
+    const reply = try gpa.dupe(u8, f.out.items());
+    defer gpa.free(reply);
+    f.ctx.conn = &other;
+    try testing.expectEqual(Status.success, try f.write(w.fid, 0, "two"));
+    f.ctx.conn = f.conn;
+    // Whatever the sender task does, it has done.
+    try f.srv.group.await(io);
+    try testing.expectEqual(@as(usize, 1), f.conn.breaks.items.len);
+
+    // As `answerFrame` writes the reply, then releases what it held.
+    try f.conn.writeFrame(reply, null);
+    f.conn.releaseHeld();
+    var len: [4]u8 = undefined;
+    try r.interface.readSliceAll(&len);
+    try testing.expectEqual(@as(u32, @intCast(reply.len)), std.mem.readInt(u32, &len, .big));
+    const got = try gpa.alloc(u8, reply.len);
+    defer gpa.free(got);
+    try r.interface.readSliceAll(got);
+    try testing.expectEqualSlices(u8, reply, got);
+    var buf: [4 + hdr + 44]u8 = undefined;
+    try r.interface.readSliceAll(&buf);
+    const m = buf[4..];
+    try testing.expectEqual(@backingInt(proto.Command.oplock_break), wire.get16(m, 12));
+    try testing.expectEqualSlices(u8, &key, m[hdr + 8 ..][0..16]);
+    try f.srv.group.await(io);
+    try testing.expectEqual(@as(u32, 1), f.conn.refs.load(.acquire));
+}
+
+test "a connection holds at most max_node_leases leases on a file" {
+    // docs/reference.md, Protocol, Lease keys: past it, a CREATE gets lease
+    // state 0, not an error.
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var fids: [max_node_leases + 1]FileId = undefined;
+    for (&fids, 0..) |*fid, i| {
+        const l = try f.createLeased("a", Disposition.open_if, 0, proto.OplockLevel.lease, @splat(@intCast(i)), true);
+        fid.* = l.fid;
+        try testing.expectEqual(proto.OplockLevel.lease, l.oplock);
+        const want: u32 = if (i < max_node_leases) proto.LeaseState.read_caching else 0;
+        try testing.expectEqual(@as(?u32, want), l.state);
+    }
+    const n = f.conn.opens.map.get(fids[0].volatile_).?.node.?;
+    try testing.expectEqual(@as(usize, max_node_leases), n.leases.items.len);
+    try testing.expectEqual(@as(u32, max_node_leases), n.reads.load(.monotonic));
+    // A key it holds is still answered; another connection's are its own.
+    const again = try f.createLeased("a", Disposition.open, 0, proto.OplockLevel.lease, @splat(0), true);
+    try testing.expectEqual(@as(?u32, proto.LeaseState.read_caching), again.state);
+    var other: Conn = .{ .gpa = testing.allocator, .srv = &f.srv, .id = 2, .stream = undefined };
+    defer {
+        closeEveryOpen(&other);
+        other.opens.map.deinit(testing.allocator);
+    }
+    f.ctx.conn = &other;
+    const theirs = try f.createLeased("a", Disposition.open, 0, proto.OplockLevel.lease, @splat(0x77), true);
+    try testing.expectEqual(@as(?u32, proto.LeaseState.read_caching), theirs.state);
+    try testing.expectEqual(Status.success, try f.close(theirs.fid));
+    f.ctx.conn = f.conn;
+    // A lease that ends gives back its count, and its room.
+    try testing.expectEqual(Status.success, try f.close(fids[1]));
+    try testing.expectEqual(@as(u32, max_node_leases - 1), n.reads.load(.monotonic));
+    const room = try f.createLeased("a", Disposition.open, 0, proto.OplockLevel.lease, @splat(0x99), true);
+    try testing.expectEqual(@as(?u32, proto.LeaseState.read_caching), room.state);
 }
 
 test "names that leave the share are refused" {
@@ -3240,7 +3366,7 @@ test "on a case-insensitive file system, a rename moves every spelling's handles
     const r = dispatch(&f.ctx, .change_notify, &msg, &f.out);
     try testing.expectEqual(Status.pending, r.status);
     _ = try f.conn.queueNotify(r.notify.?);
-    f.conn.releaseNotifies();
+    f.conn.releaseHeld();
     defer {
         for (f.conn.notifies.items) |x| gpa.free(x.dir_path);
         f.conn.notifies.clearRetainingCapacity();

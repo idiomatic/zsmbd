@@ -278,7 +278,8 @@ pub const Conn = struct {
     /// so later writes (pending notifies completed at stop) fail quietly.
     /// Under `write_mutex`.
     write_failed: bool = false,
-    /// Protects `notifies`, `outbox`, `breaks`, `posting`, and `next_async`.
+    /// Protects `notifies`, `outbox`, `breaks`, `breaks_held`, `posting`,
+    /// and `next_async`.
     notify_mutex: Io.Mutex = .init,
     notifies: std.ArrayList(Notify) = .empty,
     /// Completions another connection caused, oldest first, for this
@@ -290,6 +291,11 @@ pub const Conn = struct {
     /// connection's (or this one's) request broke this connection's lease.
     /// At most `max_breaks`.
     breaks: std.ArrayList(LeaseBreak) = .empty,
+    /// The frame being answered may grant a lease (`holdBreaks`), so
+    /// `breaks` wait until its reply is written (`releaseHeld`): a client
+    /// ignores a break for a lease it hasn't yet been granted (MS-SMB2
+    /// 3.2.5.19.2), then trusts the grant.
+    breaks_held: bool = false,
     /// A `drainOutbox` task is running (and holds a reference).
     posting: bool = false,
     next_async: u64 = 1,
@@ -393,6 +399,14 @@ pub const Conn = struct {
         if (start) c.startSender();
     }
 
+    /// From the connection's own task, before it grants a lease: hold
+    /// breaks until the frame's reply is written.
+    pub fn holdBreaks(c: *Conn) void {
+        c.notify_mutex.lockUncancelable(c.srv.io);
+        defer c.notify_mutex.unlock(c.srv.io);
+        c.breaks_held = true;
+    }
+
     /// Under `notify_mutex`: whether the caller is to start the sender
     /// task, none running.
     fn claimSender(c: *Conn) bool {
@@ -423,7 +437,7 @@ pub const Conn = struct {
             const next: union(enum) { lease: LeaseBreak, notify: Notify } = blk: {
                 c.notify_mutex.lockUncancelable(c.srv.io);
                 defer c.notify_mutex.unlock(c.srv.io);
-                if (c.breaks.items.len > 0) break :blk .{ .lease = c.breaks.orderedRemove(0) };
+                if (c.breaks.items.len > 0 and !c.breaks_held) break :blk .{ .lease = c.breaks.orderedRemove(0) };
                 if (c.outbox.items.len == 0) {
                     c.posting = false;
                     return;
@@ -545,13 +559,16 @@ pub const Conn = struct {
     }
 
     /// The frame's responses, interim ones included, are written: send the
-    /// completions that came meanwhile, so none overtakes its interim.
-    pub fn releaseNotifies(c: *Conn) void {
+    /// completions that came meanwhile, so none overtakes its interim, and
+    /// start the sender for the lease breaks held meanwhile.
+    pub fn releaseHeld(c: *Conn) void {
         var done: std.ArrayList(Notify) = .empty;
         defer freeNotifies(c.gpa, &done);
-        {
+        const start = blk: {
             c.notify_mutex.lockUncancelable(c.srv.io);
             defer c.notify_mutex.unlock(c.srv.io);
+            const held = c.breaks_held;
+            c.breaks_held = false;
             var i: usize = 0;
             while (i < c.notifies.items.len) {
                 const n = &c.notifies.items[i];
@@ -564,8 +581,10 @@ pub const Conn = struct {
                     _ = secret.swapRemove(Notify, &c.notifies, i);
                 } else i += 1;
             }
-        }
+            break :blk held and c.breaks.items.len > 0 and c.claimSender();
+        };
         for (done.items) |n| c.sendAsync(n) catch {};
+        if (start) c.startSender();
     }
 
     /// Send the final response of an asynchronous CHANGE_NOTIFY, with the
@@ -944,7 +963,7 @@ fn answerFrame(c: *Conn, frame: []const u8, out: *Buf) bool {
         if (e != error.WriteFailed) c.srv.log(c.id, .smb, "dropped: {s}", .{@errorName(e)});
         return false;
     };
-    c.releaseNotifies();
+    c.releaseHeld();
     recycle(out);
     return reply.keep;
 }
@@ -1887,7 +1906,7 @@ test "a plain CANCEL leaves a sealed notify alone" {
     defer t.deinit();
     const gpa = testing.allocator;
     _ = try t.conn.queueNotify(.{ .async_id = 0, .msg_id = 9, .session_id = 7, .tree_id = 3, .volatile_id = 1, .dir_path = try gpa.dupeSentinel(u8, "/srv/data", 0), .watch_tree = false, .protection = .{ .seal = @splat(0) } });
-    t.conn.releaseNotifies();
+    t.conn.releaseHeld();
     // Naming a session that doesn't exist, by message ID.
     var m: [hdr + 4]u8 = @splat(0);
     testHeader(&m, .cancel, 9, 0, 0);
@@ -2518,7 +2537,7 @@ test "another connection's change never waits on a watcher's socket" {
     t.conn.stream = try listener.accept(io);
     defer t.conn.stream.close(io);
     _ = try t.conn.queueNotify(.{ .async_id = 0, .msg_id = 9, .session_id = 7, .tree_id = 3, .volatile_id = 1, .dir_path = try gpa.dupeSentinel(u8, "/srv/data", 0), .watch_tree = false, .protection = .none });
-    t.conn.releaseNotifies();
+    t.conn.releaseHeld();
 
     // The watcher's writer is stuck (as on a client that stopped reading).
     t.conn.write_mutex.lockUncancelable(io);

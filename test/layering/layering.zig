@@ -364,6 +364,7 @@ const stated = [_]Stated{
     .{ .section = "Resource limits", .term = "Sessions, trees, and notifies", .before = "", .file = "src/smb/handshake.zig", .name = "max_sessions", .after = " sessions" },
     .{ .section = "Resource limits", .term = "Sessions, trees, and notifies", .before = ", ", .file = "src/smb/handshake.zig", .name = "max_trees", .after = " trees per session" },
     .{ .section = "Resource limits", .term = "Sessions, trees, and notifies", .before = "and ", .file = "src/smb/conn.zig", .name = "max_notifies", .after = " pending" },
+    .{ .section = "Protocol", .term = "Lease keys", .before = "at most ", .file = "src/smb/files.zig", .name = "max_node_leases", .after = " leases on one file" },
     .{ .section = "Protocol", .term = "Lease breaks", .before = "no memory, or ", .file = "src/smb/conn.zig", .name = "max_breaks", .after = " already" },
     .{ .section = "Resource limits", .term = "Frames", .before = "within ", .file = "src/smb/server.zig", .name = "default_timeout", .after = " s plus" },
     .{ .section = "Resource limits", .term = "Frames", .before = "at ", .file = "src/smb/server.zig", .name = "min_frame_rate", .unit = KiB, .after = " KiB/s" },

@@ -444,7 +444,7 @@ pub fn renameNewEntry(from: Entry, to: Entry) Error!void {
 }
 
 /// Offsets and sizes come from clients; POSIX takes a signed 64-bit off_t.
-fn checkRange(off: u64, len: usize) Error!void {
+fn checkRange(off: u64, len: u64) Error!void {
     const max: u64 = std.math.maxInt(i64);
     if (off > max or len > max - off) return error.Invalid;
 }
@@ -479,6 +479,7 @@ extern "c" fn sync_file_range(fd: c_int, off: i64, n: i64, flags: c_uint) c_int;
 /// fsync finds them written; elsewhere nothing. Best effort: callers
 /// ignore a failure, which leaves the data to the kernel's own writeback.
 pub fn startWriteback(fd: Fd, off: u64, len: u64) Error!void {
+    try checkRange(off, len);
     // A length of 0 would mean "to the end of the file".
     if (!is_linux or len == 0) return;
     const sync_file_range_write = 2;
@@ -1590,6 +1591,7 @@ test "client offsets beyond off_t are refused, not trapped" {
     try std.testing.expectError(error.Invalid, pread(-1, &.{}, std.math.maxInt(u64)));
     try std.testing.expectError(error.Invalid, pwriteAll(-1, "x", std.math.maxInt(i64)));
     try std.testing.expectError(error.Invalid, truncate(-1, 1 << 63));
+    try std.testing.expectError(error.Invalid, startWriteback(-1, std.math.maxInt(i64), 1));
 }
 
 test "times NT can't hold saturate rather than trap" {
