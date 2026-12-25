@@ -402,6 +402,23 @@ Findings:
   Writeback): 3 GiB `dd bs=1M conv=fsync` from 152 to 269 MB/s, and
   `write-seq` from 145.7 to 272.6 MiB/s unsigned, 142.0 to 261.5 signed,
   and 126.4 to 226.9 encrypted, with the sysctl at its default.
+* **Loopback ceiling:** monolith serving itself over 127.0.0.1
+  (2026-12-25, at `ec5ca5e`, ReleaseSafe x86_64 with hardware AES; the
+  share on btrfs on NVMe, the 1 GiB file in the page cache; one run
+  each, reseeded between), `zsmbd bench run` with `actimeo=0`, so the
+  CPU is the only limit, shared by server and client:
+
+  | Session | write-seq (MiB/s) | read-seq (MiB/s) | create-small (files/s) | stat-small (files/s) | stat p50 / p99 (µs) |
+  |---|---|---|---|---|---|
+  | Unsigned | 1,559.7 | 989.4 | 5,000.1 | 15,572.9 | 38.3 / 44.6 |
+  | Signed (AES-CMAC, inferred) | 495.3 | 421.0 | 4,800.4 | 7,030.6 | 44.2 / 52.8 |
+  | Encrypted (AES-128-GCM) | 642.9 | 504.7 | 4,803.6 | 13,658.3 | 45.6 / 53.1 |
+
+  So the 2.5GbE runs above were the link's; on 10GbE (about 1,100
+  MiB/s), unsigned reads would come near it, while signing and
+  encryption would hold an i9 to 420–640 MiB/s, and an N150 to less
+  (unmeasured). Signed is the slowest, as in P3: Linux's client signs
+  with AES-CMAC.
 * **P6. Linux opens and reads small files at about 22 a second:**
   `zsmbd bench run` from Alpine (2026-12-24, at 0.5.0), signed and
   encrypted alike: `read-small` 23.2 and 20.9 files/s, about 45 ms to
