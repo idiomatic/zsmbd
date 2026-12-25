@@ -6,6 +6,7 @@
 //! only, so zsmbw (test/clients) runs the same code on Windows.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const Dir = Io.Dir;
 const Allocator = std.mem.Allocator;
@@ -116,6 +117,9 @@ pub fn describe(e: anyerror) []const u8 {
         error.AccessDenied, error.PermissionDenied => "permission denied",
         error.NoSpaceLeft => "no space left on the share",
         error.WrongCount => "the listing missed files the run made",
+        error.SymLinkLoop => "it is a symbolic link, which bench doesn't follow in the share",
+        error.NotRegular => "it isn't a regular file",
+        error.UnsafeDir => "another user owns it or can write it, so could swap in a link; seed a directory only you (or root) own and can write (chmod go-w)",
         else => @errorName(e),
     };
 }
@@ -128,21 +132,25 @@ fn fill(buf: []u8) void {
 }
 
 /// Writes `o.mib` MiB to `o.path`/zsmbd-bench.bin, and this host's
-/// facts to zsmbd-bench.txt, replacing them, and makes `o.path` (and its
-/// parents) if missing.
+/// facts to zsmbd-bench.txt, each written aside and renamed over the
+/// name, so a link planted there is replaced, never written through;
+/// makes `o.path` (and its parents) if missing, and refuses it if
+/// another user owns it or can write it (`ownDir`).
 pub fn seed(gpa: Allocator, io: Io, o: Options, tool: Tool, why: *Failure) !void {
     why.step = o.path;
-    const dir = try Dir.cwd().createDirPathOpen(io, o.path, .{});
+    const dir = try Dir.cwd().createDirPathOpen(io, o.path, .{ .permissions = new_dir });
     defer dir.close(io);
+    try ownDir(io, dir);
     const buf = try gpa.alloc(u8, 1 << 20);
     defer gpa.free(buf);
     fill(buf);
     why.step = "write " ++ seed_name;
     {
-        const f = try dir.createFile(io, seed_name, .{});
-        defer f.close(io);
-        for (0..o.mib) |_| try f.writeStreamingAll(io, buf);
-        try f.sync(io);
+        var af = try dir.createFileAtomic(io, seed_name, .{ .replace = true });
+        defer af.deinit(io);
+        for (0..o.mib) |_| try af.file.writeStreamingAll(io, buf);
+        try af.file.sync(io);
+        try af.replace(io);
     }
     why.step = "write " ++ info_name;
     var ib: [max_info]u8 = undefined;
@@ -156,7 +164,78 @@ pub fn seed(gpa: Allocator, io: Io, o: Options, tool: Tool, why: *Failure) !void
     if (try host.writeFs(&w, "", zpath, &nb)) |fs| if (fs.in_memory)
         tool.note("warning: {s} is in memory ({s}), so write-seq won't reach a disk; seed a folder on one, such as /var/tmp/bench", .{ o.path, fs.name });
     try host.writeTime(io, &w, "", "seeded-at");
-    try dir.writeFile(io, .{ .sub_path = info_name, .data = w.buffered() });
+    var af = try dir.createFileAtomic(io, info_name, .{ .replace = true });
+    defer af.deinit(io);
+    try af.file.writeStreamingAll(io, w.buffered());
+    try af.replace(io);
+}
+
+/// The mode `seed` makes a missing DIR with, so a umask of 002 doesn't
+/// leave it one `ownDir` refuses.
+const new_dir: Dir.Permissions = if (builtin.os.tag == .windows) .default_dir else .fromMode(0o755);
+
+/// error.UnsafeDir unless `dir` is owned by this process's user or root,
+/// and no group or others may write it: in any other, a user could swap
+/// a link in for the temporary file before its rename. POSIX only;
+/// Windows' ACLs aren't checked.
+fn ownDir(io: Io, dir: Dir) !void {
+    if (builtin.os.tag == .windows) return;
+    const mode = (try dir.stat(io)).permissions.toMode();
+    if (!dirTrusted(try ownerOf(dir), mode, euid())) return error.UnsafeDir;
+}
+
+fn dirTrusted(owner: std.posix.uid_t, mode: std.posix.mode_t, self: std.posix.uid_t) bool {
+    return (owner == self or owner == 0) and mode & 0o022 == 0;
+}
+
+/// statx(2) on Linux, where Zig's libc bindings have no `fstat`, and
+/// zsmbw links no libc; fstat(2) elsewhere.
+fn ownerOf(dir: Dir) !std.posix.uid_t {
+    if (builtin.os.tag == .linux) {
+        const linux = std.os.linux;
+        var st: linux.Statx = undefined;
+        return switch (linux.errno(linux.statx(dir.handle, "", linux.AT.EMPTY_PATH, .{ .UID = true }, &st))) {
+            .SUCCESS => st.uid,
+            else => error.UnsafeDir,
+        };
+    }
+    var st: std.c.Stat = undefined;
+    if (std.c.fstat(dir.handle, &st) != 0) return error.UnsafeDir;
+    return st.uid;
+}
+
+fn euid() std.posix.uid_t {
+    return if (builtin.os.tag == .linux) std.os.linux.geteuid() else std.c.geteuid();
+}
+
+/// `name` in `dir` opened for reading only if it is a regular file: never
+/// through a symbolic link, and without waiting for a FIFO's writer.
+/// error.NotRegular for anything else.
+fn openRegular(io: Io, dir: Dir, name: []const u8) !Io.File {
+    const f: Io.File = if (builtin.os.tag == .windows)
+        try dir.openFile(io, name, .{ .follow_symlinks = false, .allow_directory = false })
+    else f: {
+        // Not through `Io`, which can't open without waiting.
+        const fd = std.posix.openat(dir.handle, name, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true, .NOCTTY = true }, 0) catch |e| switch (e) {
+            error.IsDir => return error.NotRegular,
+            else => return e,
+        };
+        break :f .{ .handle = fd, .flags = .{ .nonblocking = false } };
+    };
+    errdefer f.close(io);
+    if ((try f.stat(io)).kind != .file) return error.NotRegular;
+    if (builtin.os.tag != .windows) try blocking(f.handle);
+    return f;
+}
+
+/// Clears O_NONBLOCK, which `Io` doesn't expect.
+fn blocking(fd: std.posix.fd_t) !void {
+    const sys = std.posix.system;
+    const fl = sys.fcntl(fd, sys.F.GETFL, @as(usize, 0));
+    if (std.posix.errno(fl) != .SUCCESS) return error.NotRegular;
+    const nonblock: usize = @as(u32, @bitCast(std.posix.O{ .NONBLOCK = true }));
+    const set = sys.fcntl(fd, sys.F.SETFL, @as(usize, @intCast(fl)) & ~nonblock);
+    if (std.posix.errno(set) != .SUCCESS) return error.NotRegular;
 }
 
 /// Prints the server's facts, `text` (zsmbd-bench.txt, which whoever
@@ -197,7 +276,7 @@ pub fn run(gpa: Allocator, io: Io, o: Options, tool: Tool, out: *Io.Writer, why:
     const share = try Dir.cwd().openDir(io, o.path, .{});
     defer share.close(io);
     why.step = "read " ++ info_name;
-    if (share.openFile(io, info_name, .{})) |f| {
+    if (openRegular(io, share, info_name)) |f| {
         defer f.close(io);
         var ib: [max_info]u8 = undefined;
         var n: usize = 0;
@@ -224,7 +303,7 @@ pub fn run(gpa: Allocator, io: Io, o: Options, tool: Tool, out: *Io.Writer, why:
     why.step = "make " ++ work_name;
     try share.createDir(io, work_name, .default_dir);
     defer share.deleteTree(io, work_name) catch {};
-    const dir = try share.openDir(io, work_name, .{});
+    const dir = try openOwn(io, share, work_name);
     defer dir.close(io);
 
     const buf = try gpa.alloc(u8, o.block);
@@ -234,6 +313,12 @@ pub fn run(gpa: Allocator, io: Io, o: Options, tool: Tool, out: *Io.Writer, why:
     try readSeq(io, share, buf, tool, out, why);
     try small(io, dir, buf[0..small_size], o.files, out, why);
     try latency(gpa, io, dir, buf[0..small_size], out, why);
+}
+
+/// A directory `run` just made, opened only if it is still one: not
+/// through a link the server swapped in.
+fn openOwn(io: Io, parent: Dir, name: []const u8) !Dir {
+    return parent.openDir(io, name, .{ .follow_symlinks = false });
 }
 
 fn line(out: *Io.Writer, name: []const u8, value: f64, unit: []const u8) !void {
@@ -252,7 +337,7 @@ const mib_f: f64 = 1 << 20;
 fn writeSeq(io: Io, dir: Dir, buf: []const u8, mib: u32, out: *Io.Writer, why: *Failure) !void {
     const total: u64 = @as(u64, mib) << 20;
     why.step = "write";
-    const f = try dir.createFile(io, "big", .{});
+    const f = try dir.createFile(io, "big", .{ .exclusive = true });
     defer f.close(io);
     const t: Io.Clock.Timestamp = .now(io, .awake);
     var done: u64 = 0;
@@ -265,11 +350,11 @@ fn writeSeq(io: Io, dir: Dir, buf: []const u8, mib: u32, out: *Io.Writer, why: *
     try line(out, "write-seq", @as(f64, @floatFromInt(total)) / mib_f / seconds(t, io), "MiB/s");
 }
 
-/// Reads `seed`'s file, if there is one; else says, on stderr, that
-/// `read-seq` needs it.
+/// Reads `seed`'s file, if there is one, up to its size when opened;
+/// else says, on stderr, that `read-seq` needs it.
 fn readSeq(io: Io, share: Dir, buf: []u8, tool: Tool, out: *Io.Writer, why: *Failure) !void {
     why.step = "read " ++ seed_name;
-    const f = share.openFile(io, seed_name, .{}) catch |e| switch (e) {
+    const f = openRegular(io, share, seed_name) catch |e| switch (e) {
         error.FileNotFound => {
             tool.note("no " ++ seed_name ++ " in the share, so no read-seq", .{});
             return;
@@ -277,10 +362,11 @@ fn readSeq(io: Io, share: Dir, buf: []u8, tool: Tool, out: *Io.Writer, why: *Fai
         else => return e,
     };
     defer f.close(io);
+    const size = (try f.stat(io)).size;
     const t: Io.Clock.Timestamp = .now(io, .awake);
     var off: u64 = 0;
-    while (true) {
-        const n = try f.readPositional(io, &.{buf}, off);
+    while (off < size) {
+        const n = try f.readPositional(io, &.{buf[0..@intCast(@min(buf.len, size - off))]}, off);
         if (n == 0) break;
         off += n;
     }
@@ -288,19 +374,28 @@ fn readSeq(io: Io, share: Dir, buf: []u8, tool: Tool, out: *Io.Writer, why: *Fai
 }
 
 fn smallName(b: *[24]u8, i: usize) []const u8 {
-    return std.fmt.bufPrint(b, "small/f{d}", .{i}) catch unreachable;
+    return std.fmt.bufPrint(b, "f{d}", .{i}) catch unreachable;
 }
 
 fn small(io: Io, dir: Dir, data: []const u8, files: u32, out: *Io.Writer, why: *Failure) !void {
-    const n: f64 = @floatFromInt(files);
-    var nb: [24]u8 = undefined;
     why.step = "make small";
     try dir.createDir(io, "small", .default_dir);
+    {
+        const d = try openOwn(io, dir, "small");
+        defer d.close(io);
+        try smallFiles(io, d, data, files, out, why);
+    }
+    try dir.deleteDir(io, "small");
+}
 
+/// `small`'s steps, in `d`, its directory.
+fn smallFiles(io: Io, d: Dir, data: []const u8, files: u32, out: *Io.Writer, why: *Failure) !void {
+    const n: f64 = @floatFromInt(files);
+    var nb: [24]u8 = undefined;
     why.step = "create small files";
     var t: Io.Clock.Timestamp = .now(io, .awake);
     for (0..files) |i| {
-        const f = try dir.createFile(io, smallName(&nb, i), .{});
+        const f = try d.createFile(io, smallName(&nb, i), .{ .exclusive = true });
         defer f.close(io);
         try f.writeStreamingAll(io, data);
     }
@@ -308,15 +403,16 @@ fn small(io: Io, dir: Dir, data: []const u8, files: u32, out: *Io.Writer, why: *
 
     why.step = "stat small files";
     t = .now(io, .awake);
-    for (0..files) |i| _ = try dir.statFile(io, smallName(&nb, i), .{});
+    for (0..files) |i| _ = try d.statFile(io, smallName(&nb, i), .{});
     try line(out, "stat-small", n / seconds(t, io), "files/s");
 
     why.step = "list small";
     t = .now(io, .awake);
     {
-        const d = try dir.openDir(io, "small", .{ .iterate = true });
-        defer d.close(io);
-        var it = d.iterate();
+        // Opened again, as a listing does.
+        const ld = try d.openDir(io, ".", .{ .iterate = true });
+        defer ld.close(io);
+        var it = ld.iterate();
         var seen: usize = 0;
         while (try it.next(io)) |_| seen += 1;
         if (seen != files) return error.WrongCount;
@@ -327,7 +423,7 @@ fn small(io: Io, dir: Dir, data: []const u8, files: u32, out: *Io.Writer, why: *
     var rb: [small_size]u8 = undefined;
     t = .now(io, .awake);
     for (0..files) |i| {
-        const f = try dir.openFile(io, smallName(&nb, i), .{});
+        const f = try d.openFile(io, smallName(&nb, i), .{ .follow_symlinks = false });
         defer f.close(io);
         _ = try f.readPositional(io, &.{&rb}, 0);
     }
@@ -335,14 +431,13 @@ fn small(io: Io, dir: Dir, data: []const u8, files: u32, out: *Io.Writer, why: *
 
     why.step = "delete small files";
     t = .now(io, .awake);
-    for (0..files) |i| try dir.deleteFile(io, smallName(&nb, i));
+    for (0..files) |i| try d.deleteFile(io, smallName(&nb, i));
     try line(out, "delete-small", n / seconds(t, io), "files/s");
-    try dir.deleteDir(io, "small");
 }
 
 fn latency(gpa: Allocator, io: Io, dir: Dir, data: []const u8, out: *Io.Writer, why: *Failure) !void {
     why.step = "stat latency";
-    try dir.writeFile(io, .{ .sub_path = "lat", .data = data });
+    try dir.writeFile(io, .{ .sub_path = "lat", .data = data, .flags = .{ .exclusive = true } });
     const samples = try gpa.alloc(i96, latency_ops);
     defer gpa.free(samples);
     for (samples) |*s| {
@@ -420,6 +515,115 @@ test "seed, then run, measure a directory and leave only the seed" {
     try t.expectEqualDeep([_][]const u8{ "write-seq", "read-seq", "create-small", "stat-small", "list-small", "read-small", "delete-small", "stat-latency-p50", "stat-latency-p99" }, names);
     try t.expectEqual(@as(u64, 2 << 20), (try tmp.dir.statFile(t.io, seed_name, .{})).size);
     try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, work_name, .{}));
+}
+
+/// `tmp`'s real path, NUL-terminated in `buf`, for a bench path.
+fn tmpRoot(tmp: *std.testing.TmpDir, buf: *[std.fs.max_path_bytes + 1]u8, sub: []const u8) ![:0]const u8 {
+    const len = try tmp.dir.realPath(std.testing.io, buf[0..std.fs.max_path_bytes]);
+    const rest = std.fmt.bufPrintSentinel(buf[len..], "{s}", .{sub}, 0) catch return error.NameTooLong;
+    return buf[0 .. len + rest.len :0];
+}
+
+fn expectContents(dir: Dir, name: []const u8, want: []const u8) !void {
+    var b: [64]u8 = undefined;
+    const got = try dir.readFile(std.testing.io, name, &b);
+    try std.testing.expectEqualStrings(want, got);
+}
+
+const posix_test = struct {
+    extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+};
+
+// docs/reference.md, bench, Seed's DIR.
+test "seed replaces links planted at its names, leaving what they name, and refuses a DIR others can write" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    // By name: on Linux the test directory is an O_PATH descriptor.
+    try tmp.dir.setFilePermissions(t.io, ".", .fromMode(0o755), .{});
+    try tmp.dir.createDir(t.io, "s", .fromMode(0o755));
+    try tmp.dir.setFilePermissions(t.io, "s", .fromMode(0o755), .{});
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "victim", .data = "keep\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "hard", .data = "keep\n" });
+    try tmp.dir.symLink(t.io, "../victim", "s/" ++ seed_name, .{});
+    try tmp.dir.hardLink("hard", tmp.dir, "s/" ++ info_name, t.io, .{});
+    var pb: [std.fs.max_path_bytes + 1]u8 = undefined;
+    var why: Failure = .{};
+    var refusal: Refusal = .{};
+    try seed(t.allocator, t.io, try .parse(&.{ "seed", try tmpRoot(&tmp, &pb, "/s"), "--mib", "1" }, &refusal), test_tool, &why);
+    try expectContents(tmp.dir, "victim", "keep\n");
+    try expectContents(tmp.dir, "hard", "keep\n");
+    for ([_][]const u8{ "s/" ++ seed_name, "s/" ++ info_name }) |name| {
+        const st = try tmp.dir.statFile(t.io, name, .{ .follow_symlinks = false });
+        try t.expectEqual(Io.File.Kind.file, st.kind);
+        try t.expectEqual(@as(@TypeOf(st.nlink), 1), st.nlink);
+    }
+    try t.expectEqual(@as(u64, 1 << 20), (try tmp.dir.statFile(t.io, "s/" ++ seed_name, .{})).size);
+    // A DIR group or others can write: refused, and nothing written.
+    try tmp.dir.createDir(t.io, "open", .default_dir);
+    try tmp.dir.setFilePermissions(t.io, "open", .fromMode(0o777), .{});
+    try t.expectError(error.UnsafeDir, seed(t.allocator, t.io, try .parse(&.{ "seed", try tmpRoot(&tmp, &pb, "/open"), "--mib", "1" }, &refusal), test_tool, &why));
+    try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, "open/" ++ seed_name, .{}));
+    try tmp.dir.setFilePermissions(t.io, "open", .fromMode(0o775), .{});
+    try t.expectError(error.UnsafeDir, seed(t.allocator, t.io, try .parse(&.{ "seed", try tmpRoot(&tmp, &pb, "/open"), "--mib", "1" }, &refusal), test_tool, &why));
+    // One owned by another user (root's choice to make): refused as well.
+    try t.expect(!dirTrusted(65534, 0o755, 501));
+    try t.expect(dirTrusted(0, 0o755, 501));
+    try t.expect(dirTrusted(501, 0o700, 501));
+    try t.expect(!dirTrusted(0, 0o1777, 0));
+}
+
+// docs/reference.md, bench, Share's links.
+test "run follows no link the server planted, and reads only regular files" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "victim", .data = "keep\n" });
+    try tmp.dir.createDir(t.io, "elsewhere", .default_dir);
+    var pb: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const root = try tmpRoot(&tmp, &pb, "");
+    var why: Failure = .{};
+    var refusal: Refusal = .{};
+    var buf: [4096]u8 = undefined;
+    var w: Io.Writer = .fixed(&buf);
+    const o = try Options.parse(&.{ "run", root, "--mib", "1", "--block", "64", "--files", "2" }, &refusal);
+    // A link at zsmbd-bench.txt: not read, so its lines aren't relayed.
+    try tmp.dir.symLink(t.io, "victim", info_name, .{});
+    try t.expectError(error.SymLinkLoop, run(t.allocator, t.io, o, test_tool, &w, &why));
+    try t.expectEqualStrings("read " ++ info_name, why.step);
+    try tmp.dir.deleteFile(t.io, info_name);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = info_name, .data = "os test\n" });
+    // A FIFO at zsmbd-bench.bin: refused, without waiting for a writer.
+    var fb: [std.fs.max_path_bytes + 1]u8 = undefined;
+    try t.expectEqual(@as(c_int, 0), posix_test.mkfifo(try tmpRoot(&tmp, &fb, "/" ++ seed_name), 0o600));
+    w = .fixed(&buf);
+    try t.expectError(error.NotRegular, run(t.allocator, t.io, o, test_tool, &w, &why));
+    try t.expectEqualStrings("read " ++ seed_name, why.step);
+    try tmp.dir.deleteFile(t.io, seed_name);
+    // A directory there too.
+    try tmp.dir.createDir(t.io, seed_name, .default_dir);
+    w = .fixed(&buf);
+    try t.expectError(error.NotRegular, run(t.allocator, t.io, o, test_tool, &w, &why));
+    try tmp.dir.deleteDir(t.io, seed_name);
+    // The work directory, and `small`, swapped for links: not entered.
+    try tmp.dir.symLink(t.io, "elsewhere", work_name, .{ .is_directory = true });
+    // ELOOP on Linux, ENOTDIR on macOS.
+    if (openOwn(t.io, tmp.dir, work_name)) |opened| {
+        opened.close(t.io);
+        return error.TestUnexpectedResult;
+    } else |e| try t.expect(e == error.SymLinkLoop or e == error.NotDir);
+    // Files it times, planted first: not written through.
+    try tmp.dir.symLink(t.io, "../victim", "elsewhere/big", .{});
+    try tmp.dir.symLink(t.io, "../victim", "elsewhere/lat", .{});
+    const d = try tmp.dir.openDir(t.io, "elsewhere", .{});
+    defer d.close(t.io);
+    var data: [small_size]u8 = @splat(0);
+    w = .fixed(&buf);
+    try t.expectError(error.PathAlreadyExists, writeSeq(t.io, d, &data, 1, &w, &why));
+    try t.expectError(error.PathAlreadyExists, latency(t.allocator, t.io, d, &data, &w, &why));
+    try expectContents(tmp.dir, "victim", "keep\n");
 }
 
 test "the server's lines are relayed escaped, and nothing else" {

@@ -182,58 +182,7 @@ Bump [build.zig.zon](build.zig.zon)'s version, rename
 From the security review of `15af5df` (2026-12-25, covering
 `709bcb4..15af5df`: read leases, writeback, bench, the one-file store,
 and the CLI's input), in two parts run in parallel: SMB peers; and
-local users, bench, and CI. Each is marked Read (from code) or
-Inferred (depends on behavior not tried).
-
-**High**
-
-* **R51, `bench seed` writes through planted links** (Read): it creates
-  `zsmbd-bench.bin` and `zsmbd-bench.txt` with `createFile` and
-  `writeFile`, which follow a final symbolic link and truncate what's
-  there ([root.zig:142](src/bench/root.zig:142),
-  [root.zig:159](src/bench/root.zig:159)), in a DIR it opens whoever
-  owns it. A local user who can write DIR, or made it first (its own
-  warning suggests `/var/tmp/bench`), points either name at a file of
-  their choosing (`/etc/shadow`, the admin's `zsmbd.conf`), and a seed
-  run as root overwrites it with up to 64 GiB or the facts; on macOS a
-  hard link does it too. Fix: write both with `createFileAtomic` and
-  replace, as [textfile.zig](src/store/textfile.zig) does; refuse a DIR
-  another user owns or can write; a Trust row and a `Limit:` line.
-
-**Medium**
-
-* **R52, `bench run` follows the server's links** (Inferred: needs a
-  client that resolves server-supplied links locally, as Linux's CIFS
-  does for POSIX-extension, `mfsymlinks`, and reparse-point links): it
-  opens `zsmbd-bench` following links
-  ([root.zig:227](src/bench/root.zig:227)) and creates `big`, `lat`, and
-  `small/fN` truncating, without `.exclusive`
-  ([root.zig:255](src/bench/root.zig:255),
-  [root.zig:303](src/bench/root.zig:303),
-  [root.zig:345](src/bench/root.zig:345)), and deletes through
-  `small` ([root.zig:338](src/bench/root.zig:338)). The share's server,
-  already untrusted for `zsmbd-bench.txt`, can make the client overwrite
-  or delete the client user's own files of those names. `deleteTree` is
-  safe. Fix: open `zsmbd-bench` and `small` without following links,
-  create with `.exclusive`, and work relative to the `small` handle.
-
-**Low**
-
-* **R57, bench's reads follow links too** (Inferred, as R52):
-  `zsmbd-bench.txt` and `zsmbd-bench.bin`
-  ([root.zig:200](src/bench/root.zig:200),
-  [root.zig:272](src/bench/root.zig:272)); a link to `/dev/zero` makes
-  `read-seq` loop forever, a FIFO hangs the open, and a client file's
-  `name value` lines leak into results meant to be shared. Fix: open
-  without following links or directories, and stop `read-seq` at
-  `fstat`'s size.
-* **R58, build.zig's `serve` cases would listen everywhere**
-  ([build.zig:128](build.zig:128)): expected to fail before binding, on
-  the default `0.0.0.0:445`; a regression would serve `/tmp` to the
-  network and hang the test. Fix: add `--smb 127.0.0.1:0`.
-* **R59, SECURITY.md misses the new boundaries**: no Trust rows for a
-  share's server as bench sees it or for users who can write seed's
-  DIR.
+local users, bench, and CI. All ten (R51 to R60) are fixed.
 
 Checked and fine: lease context parsing; connection references held
 across the lock in `Breaks`; lock order (no lock across socket I/O, no

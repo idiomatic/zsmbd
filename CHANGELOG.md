@@ -7,7 +7,7 @@ All notable changes to zsmbd are documented here. The format follows [Keep a Cha
 ### Added
 - README examples for running `serve` under OpenRC (Alpine) and launchd (macOS) beside systemd's, and a note that macOS asks before zsmbd may serve a privacy-protected folder (Documents, say).
 - A README section on what performance to expect, from macOS and Linux clients, and what hasn't been measured.
-- `zsmbd bench seed DIR` and `bench run ROOT`: time any SMB client against a mounted share, from any server; `zsmbw bench run` runs the same on Windows. `seed` records the server host's build, OS, CPU, and file system (warning when it's in memory), and `run` prints them before its own, with, on Linux, the mount's options and the session's dialect, signing, and encryption.
+- `zsmbd bench seed DIR` and `bench run ROOT`: time any SMB client against a mounted share, from any server; `zsmbw bench run` runs the same on Windows. `seed` records the server host's build, OS, CPU, and file system (warning when it's in memory), and `run` prints them before its own, with, on Linux, the mount's options and the session's dialect, signing, and encryption. Neither follows a link planted in the directory it works in: `seed` refuses a directory another user owns or can write, and `run` reads only regular files.
 
 ### Changed
 - Files opened by clients that ask for a lease get a read-caching lease, broken when another connection changes the file, so Linux clients cache and read ahead: buffered 1 MiB reads from Linux went from about 100 MiB/s to 427 (signed) and 263 (encrypted) in a local test.
