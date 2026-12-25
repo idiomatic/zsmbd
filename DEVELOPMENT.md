@@ -74,7 +74,7 @@ Each covers only what changed since its commit; findings go under [Findings](#fi
 |---|---|---|---|
 | Security review | Untrusted SMB clients (before and after signing in), share confinement and symlink races, authentication and crypto, resource limits, the web console, the control socket, secrets at rest, and the CI and release supply chain | 2026-12-25 | `15af5df` |
 | Code review | libsmbd and zsmbd: correctness, clarity, and conformance to [docs/reference.md](docs/reference.md) and the [specifications](docs/specifications/README.md) | 2026-12-25 | `ccfc578` |
-| Documentation audit | Every document against current behavior and [docs/reference.md](docs/reference.md) | 2026-12-20 | `709bcb4` |
+| Documentation audit | Every document against current behavior and [docs/reference.md](docs/reference.md) | 2026-12-25 | `0ee4ec4` |
 | Interoperability | Current macOS (`mount_smbfs`) and Windows (mapped drives) clients in VMs, running `zsmbw client` ([test/clients](test/clients/README.md)), and Finder and Explorer by hand, with captures; [test/interop](test/interop/README.md) covers Linux in CI; `zsmbt` under `--profile samba` and `--profile windows` against those servers | 2026-12-21 (`zsmbw client` signed and encrypted: macOS 27.2, 36 passed, 5 skipped each; Windows 11, 35 passed, 4 skipped each; in macOS 27.2, `serve --run-as` as root and port 445 by address; the README's LaunchDaemon last at `641347e`, Finder and Explorer by hand at `633ee8f`) | `e27459f` |
 | Performance baseline | Sequential read and write throughput (signed and encrypted), metadata-heavy work (Finder listings, `git status`, `rsync`), server-side copies, and latency by connection count, from Linux and macOS clients; profile the hot paths; record the numbers here ([Performance baseline](#performance-baseline)) | 2026-12-07 (Linux and macOS clients; no Finder) | `d8b36fb` |
 | Crash consistency | Kill `serve` at many points (mid-write, mid-rename, during a config-file rewrite, with delete-on-close pending); check the store, the text files, and the shares afterward, and that clients reconnect | Never | |
@@ -110,14 +110,35 @@ Each covers only what changed since its commit; findings go under [Findings](#fi
 
 ### Documentation audit findings
 
-From the documentation audit of `709bcb4` (2026-12-20, covering
-`23f3dfd..709bcb4`); its plain errors are fixed.
+From the documentation audit of `0ee4ec4` (2026-12-25, covering every
+document, which it also cut from 48,139 words to 34,261); its plain
+errors are fixed.
 
-* **D21:** still unchecked: [DEVELOPMENT.md](DEVELOPMENT.md)'s Layout
-  table (directories, which rarely move); [SECURITY.md](SECURITY.md)'s
-  frame and RPC limits (4 MiB + 64 KiB, 256 KiB, 64 KiB); the
+* **D22, no tested walkthrough:** nothing runs [README.md](README.md)'s
+  Walkthrough. Proposal: a `zig build` step, run by `zig build test`,
+  that runs its `$ ` blocks against `zig-out/bin/zsmbd` in a temporary
+  directory (password on stdin, `serve` on `127.0.0.1:4450`, no
+  `--run-as`), matches names and IDs loosely, and lists the share with
+  `zsmbt`.
+* **D23, unchecked docs a test could check:** the reference's
+  control-socket `err` strings and the console's status codes;
+  [ARCHITECTURE.md](ARCHITECTURE.md)'s values (1,024 breaks, 8 leases a
+  file, 64 reserved descriptors, 8 rename tries, 64 KiB kept reply, 500
+  ms logon delay, 512 events); zsmbt's suite table, zsmbw's step table,
+  and interop's 47 tests against their code; libsmbd's limits table;
+  the Routine table's commits; the Layout table's directories; the
   reference's 2 KiB per session in progress, which no one constant
-  holds; [ARCHITECTURE.md](ARCHITECTURE.md)'s 512 events.
+  holds.
+* **D24, misplaced text:** ARCHITECTURE.md §13 Status (about 620 words)
+  is test and measurement records, which belong here; some protocol
+  behavior (`STATUS_RANGE_NOT_LOCKED`, the info classes, the `RqLs`,
+  `MxAc`, and `QFid` contexts) is only in ARCHITECTURE.md, not in
+  [docs/reference.md](docs/reference.md). Moving both would shrink
+  ARCHITECTURE.md further; the § citations to §13 would move too.
+* **D25, unconfirmed:** ARCHITECTURE.md no longer says sends use
+  `MSG_NOSIGNAL`, since nothing in zsmbd sets it; whether std's writes
+  do is unchecked. [AGENTS.md](AGENTS.md)'s map bullet is 483
+  characters (style limit 300).
 
 ## Next
 
@@ -212,7 +233,7 @@ Decides whether named streams (in `user.*` xattrs) and `AAPL` (as Samba's `vfs_f
 
 #### macOS: Humboldt's runs
 
-* **Planned in Humboldt:** server-side copies from macOS through libsmbd (which copy work zsmbd does next: `AAPL`'s copyfile, `copy_file_range`, or neither) and the nested-mount unmount hang are planned and tracked in Humboldt's `DEVELOPMENT.md`; their findings come back here as `zsmbt` tests or fixes.
+* **Planned in Humboldt:** macOS server-side copies through libsmbd (`AAPL`'s copyfile, `copy_file_range`, or neither) and the nested-mount unmount hang live in Humboldt's `DEVELOPMENT.md`; findings come back as `zsmbt` tests or fixes.
 
 ### Not planned
 

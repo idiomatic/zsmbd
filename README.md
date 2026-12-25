@@ -54,7 +54,7 @@ Each needs only the system's C library (the `musl` ones, nothing):
   a C library ([include/smbd.h](include/smbd.h)).
 - **From source:** `zig build`, with [Zig](https://ziglang.org/) 0.17.1
   or later, makes `zig-out/bin/zsmbd`; for cross-compiling, see
-  [DEVELOPMENT.md](DEVELOPMENT.md#building-and-testing) and the
+  [DEVELOPMENT.md](DEVELOPMENT.md#building) and the
   [libsmbd guide](src/smb/README.md#performance).
 
 ## Walkthrough
