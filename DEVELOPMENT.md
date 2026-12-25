@@ -184,21 +184,6 @@ From the code review of `ccfc578` (2026-12-25, covering
 store and CLI), then earlier rounds. Fixed findings are recorded by the
 commits and [CHANGELOG.md](CHANGELOG.md).
 
-Medium:
-
-* **R44. bench's file system name outlives its buffer:** `writeFs`
-  returns an `Fs` whose `name` points into its own stack array on macOS
-  and for Linux's hex fallback ([host.zig:83](src/bench/host.zig:83));
-  latent, since only tmpfs's and ramfs's literal names are read now
-  ([root.zig:121](src/bench/root.zig:121)). Fix: the caller passes the
-  buffer, or `Fs` carries only `in_memory`.
-* **R45. bench's documented limits aren't checked against the code:**
-  `max_mib`, `max_block_kib`, `max_files`, `max_info`,
-  `max_info_lines`, `latency_ops`, `small_size`, and the bare 32-byte
-  name limit ([root.zig:19](src/bench/root.zig:19),
-  [root.zig:150](src/bench/root.zig:150)). Fix: rows in layering's limit
-  table, and a `max_name` constant.
-
 Low:
 
 * **R46. Leases:** `LeaseRequest.parse` takes any length of 32 or
@@ -214,31 +199,9 @@ Low:
 * **R47. Lease tests missing:** `postBreak`'s shutdown when a break
   can't be queued, and release on TREE_DISCONNECT, LOGOFF, and
   disconnect; and a Linux-only test that `startWriteback` succeeds.
-* **R48. bench:** zsmbw's messages say `zsmbd: bench:`
-  ([root.zig:120](src/bench/root.zig:120)); tmpfs's and ramfs's magic
-  numbers are written twice ([linux.zig:30](src/bench/linux.zig:30),
-  [linux.zig:45](src/bench/linux.zig:45)); `Session` has two bools for
-  unsigned, signed, or encrypted ([linux.zig:116](src/bench/linux.zig:116));
-  the mount-option filter ([host.zig:193](src/bench/host.zig:193)) and
-  the session-level encryption branch
-  ([linux.zig:153](src/bench/linux.zig:153)) are untested; `session()`
-  matches a UNC without its port, so two mounts of one share report the
-  first ([linux.zig:126](src/bench/linux.zig:126)); usage errors print
-  only the synopsis, not what was wrong
-  ([root.zig:52](src/bench/root.zig:52)); `.iterate` on the work
-  directory is unused ([root.zig:192](src/bench/root.zig:192)); the info
-  file is read in one `readPositional`
-  ([root.zig:170](src/bench/root.zig:170)); the repeated block could be
-  compressed by a server that negotiates compression (inferred); zsmbw's
-  bench exit codes are untested
-  ([test/clients/main.zig:145](test/clients/main.zig:145)).
-* **R49. bench docs:** the README's sample output and Linux mount line
-  use `actimeo=1`, so `stat-small` and the latencies are cache hits
-  ([README.md:528](README.md:528)); [build.zig:184](build.zig:184)
-  names `src/bench.zig`; `writeTime`'s comment says `at`
-  ([host.zig:151](src/bench/host.zig:151)); `seed`'s usage puts "(N MiB,
-  default 1024)" after DIR and omits `zsmbd-bench.txt`
-  ([usage.txt:30](src/usage.txt:30)).
+* **R48. bench:** the repeated block could be compressed by a server
+  that negotiates compression (inferred; left open, since zsmbd doesn't
+  compress and no other server has been measured with it).
 * **R50. Store and CLI:** `say` silences every CLI message under
   `builtin.is_test`, so none can be checked, while serve.zig and
   main.zig print directly ([cli.zig:22](src/cli.zig:22)); fix with a

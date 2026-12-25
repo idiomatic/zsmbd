@@ -143,12 +143,14 @@ pub fn main(init: std.process.Init) !void {
         },
         .client => try clientCommand(init, args[2..]),
         .bench => blk: {
-            const o = bench.Options.parse(args[2..]) catch usageExit("bench takes run ROOT [--mib N] [--block KiB] [--files N]");
-            if (o.mode != .run) usageExit("bench seed is zsmbd's, on the server");
+            var refusal: bench.Refusal = .{};
+            const o = bench.Options.parse(args[2..], &refusal) catch
+                usageExit(std.fmt.allocPrint(init.arena.allocator(), "bench: {s}", .{refusal.msg}) catch "bench: bad arguments");
+            if (o.mode != .run) usageExit("bench: seed is zsmbd's, on the server");
             var buf: [256]u8 = undefined;
             var w = Io.File.stdout().writerStreaming(init.io, &buf);
             var why: bench.Failure = .{};
-            bench.run(init.gpa, init.io, o, "zsmbw " ++ version, &w.interface, &why) catch |e| {
+            bench.run(init.gpa, init.io, o, .{ .name = "zsmbw", .version = version }, &w.interface, &why) catch |e| {
                 std.debug.print("zsmbw: bench: {s}: {s}\n", .{ why.step, bench.describe(e) });
                 break :blk 1;
             };

@@ -12,14 +12,13 @@ const linux = @import("linux.zig");
 
 const os = builtin.os.tag;
 
-/// `build PROGRAM TARGET MODE, hardware|software AES`; PROGRAM names
-/// the tool and its version.
-pub fn writeBuild(w: *Io.Writer, prefix: []const u8, program: []const u8) !void {
-    try w.print("{s}build {s} {t}-{t}-{t} {t}, {s} AES\n", .{
-        prefix,                                                                   program,
-        builtin.cpu.arch,                                                         os,
-        builtin.abi,                                                              builtin.mode,
-        if (std.crypto.core.aes.has_hardware_support) "hardware" else "software",
+/// `build TOOL VERSION TARGET MODE, hardware|software AES`.
+pub fn writeBuild(w: *Io.Writer, prefix: []const u8, tool: []const u8, version: []const u8) !void {
+    try w.print("{s}build {s} {s} {t}-{t}-{t} {t}, {s} AES\n", .{
+        prefix,       tool,
+        version,      builtin.cpu.arch,
+        os,           builtin.abi,
+        builtin.mode, if (std.crypto.core.aes.has_hardware_support) "hardware" else "software",
     });
 }
 
@@ -70,17 +69,20 @@ fn readProc(gpa: Allocator, io: Io, path: []const u8) ![]u8 {
 
 /// A file system's type and free space.
 pub const Fs = struct {
-    /// The type's name, or its number in hex.
+    /// The type's name, or its number in hex: a literal, or in the
+    /// caller's `NameBuf`.
     name: []const u8,
     free: u64,
     in_memory: bool,
 };
 
+/// Room for a type's name that `Fs.name` may point into.
+pub const NameBuf = [24]u8;
+
 /// `fs TYPE, N GiB free` for the file system holding `path`; returns
-/// what it found, or null where it can't tell.
-pub fn writeFs(w: *Io.Writer, prefix: []const u8, path: [:0]const u8) !?Fs {
-    var nb: [24]u8 = undefined;
-    const fs = statFs(path, &nb) orelse return null;
+/// what it found, its name in `nb`, or null where it can't tell.
+pub fn writeFs(w: *Io.Writer, prefix: []const u8, path: [:0]const u8, nb: *NameBuf) !?Fs {
+    const fs = statFs(path, nb) orelse return null;
     try w.print("{s}fs {s}, {d:.1} GiB free\n", .{ prefix, fs.name, @as(f64, @floatFromInt(fs.free)) / (1 << 30) });
     return fs;
 }
@@ -120,7 +122,7 @@ const MacStatfs = extern struct {
     reserved: [7]u32,
 };
 
-fn statFs(path: [:0]const u8, buf: *[24]u8) ?Fs {
+fn statFs(path: [:0]const u8, buf: *NameBuf) ?Fs {
     switch (os) {
         .linux => {
             var s: LinuxStatfs = undefined;
@@ -147,7 +149,7 @@ fn statFs(path: [:0]const u8, buf: *[24]u8) ?Fs {
     }
 }
 
-/// `at YYYY-MM-DDTHH:MM:SSZ`, now.
+/// `NAME YYYY-MM-DDTHH:MM:SSZ`, now, in UTC.
 pub fn writeTime(io: Io, w: *Io.Writer, prefix: []const u8, name: []const u8) !void {
     const ns = Io.Clock.real.now(io).nanoseconds;
     const secs: u64 = @intCast(@max(0, @divFloor(ns, std.time.ns_per_s)));
@@ -170,7 +172,7 @@ pub fn writeMount(gpa: Allocator, io: Io, w: *Io.Writer, prefix: []const u8, roo
     switch (os) {
         .linux => {},
         .macos => {
-            var nb: [24]u8 = undefined;
+            var nb: NameBuf = undefined;
             if (statFs(root, &nb)) |fs| try w.print("{s}mount {s}\n", .{ prefix, fs.name });
             return;
         },
@@ -183,13 +185,7 @@ pub fn writeMount(gpa: Allocator, io: Io, w: *Io.Writer, prefix: []const u8, roo
     var pb: [std.fs.max_path_bytes]u8 = undefined;
     const m = linux.findMount(info, real, &pb) orelse return;
     try w.print("{s}mount {s}", .{ prefix, m.fstype });
-    for (linux.reported_options) |want| {
-        var it = std.mem.splitScalar(u8, m.options, ',');
-        while (it.next()) |opt| {
-            const key = opt[0 .. std.mem.indexOfScalar(u8, opt, '=') orelse opt.len];
-            if (std.mem.eql(u8, key, want)) try w.print(" {s}", .{opt});
-        }
-    }
+    try linux.writeOptions(w, m.options);
     try w.writeByte('\n');
     if (!std.mem.eql(u8, m.fstype, "cifs") and !std.mem.eql(u8, m.fstype, "smb3")) return;
     var ub: [512]u8 = undefined;
@@ -198,8 +194,8 @@ pub fn writeMount(gpa: Allocator, io: Io, w: *Io.Writer, prefix: []const u8, roo
     defer gpa.free(data);
     const s = linux.session(data, unc) orelse return;
     try w.print("{s}session SMB {s}, ", .{ prefix, s.dialect });
-    if (s.encrypted)
-        try w.print("encrypted ({s})\n", .{s.cipher orelse "?"})
-    else
-        try w.writeAll(if (s.signed) "signed\n" else "unsigned\n");
+    switch (s.protection) {
+        .encrypted => try w.print("encrypted ({s})\n", .{s.cipher orelse "?"}),
+        .signed, .unsigned => try w.print("{t}\n", .{s.protection}),
+    }
 }

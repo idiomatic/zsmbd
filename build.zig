@@ -114,8 +114,8 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(zsmbw_tests).step);
     test_step.dependOn(&b.addRunArtifact(c_test).step);
     // The command line, which exits from main: each case's status and
-    // what it says (docs/reference.md, CLI, Behavior; serve, --share).
-    const Case = struct { args: []const []const u8, code: u8, stderr: []const u8 = "", stdout: []const u8 = "" };
+    // what it says (docs/reference.md, CLI, Behavior; serve, --share;
+    // bench, Bounds).
     for ([_]Case{
         .{ .args = &.{}, .code = 2, .stderr = "zsmbd: give a command\n" },
         .{ .args = &.{"--bogus"}, .code = 2, .stderr = "zsmbd: unknown option --bogus\n" },
@@ -132,16 +132,17 @@ pub fn build(b: *std.Build) void {
         .{ .args = &.{ "serve", "--share", "docs /nonexistent-zsmbd-test" }, .code = 1, .stderr = "zsmbd: --share: " },
         .{ .args = &.{ "serve", "--share", "a /tmp", "--share", "A /tmp" }, .code = 1, .stderr = "zsmbd: --share: " },
         .{ .args = &.{ "bench", "run" }, .code = 2, .stderr = "  bench run ROOT" },
+        .{ .args = &.{ "bench", "run", "/mnt", "--mib", "0" }, .code = 2, .stderr = "zsmbd: bench: --mib takes 1 to 65536\n" },
         .{ .args = &.{ "bench", "run", "/nonexistent-zsmbd-test" }, .code = 1, .stderr = "zsmbd: bench: /nonexistent-zsmbd-test: " },
-    }) |case| {
-        const run = b.addRunArtifact(exe);
-        run.addArgs(case.args);
-        run.expectExitCode(case.code);
-        if (case.stderr.len > 0) run.expectStdErrMatch(case.stderr);
-        if (case.stdout.len > 0) run.expectStdOutMatch(case.stdout);
-        run.skip_foreign_checks = true;
-        test_step.dependOn(&run.step);
-    }
+    }) |case| addCase(b, test_step, exe, case);
+    // zsmbw bench's, the same way (docs/reference.md, bench, Bounds;
+    // test/clients/README.md, zsmbw bench).
+    for ([_]Case{
+        .{ .args = &.{ "bench", "run" }, .code = 2, .stderr = "zsmbw: bench: run needs ROOT\n" },
+        .{ .args = &.{ "bench", "seed", "/srv" }, .code = 2, .stderr = "zsmbw: bench: seed is zsmbd's, on the server\n" },
+        .{ .args = &.{ "bench", "run", "/nonexistent-zsmbd-test" }, .code = 1, .stderr = "zsmbw: bench: /nonexistent-zsmbd-test: " },
+    }) |case| addCase(b, test_step, zsmbw_host, case);
+
     // dist.sh's link fixer, run by the release jobs.
     const distlinks_tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path(".github/distlinks.zig"),
@@ -181,7 +182,20 @@ pub fn build(b: *std.Build) void {
     check_step.dependOn(&lib_static.step);
 }
 
-/// zsmbw for one target: std and src/bench.zig only (no libc on
+/// One command line's exit status and what it says, as a test.
+const Case = struct { args: []const []const u8, code: u8, stderr: []const u8 = "", stdout: []const u8 = "" };
+
+fn addCase(b: *std.Build, test_step: *std.Build.Step, exe: *std.Build.Step.Compile, case: Case) void {
+    const run = b.addRunArtifact(exe);
+    run.addArgs(case.args);
+    run.expectExitCode(case.code);
+    if (case.stderr.len > 0) run.expectStdErrMatch(case.stderr);
+    if (case.stdout.len > 0) run.expectStdOutMatch(case.stdout);
+    run.skip_foreign_checks = true;
+    test_step.dependOn(&run.step);
+}
+
+/// zsmbw for one target: std and src/bench/ only (no libc on
 /// Windows; macOS's libc for copyfile, statfs, and xattrs), with zsmbd's
 /// version.
 fn addZsmbw(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, options: *std.Build.Step.Options) *std.Build.Step.Compile {

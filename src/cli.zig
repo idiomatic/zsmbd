@@ -344,13 +344,17 @@ fn hashCmd(c: *Cli) !void {
 /// `bench seed DIR ...` or `bench run ROOT ...`. Uses no store: `c.db`
 /// is unset.
 fn benchCmd(c: *Cli) !void {
-    const program = "zsmbd " ++ @import("build_options").version;
-    const o = try bench.Options.parse(c.args[c.pos..]);
+    const tool: bench.Tool = .{ .name = "zsmbd", .version = @import("build_options").version };
+    var refusal: bench.Refusal = .{};
+    const o = bench.Options.parse(c.args[c.pos..], &refusal) catch |e| {
+        say("zsmbd: bench: {s}\n", .{refusal.msg});
+        return e;
+    };
     c.pos = c.args.len;
     var why: bench.Failure = .{};
     (switch (o.mode) {
-        .seed => bench.seed(c.gpa, c.io, o, program, &why),
-        .run => bench.run(c.gpa, c.io, o, program, c.out, &why),
+        .seed => bench.seed(c.gpa, c.io, o, tool, &why),
+        .run => bench.run(c.gpa, c.io, o, tool, c.out, &why),
     }) catch |e| {
         c.out.flush() catch {};
         say("zsmbd: bench: {s}: {s}\n", .{ why.step, bench.describe(e) });

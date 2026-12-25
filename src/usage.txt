@@ -27,9 +27,10 @@ usage: zsmbd [--config FILE|-] [--socket PATH] COMMAND
       hash an SMB password; with LOGIN, print
       a config-file user line
   bench seed DIR [--mib N]
-      on the server: write DIR/zsmbd-bench.bin,
-      making DIR if missing
-      (N MiB, default 1024) for bench run to read
+      on the server: write N MiB (default 1024) to
+      DIR/zsmbd-bench.bin, for bench run to read, and
+      the host's facts to DIR/zsmbd-bench.txt, making
+      DIR if missing
   bench run ROOT [--mib N] [--block KiB] [--files N]
       on a client: time the share mounted at ROOT
       (defaults: 1024 MiB, 1024 KiB, 1000 files)

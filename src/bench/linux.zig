@@ -18,6 +18,10 @@ pub fn cpuModel(cpuinfo: []const u8) ?[]const u8 {
     return null;
 }
 
+/// The `f_type`s of the file systems that keep their files in memory.
+const tmpfs_magic = 0x01021994;
+const ramfs_magic = 0x858458F6;
+
 /// The name of a `statfs` `f_type`, for the ones a share is likely on.
 pub fn fsName(magic: u64) ?[]const u8 {
     return switch (magic) {
@@ -27,8 +31,8 @@ pub fn fsName(magic: u64) ?[]const u8 {
         0x2FC12FC1 => "zfs",
         0xCA451A4E => "bcachefs",
         0xF2F52010 => "f2fs",
-        0x01021994 => "tmpfs",
-        0x858458F6 => "ramfs",
+        tmpfs_magic => "tmpfs",
+        ramfs_magic => "ramfs",
         0x794C7630 => "overlayfs",
         0x6969 => "nfs",
         0xFE534D42 => "smb2",
@@ -43,7 +47,7 @@ pub fn fsName(magic: u64) ?[]const u8 {
 
 /// Whether a file system of that `f_type` keeps its files in memory.
 pub fn inMemory(magic: u64) bool {
-    return magic == 0x01021994 or magic == 0x858458F6;
+    return magic == tmpfs_magic or magic == ramfs_magic;
 }
 
 /// One line of `/proc/self/mountinfo`, its mount point unescaped.
@@ -113,14 +117,33 @@ fn unescape(s: []const u8, buf: []u8) ?[]const u8 {
 }
 
 /// The mount options worth reporting, in this order.
-pub const reported_options = [_][]const u8{ "vers", "seal", "sign", "cache", "actimeo", "rsize", "wsize", "rasize" };
+const reported_options = [_][]const u8{ "vers", "seal", "sign", "cache", "actimeo", "rsize", "wsize", "rasize" };
+
+/// Each of mountinfo's comma-separated `options` that's worth
+/// reporting, as ` OPTION`, in `reported_options`' order.
+pub fn writeOptions(w: *std.Io.Writer, options: []const u8) std.Io.Writer.Error!void {
+    for (reported_options) |want| {
+        var it = std.mem.splitScalar(u8, options, ',');
+        while (it.next()) |opt| {
+            const key = opt[0 .. std.mem.indexOfScalar(u8, opt, '=') orelse opt.len];
+            if (std.mem.eql(u8, key, want)) try w.print(" {s}", .{opt});
+        }
+    }
+}
+
+/// How a session's messages are protected, weakest first.
+pub const Protection = enum { unsigned, signed, encrypted };
 
 /// What a CIFS session negotiated, from `DebugData`.
 pub const Session = struct {
-    dialect: []const u8,
-    signed: bool,
-    encrypted: bool,
-    cipher: ?[]const u8,
+    dialect: []const u8 = "",
+    protection: Protection = .unsigned,
+    cipher: ?[]const u8 = null,
+
+    /// Raises the protection to `p`, never lowering it.
+    fn atLeast(s: *Session, p: Protection) void {
+        if (@backingInt(p) > @backingInt(s.protection)) s.protection = p;
+    }
 };
 
 /// The session of the connection that has the share `unc`
@@ -128,7 +151,7 @@ pub const Session = struct {
 /// blocks (each opens with `N) ConnectionId:`).
 pub fn session(debugdata: []const u8, unc: []const u8) ?Session {
     var it = std.mem.splitScalar(u8, debugdata, '\n');
-    var cur: Session = .{ .dialect = "", .signed = false, .encrypted = false, .cipher = null };
+    var cur: Session = .{};
     var in_server = false;
     var found = false;
     // Lines of the share's entry, until a blank one, may say "encrypted".
@@ -137,7 +160,7 @@ pub fn session(debugdata: []const u8, unc: []const u8) ?Session {
         const line = std.mem.trim(u8, raw, " \t\r");
         if (startsNumbered(line, "ConnectionId:")) {
             if (found) return cur;
-            cur = .{ .dialect = "", .signed = false, .encrypted = false, .cipher = null };
+            cur = .{};
             in_server = true;
             continue;
         }
@@ -150,17 +173,17 @@ pub fn session(debugdata: []const u8, unc: []const u8) ?Session {
             const hex = line[d + "Dialect 0x".len ..];
             const end = std.mem.indexOfScalar(u8, hex, ' ') orelse hex.len;
             cur.dialect = dialectName(hex[0..end]);
-            cur.signed = std.mem.indexOf(u8, hex[end..], "signed") != null;
+            if (std.mem.indexOf(u8, hex[end..], "signed") != null) cur.atLeast(.signed);
         } else if (std.mem.startsWith(u8, line, "Encryption: Negotiated cipher (")) {
             const v = line["Encryption: Negotiated cipher (".len..];
             if (std.mem.indexOfScalar(u8, v, ')')) |e| cur.cipher = v[0..e];
         } else if (std.mem.startsWith(u8, line, "Security type:") and std.mem.endsWith(u8, line, " encrypted")) {
-            cur.encrypted = true;
+            cur.atLeast(.encrypted);
         } else if (numbered(line)) |rest| {
             in_share = std.ascii.startsWithIgnoreCase(rest, unc) and rest.len > unc.len and rest[unc.len] == ' ';
             if (in_share) found = true;
         }
-        if (in_share and std.mem.endsWith(u8, line, " encrypted")) cur.encrypted = true;
+        if (in_share and std.mem.endsWith(u8, line, " encrypted")) cur.atLeast(.encrypted);
     }
     return if (found) cur else null;
 }
@@ -237,19 +260,51 @@ const sealed_data =
     \\
 ;
 
+// Not captured: `signed_data` with the session's own " encrypted", as
+// the kernel's cifs_debug.c appends it when the server encrypts the
+// whole session, rather than one share.
+const session_sealed_data =
+    \\1) ConnectionId: 0x1 Hostname: 192.168.64.1 
+    \\Number of credits: 527,1,1 Dialect 0x311 signed
+    \\Encryption: Negotiated cipher (AES256-GCM)
+    \\
+    \\    Sessions: 
+    \\    1) Address: 192.168.64.1 Uses: 1 Capability: 0x300044    Session Status: 1 
+    \\    Security type: RawNTLMSSP  SessionId: 0x2 encrypted
+    \\
+    \\    Shares: 
+    \\    1) \\192.168.64.1\bench Mounts: 1 DevInfo: 0x0 Attributes: 0x6
+    \\
+;
+
+// docs/reference.md, bench, Facts.
 test "the session of a mount's share, signed or encrypted" {
     const t = std.testing;
     const s = session(signed_data, "\\\\192.168.64.1\\BENCH").?;
     try t.expectEqualStrings("3.1.1", s.dialect);
-    try t.expect(s.signed and !s.encrypted);
+    try t.expectEqual(Protection.signed, s.protection);
     try t.expectEqualStrings("AES128-GCM", s.cipher.?);
     const e = session(sealed_data, "\\\\192.168.64.1\\bench").?;
-    try t.expect(e.encrypted);
+    try t.expectEqual(Protection.encrypted, e.protection);
     try t.expectEqualStrings("3.1.1", e.dialect);
     const o = session(sealed_data, "\\\\10.0.0.9\\other").?;
-    try t.expect(!o.signed and !o.encrypted and o.cipher == null);
+    try t.expect(o.protection == .unsigned and o.cipher == null);
     try t.expectEqualStrings("3.0", o.dialect);
     try t.expect(session(signed_data, "\\\\192.168.64.1\\ben") == null);
+    const whole = session(session_sealed_data, "\\\\192.168.64.1\\bench").?;
+    try t.expectEqual(Protection.encrypted, whole.protection);
+    try t.expectEqualStrings("AES256-GCM", whole.cipher.?);
+}
+
+// docs/reference.md, bench, Facts.
+test "the mount options worth reporting, in their order" {
+    var buf: [256]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try writeOptions(&w, "rw,relatime,rsize=4194304,vers=3.1.1,cache=strict,username=hal,seal,sign,actimeo=0,versx=1,wsize=65536,rasize=8388608");
+    try std.testing.expectEqualStrings(" vers=3.1.1 seal sign cache=strict actimeo=0 rsize=4194304 wsize=65536 rasize=8388608", w.buffered());
+    w = .fixed(&buf);
+    try writeOptions(&w, "rw,relatime");
+    try std.testing.expectEqualStrings("", w.buffered());
 }
 
 test "a path's mount, its point unescaped" {

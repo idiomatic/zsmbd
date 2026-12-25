@@ -43,9 +43,10 @@ usage: zsmbd [--config FILE|-] [--socket PATH] COMMAND
       hash an SMB password; with LOGIN, print
       a config-file user line
   bench seed DIR [--mib N]
-      on the server: write DIR/zsmbd-bench.bin,
-      making DIR if missing
-      (N MiB, default 1024) for bench run to read
+      on the server: write N MiB (default 1024) to
+      DIR/zsmbd-bench.bin, for bench run to read, and
+      the host's facts to DIR/zsmbd-bench.txt, making
+      DIR if missing
   bench run ROOT [--mib N] [--block KiB] [--files N]
       on a client: time the share mounted at ROOT
       (defaults: 1024 MiB, 1024 KiB, 1000 files)
@@ -188,18 +189,19 @@ a link when it starts.
 * **seed DIR [--mib N]:** on the server host, makes DIR (and its parents) if missing and writes `DIR/zsmbd-bench.bin`, N MiB (default 1,024) of bytes from a fixed seed, replacing it; DIR is the share's directory. The read then crosses the network instead of coming from the client's cache, which a file the client just wrote would.[^user-bench]
 * **Server facts:** `seed` also writes `DIR/zsmbd-bench.txt`, `NAME VALUE` lines about its host: `build` (program, version, target, optimize mode, and hardware or software AES), `os` (uname's system, release, and machine), `cpu` (model where the OS gives one, and threads), `fs` (DIR's file system type and free GiB), and `seeded-at` (UTC). A DIR in memory (tmpfs, ramfs) gets a warning, since `write-seq` wouldn't reach a disk.[^user-bench-info]
 * **run ROOT [--mib N] [--block KiB] [--files N]:** on a client, works in `ROOT/zsmbd-bench`, removing one an interrupted run left, and removes it after; defaults 1,024 MiB, 1,024 KiB, and 1,000 files.[^user-bench]
-* **Bounds:** `--mib` 1 to 65,536; `--block` 4 to 16,384 KiB; `--files` 1 to 100,000; each flag at most once, and `seed` takes only `--mib`; anything else is a usage error (exit 2). A failed step prints `zsmbd: bench: STEP: WHY` and exits 1.[^agent]
+* **Bounds:** `--mib` 1 to 65,536; `--block` 4 to 16,384 KiB; `--files` 1 to 100,000; each flag at most once, and `seed` takes only `--mib`; anything else is a usage error (exit 2), which says what was wrong (`zsmbd: bench: --mib takes 1 to 65536`) before the synopsis. A failed step prints `zsmbd: bench: STEP: WHY` and exits 1; zsmbw's messages start `zsmbw: bench:`.[^agent]
 * **Facts:** `run` first prints the share's `zsmbd-bench.txt` as `server-NAME VALUE` lines (a note on stderr if it's missing), then its own host's as `client-build`, `client-os`, `client-cpu`, and `client-mount` (on Linux, the mount's type and its `vers`, `seal`, `sign`, `cache`, `actimeo`, `rsize`, `wsize`, and `rasize` options, from `/proc/self/mountinfo`; on macOS, its type), and on Linux `client-session` (`SMB DIALECT, signed`, `unsigned`, or `encrypted (CIPHER)`, from `/proc/fs/cifs/DebugData`). No host, user, or path names, since results are shared.[^user-bench-info]
 * **Untrusted facts:** whoever serves the share writes `zsmbd-bench.txt`, so `run` reads at most 4,096 bytes and 32 lines of it, keeps only `NAME VALUE` lines whose NAME is at most 32 lowercase letters, digits, and `-`, and escapes anything in VALUE but printable ASCII (`\xNN`, `\\`).[^agent]
-* **Measurements:** one `NAME VALUE UNIT` line each, one decimal, in this order:[^agent]
+* **Measurements:** one `NAME VALUE UNIT` line each, one decimal, in this order, small files being 4 KiB and the latencies from 1,000 stats of one file:[^agent]
   * `write-seq` (MiB/s): N MiB written in `--block` writes, then synced.
   * `read-seq` (MiB/s): `zsmbd-bench.bin` read in `--block` reads; without it, a note on stderr instead.
-  * `create-small`, `stat-small`, `read-small`, `delete-small` (files/s): `--files` files of 4 KiB.
+  * `create-small`, `stat-small`, `read-small`, `delete-small` (files/s): `--files` small files.
   * `list-small` (entries/s): listing their directory.
-  * `stat-latency-p50`, `stat-latency-p99` (us): 1,000 stats of one file.
+  * `stat-latency-p50`, `stat-latency-p99` (us): the stats' median and 99th percentile.
 * **Repeating:** run `seed` again (or remount) before each repeat, so the client's cache, which keeps `zsmbd-bench.bin` until the file changes, doesn't answer `read-seq`.[^agent]
 * **Prior art:** the measurements follow the 2026-12-07 baseline's ([DEVELOPMENT.md](../DEVELOPMENT.md#performance-baseline)); reads aren't direct I/O, which allows one request in flight and so measured round trips there.[^agent]
 * **Limit:** only Linux says what the client negotiated, and not its signing algorithm (`DebugData` doesn't); zsmbd runs no other program, so on macOS and Windows ask the OS (`smbutil statshares -a`, `Get-SmbConnection`).[^agent]
+* **Limit:** `client-session` finds the mount's session by `\\HOST\SHARE`, as `DebugData` lists shares, without the port, so of two mounts of one share through different ports, both report the first's.[^agent]
 * **Limit:** the `server-` lines describe the host as `seed` found it, whatever then serves the share, Samba included; on Windows, zsmbw's `client-` lines give only its build, OS, and threads.[^agent]
 * **Limit:** the client's attribute cache answers what it can, so the stat lines may measure it rather than the server (on Linux, mount with `actimeo=0` to reach the server).[^agent]
 * **Limit:** zsmbd doesn't run on Windows; there, `zsmbw bench run` runs the same code ([test/clients/](../test/clients/README.md)).[^agent]

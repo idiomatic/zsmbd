@@ -18,10 +18,12 @@ test {
 /// The file `seed` writes and `run` reads, in the share's root.
 pub const seed_name = "zsmbd-bench.bin";
 /// The server host's facts, which `seed` writes beside it and `run`
-/// relays: at most `max_info` bytes and `max_info_lines` lines of it.
+/// relays: at most `max_info` bytes and `max_info_lines` lines of it,
+/// each fact's name at most `max_name` bytes.
 pub const info_name = "zsmbd-bench.txt";
 pub const max_info = 4096;
 pub const max_info_lines = 32;
+const max_name = 32;
 /// The directory `run` works in, in the share's root: made, and removed
 /// after (one left by an interrupted run is removed first).
 pub const work_name = "zsmbd-bench";
@@ -37,6 +39,29 @@ const latency_ops = 1000;
 
 pub const Mode = enum { seed, run };
 
+/// The tool running bench: its build line names it and its version, and
+/// its messages start `NAME: bench: `.
+pub const Tool = struct {
+    name: []const u8,
+    version: []const u8,
+
+    fn note(t: Tool, comptime fmt: []const u8, args: anytype) void {
+        std.debug.print("{s}: bench: " ++ fmt ++ "\n", .{t.name} ++ args);
+    }
+};
+
+/// Why `Options.parse` refused the arguments, for the usage error's
+/// message; `msg` points into `buf`, so it's read in place.
+pub const Refusal = struct {
+    buf: [128]u8 = undefined,
+    msg: []const u8 = "",
+
+    fn refuse(r: *Refusal, comptime fmt: []const u8, args: anytype) error{Usage} {
+        r.msg = std.fmt.bufPrint(&r.buf, fmt, args) catch &r.buf;
+        return error.Usage;
+    }
+};
+
 pub const Options = struct {
     mode: Mode,
     /// `seed`'s DIR or `run`'s ROOT.
@@ -49,30 +74,34 @@ pub const Options = struct {
 
     /// `seed DIR [--mib N]` or `run ROOT [--mib N] [--block KiB]
     /// [--files N]`, each flag at most once; anything else is
-    /// error.Usage.
-    pub fn parse(args: []const [:0]const u8) error{Usage}!Options {
-        if (args.len < 2) return error.Usage;
-        var o: Options = .{ .mode = std.meta.stringToEnum(Mode, args[0]) orelse return error.Usage, .path = args[1] };
+    /// error.Usage, with what was wrong in `why`.
+    pub fn parse(args: []const [:0]const u8, why: *Refusal) error{Usage}!Options {
+        if (args.len == 0) return why.refuse("give seed DIR or run ROOT", .{});
+        const mode = std.meta.stringToEnum(Mode, args[0]) orelse
+            return why.refuse("unknown mode {s}; give seed DIR or run ROOT", .{args[0]});
+        if (args.len < 2) return why.refuse("{s} needs {s}", .{ args[0], if (mode == .seed) "DIR" else "ROOT" });
+        var o: Options = .{ .mode = mode, .path = args[1] };
         const Flag = enum { @"--mib", @"--block", @"--files" };
         var seen: std.EnumSet(Flag) = .empty;
         var i: usize = 2;
         while (i < args.len) : (i += 2) {
-            const f = std.meta.stringToEnum(Flag, args[i]) orelse return error.Usage;
-            if (seen.contains(f) or i + 1 >= args.len) return error.Usage;
-            if (o.mode == .seed and f != .@"--mib") return error.Usage;
+            const f = std.meta.stringToEnum(Flag, args[i]) orelse return why.refuse("unknown option {s}", .{args[i]});
+            if (o.mode == .seed and f != .@"--mib") return why.refuse("seed takes only --mib", .{});
+            if (seen.contains(f)) return why.refuse("{t} given twice", .{f});
+            if (i + 1 >= args.len) return why.refuse("{t} needs a number", .{f});
             seen.insert(f);
-            const v = std.fmt.parseInt(u32, args[i + 1], 10) catch return error.Usage;
+            const v = std.fmt.parseInt(u32, args[i + 1], 10) catch 0;
             switch (f) {
-                .@"--mib" => o.mib = try bounded(v, 1, max_mib),
-                .@"--block" => o.block = 1024 * try bounded(v, 4, max_block_kib),
-                .@"--files" => o.files = try bounded(v, 1, max_files),
+                .@"--mib" => o.mib = try bounded(why, f, v, 1, max_mib, ""),
+                .@"--block" => o.block = 1024 * try bounded(why, f, v, 4, max_block_kib, " KiB"),
+                .@"--files" => o.files = try bounded(why, f, v, 1, max_files, ""),
             }
         }
         return o;
     }
 
-    fn bounded(v: u32, lo: u32, hi: u32) error{Usage}!u32 {
-        return if (v < lo or v > hi) error.Usage else v;
+    fn bounded(why: *Refusal, flag: anytype, v: u32, lo: u32, hi: u32, unit: []const u8) error{Usage}!u32 {
+        return if (v < lo or v > hi) why.refuse("{t} takes {d} to {d}{s}", .{ flag, lo, hi, unit }) else v;
     }
 };
 
@@ -100,8 +129,8 @@ fn fill(buf: []u8) void {
 
 /// Writes `o.mib` MiB to `o.path`/zsmbd-bench.bin, and this host's
 /// facts to zsmbd-bench.txt, replacing them, and makes `o.path` (and its
-/// parents) if missing. PROGRAM names the tool and its version.
-pub fn seed(gpa: Allocator, io: Io, o: Options, program: []const u8, why: *Failure) !void {
+/// parents) if missing.
+pub fn seed(gpa: Allocator, io: Io, o: Options, tool: Tool, why: *Failure) !void {
     why.step = o.path;
     const dir = try Dir.cwd().createDirPathOpen(io, o.path, .{});
     defer dir.close(io);
@@ -118,20 +147,21 @@ pub fn seed(gpa: Allocator, io: Io, o: Options, program: []const u8, why: *Failu
     why.step = "write " ++ info_name;
     var ib: [max_info]u8 = undefined;
     var w: Io.Writer = .fixed(&ib);
-    try host.writeBuild(&w, "", program);
+    try host.writeBuild(&w, "", tool.name, tool.version);
     try host.writeOs(&w, "");
     try host.writeCpu(gpa, io, &w, "");
     const zpath = try gpa.dupeSentinel(u8, o.path, 0);
     defer gpa.free(zpath);
-    if (try host.writeFs(&w, "", zpath)) |fs| if (fs.in_memory)
-        std.debug.print("zsmbd: bench: warning: {s} is in memory ({s}), so write-seq won't reach a disk; seed a folder on one, such as /var/tmp/bench\n", .{ o.path, fs.name });
+    var nb: host.NameBuf = undefined;
+    if (try host.writeFs(&w, "", zpath, &nb)) |fs| if (fs.in_memory)
+        tool.note("warning: {s} is in memory ({s}), so write-seq won't reach a disk; seed a folder on one, such as /var/tmp/bench", .{ o.path, fs.name });
     try host.writeTime(io, &w, "", "seeded-at");
     try dir.writeFile(io, .{ .sub_path = info_name, .data = w.buffered() });
 }
 
 /// Prints the server's facts, `text` (zsmbd-bench.txt, which whoever
 /// serves the share controls): each `NAME VALUE` line, NAME of lowercase
-/// letters, digits, and `-`, at most 32, as `server-NAME VALUE`, with
+/// letters, digits, and `-`, at most `max_name`, as `server-NAME VALUE`, with
 /// anything but printable ASCII in VALUE escaped (`\xNN`, and `\\`);
 /// other lines are skipped. At most `max_info_lines` lines.
 pub fn relay(text: []const u8, out: *Io.Writer) Io.Writer.Error!void {
@@ -155,15 +185,14 @@ pub fn relay(text: []const u8, out: *Io.Writer) Io.Writer.Error!void {
 }
 
 fn infoName(name: []const u8) bool {
-    if (name.len == 0 or name.len > 32) return false;
+    if (name.len == 0 or name.len > max_name) return false;
     for (name) |ch| if (!(std.ascii.isLower(ch) or std.ascii.isDigit(ch) or ch == '-')) return false;
     return true;
 }
 
 /// The server's facts (`relay`), this host's as `client-NAME VALUE`,
-/// then one measurement per line on `out`: `NAME VALUE UNIT`. PROGRAM
-/// names the tool and its version.
-pub fn run(gpa: Allocator, io: Io, o: Options, program: []const u8, out: *Io.Writer, why: *Failure) !void {
+/// then one measurement per line on `out`: `NAME VALUE UNIT`.
+pub fn run(gpa: Allocator, io: Io, o: Options, tool: Tool, out: *Io.Writer, why: *Failure) !void {
     why.step = o.path;
     const share = try Dir.cwd().openDir(io, o.path, .{});
     defer share.close(io);
@@ -171,14 +200,19 @@ pub fn run(gpa: Allocator, io: Io, o: Options, program: []const u8, out: *Io.Wri
     if (share.openFile(io, info_name, .{})) |f| {
         defer f.close(io);
         var ib: [max_info]u8 = undefined;
-        const n = try f.readPositional(io, &.{&ib}, 0);
+        var n: usize = 0;
+        while (n < ib.len) {
+            const k = try f.readPositional(io, &.{ib[n..]}, n);
+            if (k == 0) break;
+            n += k;
+        }
         try relay(ib[0..n], out);
     } else |e| switch (e) {
-        error.FileNotFound => std.debug.print("zsmbd: bench: no " ++ info_name ++ " in the share, so no server- lines: run `zsmbd bench seed DIR` on the server\n", .{}),
+        error.FileNotFound => tool.note("no " ++ info_name ++ " in the share, so no server- lines: run `zsmbd bench seed DIR` on the server", .{}),
         else => return e,
     }
     why.step = "describe this host";
-    try host.writeBuild(out, "client-", program);
+    try host.writeBuild(out, "client-", tool.name, tool.version);
     try host.writeOs(out, "client-");
     try host.writeCpu(gpa, io, out, "client-");
     const zroot = try gpa.dupeSentinel(u8, o.path, 0);
@@ -190,14 +224,14 @@ pub fn run(gpa: Allocator, io: Io, o: Options, program: []const u8, out: *Io.Wri
     why.step = "make " ++ work_name;
     try share.createDir(io, work_name, .default_dir);
     defer share.deleteTree(io, work_name) catch {};
-    const dir = try share.openDir(io, work_name, .{ .iterate = true });
+    const dir = try share.openDir(io, work_name, .{});
     defer dir.close(io);
 
     const buf = try gpa.alloc(u8, o.block);
     defer gpa.free(buf);
     fill(buf);
     try writeSeq(io, dir, buf, o.mib, out, why);
-    try readSeq(io, share, buf, out, why);
+    try readSeq(io, share, buf, tool, out, why);
     try small(io, dir, buf[0..small_size], o.files, out, why);
     try latency(gpa, io, dir, buf[0..small_size], out, why);
 }
@@ -233,11 +267,11 @@ fn writeSeq(io: Io, dir: Dir, buf: []const u8, mib: u32, out: *Io.Writer, why: *
 
 /// Reads `seed`'s file, if there is one; else says, on stderr, that
 /// `read-seq` needs it.
-fn readSeq(io: Io, share: Dir, buf: []u8, out: *Io.Writer, why: *Failure) !void {
+fn readSeq(io: Io, share: Dir, buf: []u8, tool: Tool, out: *Io.Writer, why: *Failure) !void {
     why.step = "read " ++ seed_name;
     const f = share.openFile(io, seed_name, .{}) catch |e| switch (e) {
         error.FileNotFound => {
-            std.debug.print("zsmbd: bench: no " ++ seed_name ++ " in the share, so no read-seq\n", .{});
+            tool.note("no " ++ seed_name ++ " in the share, so no read-seq", .{});
             return;
         },
         else => return e,
@@ -322,25 +356,35 @@ fn latency(gpa: Allocator, io: Io, dir: Dir, data: []const u8, out: *Io.Writer, 
     try line(out, "stat-latency-p99", @as(f64, @floatFromInt(samples[samples.len * 99 / 100])) / us, "us");
 }
 
+const test_tool: Tool = .{ .name = "zsmbd", .version = "test" };
+
+// docs/reference.md, bench, Bounds.
 test "options parse once, bounded, each flag once and only where it applies" {
     const t = std.testing;
-    const o = try Options.parse(&.{ "run", "/mnt/s", "--block", "4096", "--files", "10" });
+    var why: Refusal = .{};
+    const o = try Options.parse(&.{ "run", "/mnt/s", "--block", "4096", "--files", "10" }, &why);
     try t.expectEqual(Mode.run, o.mode);
     try t.expectEqual(@as(u32, 4096 * 1024), o.block);
     try t.expectEqual(@as(u32, 1024), o.mib);
     try t.expectEqual(@as(u32, 10), o.files);
-    try t.expectEqual(@as(u32, 8), (try Options.parse(&.{ "seed", "/srv/s", "--mib", "8" })).mib);
-    for ([_][]const [:0]const u8{
-        &.{"run"},
-        &.{ "bogus", "/mnt/s" },
-        &.{ "run", "/mnt/s", "--mib" },
-        &.{ "run", "/mnt/s", "--mib", "0" },
-        &.{ "run", "/mnt/s", "--mib", "65537" },
-        &.{ "run", "/mnt/s", "--block", "2" },
-        &.{ "run", "/mnt/s", "--files", "1", "--files", "2" },
-        &.{ "run", "/mnt/s", "extra" },
-        &.{ "seed", "/srv/s", "--files", "10" },
-    }) |args| try t.expectError(error.Usage, Options.parse(args));
+    try t.expectEqual(@as(u32, 8), (try Options.parse(&.{ "seed", "/srv/s", "--mib", "8" }, &why)).mib);
+    for ([_]struct { []const [:0]const u8, []const u8 }{
+        .{ &.{}, "give seed DIR or run ROOT" },
+        .{ &.{"run"}, "run needs ROOT" },
+        .{ &.{"seed"}, "seed needs DIR" },
+        .{ &.{ "bogus", "/mnt/s" }, "unknown mode bogus; give seed DIR or run ROOT" },
+        .{ &.{ "run", "/mnt/s", "--mib" }, "--mib needs a number" },
+        .{ &.{ "run", "/mnt/s", "--mib", "0" }, "--mib takes 1 to 65536" },
+        .{ &.{ "run", "/mnt/s", "--mib", "65537" }, "--mib takes 1 to 65536" },
+        .{ &.{ "run", "/mnt/s", "--mib", "x" }, "--mib takes 1 to 65536" },
+        .{ &.{ "run", "/mnt/s", "--block", "2" }, "--block takes 4 to 16384 KiB" },
+        .{ &.{ "run", "/mnt/s", "--files", "1", "--files", "2" }, "--files given twice" },
+        .{ &.{ "run", "/mnt/s", "extra" }, "unknown option extra" },
+        .{ &.{ "seed", "/srv/s", "--files", "10" }, "seed takes only --mib" },
+    }) |case| {
+        try t.expectError(error.Usage, Options.parse(case[0], &why));
+        try t.expectEqualStrings(case[1], why.msg);
+    }
 }
 
 test "seed, then run, measure a directory and leave only the seed" {
@@ -352,15 +396,16 @@ test "seed, then run, measure a directory and leave only the seed" {
     pb[len] = 0;
     const root = pb[0..len :0];
     var why: Failure = .{};
-    try seed(t.allocator, t.io, try .parse(&.{ "seed", root, "--mib", "2" }), "zsmbd test", &why);
+    var refusal: Refusal = .{};
+    try seed(t.allocator, t.io, try .parse(&.{ "seed", root, "--mib", "2" }, &refusal), test_tool, &why);
     // A missing DIR is made, parents included.
     var nb: [std.fs.max_path_bytes + 1]u8 = undefined;
     const nested = try std.fmt.bufPrintSentinel(&nb, "{s}/b/c", .{root}, 0);
-    try seed(t.allocator, t.io, try .parse(&.{ "seed", nested, "--mib", "1" }), "zsmbd test", &why);
+    try seed(t.allocator, t.io, try .parse(&.{ "seed", nested, "--mib", "1" }, &refusal), test_tool, &why);
     try t.expectEqual(@as(u64, 1 << 20), (try tmp.dir.statFile(t.io, "b/c/" ++ seed_name, .{})).size);
     var buf: [4096]u8 = undefined;
     var w: Io.Writer = .fixed(&buf);
-    try run(t.allocator, t.io, try .parse(&.{ "run", root, "--mib", "1", "--block", "64", "--files", "5" }), "zsmbd test", &w, &why);
+    try run(t.allocator, t.io, try .parse(&.{ "run", root, "--mib", "1", "--block", "64", "--files", "5" }, &refusal), test_tool, &w, &why);
     var names: [9][]const u8 = undefined;
     var it = std.mem.splitScalar(u8, std.mem.trimEnd(u8, w.buffered(), "\n"), '\n');
     // The server's facts, then this host's, then the measurements.

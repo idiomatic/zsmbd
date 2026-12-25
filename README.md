@@ -525,7 +525,7 @@ Windows reaches only port 445: drop `--smb 4450`, and run
 | Client | Mount |
 |---|---|
 | macOS | `mkdir -p /var/tmp/bench && mount_smbfs //bench:bench@HOST:4450/bench /var/tmp/bench` |
-| Linux | `mkdir -p /var/tmp/bench && sudo mount -t cifs //HOST/bench /var/tmp/bench -o username=bench,password=bench,port=4450,uid=$(id -u),gid=$(id -g),vers=3.1.1` |
+| Linux | `mkdir -p /var/tmp/bench && sudo mount -t cifs //HOST/bench /var/tmp/bench -o username=bench,password=bench,port=4450,uid=$(id -u),gid=$(id -g),vers=3.1.1,actimeo=0` |
 | Windows | `net use Z: \\HOST\bench bench /user:bench` |
 
 ```bash
@@ -553,6 +553,10 @@ delete-small 3593.8 files/s
 stat-latency-p50 0.3 us
 stat-latency-p99 0.4 us
 ```
+
+This sample was mounted with `actimeo=1`, so its stat lines measure the
+client's attribute cache, not the network; `actimeo=0`, as above, reaches
+the server.
 
 On Windows, run `zsmbw bench run Z:\`
 ([test/clients](test/clients/README.md#zsmbw-bench)). Reseed before
