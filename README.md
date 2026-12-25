@@ -317,17 +317,17 @@ or start it as root with `--run-as NAME`.
 
 ### What to expect
 
-zsmbd on an Apple M2 Mac, its clients in VMs on the same Mac; over
-gigabit Ethernet, the link's 110 MB/s or so is the ceiling:
+zsmbd on an Apple M2 Mac, its clients in a VM and a container on the
+same Mac (`zsmbd bench run`, 2026-12-25); over gigabit Ethernet, the
+link's 110 MB/s or so is the ceiling:
 
 | Work | macOS client, signed | macOS client, encrypted | Linux client, signed | Linux client, encrypted |
 |---|---|---|---|---|
-| Write a 1 GiB file (MiB/s) | 233–268 | 281 | 401–455 | 257–264 |
-| Read a 1 GiB file (MiB/s) | 277–314 | 379 | 426–441 | 260–273 |
-| Create 1,000 small files (s) | 58.8 | 58.0 | 0.5 | 1.7 |
-| `find` of a source tree (s) | 19.9 | 19.4 | 0.5 | 0.5 |
+| Write a 1 GiB file (MiB/s) | 196–350 | 249–315 | 433–460 | 264–269 |
+| Read a 1 GiB file (MiB/s) | 287–363 | 317–349 | 396–446 | 264–272 |
+| Create small files (per s) | 23–26 | 18–22 | 2,099–3,388 | 2,131–2,382 |
 
-- **Small files from a Mac:** macOS takes about 50 ms to create each
+- **Small files from a Mac:** macOS takes about 40 ms to create each
   file, whatever the server (Apple's own included).
 - **Over 2.5GbE:** an Intel N150 server and a Linux client wrote 1 GiB
   at 262 MiB/s signed and 227 encrypted, and read at 248 and 214, near
@@ -361,7 +361,7 @@ Windows reaches only port 445: drop `--smb 4450`, and run
 
 ```
 $ zsmbd bench run /var/tmp/bench
-server-build zsmbd 0.5.0 aarch64-macos-none ReleaseSafe, hardware AES
+server-build zsmbd 0.5.0 aarch64-macos-none safe, hardware AES
 …
 client-session SMB 3.1.1, signed
 write-seq 413.4 MiB/s
