@@ -42,7 +42,15 @@ pub fn printUsage(w: *Io.Writer, cmd: Command) Io.Writer.Error!void {
     var it = std.mem.splitScalar(u8, usage, '\n');
     try w.print("{s}\n", .{it.first()});
     var in_cmd = false;
+    var blanks: usize = 0;
     while (it.next()) |l| {
+        // The command list ends at the second blank line; the examples
+        // after it aren't synopses.
+        if (l.len == 0) {
+            blanks += 1;
+            if (blanks == 2) break;
+            continue;
+        }
         if (std.mem.startsWith(u8, l, "    ")) {
             // A continuation of the line before.
             if (in_cmd) try w.print("{s}\n", .{l});
@@ -773,6 +781,8 @@ test "usage for one command" {
     var uw: Io.Writer = .fixed(&ubuf);
     try printUsage(&uw, .user);
     try std.testing.expect(std.mem.indexOf(u8, uw.buffered(), "--run-as NAME") == null);
+    // docs/reference.md, Usage: the examples aren't synopses.
+    try std.testing.expect(std.mem.indexOf(u8, uw.buffered(), "user hal") == null);
 }
 
 test "set lists, shows, and sets, as config-file lines" {

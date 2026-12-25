@@ -42,32 +42,39 @@ usage: zsmbd [--config FILE|-] [--socket PATH] COMMAND
                                   (defaults: 1024 MiB, 1024 KiB, 1000 files)
   help
 
-Commands read as config-file lines, which hold settings (set KEY VALUE), users
-(user NAME [NT_HASH]), and shares (share NAME PATH [OPTION...]). Share
-OPTIONs, each at most once: ro or rw, guest or noguest, and comment=TEXT; a
-change sets only those given. Lists print config-file lines; a user's password
-shows as passwd or nopasswd, never its hash.
-
---config FILE keeps the settings, users, and shares in a plain-text file,
-which may be edited by hand. It holds password hashes, so it is mode 0600.
-user, share, set, and web need it; without it, serve keeps the store in
-memory, so it ends with the run. --config - (serve only) reads the file's
-lines from stdin: in memory, and unchangeable until serve exits.
-
-Ephemeral shares (--share, repeatable, a share line without its "share"; PATH
-may be relative) live in memory, can't change, and can't take a stored share's
-name.
-
-serve --run-as NAME, started as root, binds its ports, then runs as NAME (with
-NAME's groups) before handling any request, so NAME must be able to read the
---config file; without --run-as, a root serve warns at start.
-
-Passwords are read from stdin, one per line, without echo at a terminal.
-
-A running serve is told of share, user, and setting changes, by the CLI and
-the web console, through a control socket beside its config file (FILE.sock);
---socket PATH moves it, none disables it. The web console signs in with a
-token, new each run, printed in a link when it starts.
+Examples, in part:
+  set encrypt yes                 a setting: commands take config-file lines
+                                  like these, and lists print them
+  user hal NT_HASH                a user; listed as user hal passwd (or
+                                  nopasswd), never with its hash
+  share docs /srv/docs ro guest comment=Team
+                                  a share; OPTIONs at most once each: ro or
+                                  rw, guest or noguest, comment=TEXT; a change
+                                  sets only those given
+  --config /etc/zsmbd.conf        keeps settings, users, and shares in a
+                                  plain-text file, editable by hand, mode 0600
+                                  (it holds password hashes); user, share,
+                                  set, and web need it
+  serve                           without --config: the store is in memory,
+                                  ending with the run
+  --config - serve < zsmbd.conf   serve only: the file's lines from stdin, in
+                                  memory, unchangeable until serve exits
+  serve --share 'tmp ./tmp ro'    ephemeral: a share line without its "share",
+                                  repeatable, PATH maybe relative; in memory,
+                                  unchangeable, and never a stored share's
+                                  name
+  serve --run-as zsmbd            as root: binds its ports, then runs as zsmbd
+                                  (with its groups) before any request, so
+                                  zsmbd must read the --config file; a root
+                                  serve without --run-as warns
+  user hal passwd < pw.txt        passwords come from stdin, one per line,
+                                  unechoed at a terminal
+  --socket /run/zsmbd.sock        where a running serve hears share, user, and
+                                  setting changes from the CLI and web console
+                                  (default: FILE.sock, beside the config file;
+                                  none disables it)
+  web 8080                        signs in with a token, new each run, printed
+                                  in a link when it starts
 ```
 
 ## Protocol

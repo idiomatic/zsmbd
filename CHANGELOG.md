@@ -19,7 +19,7 @@ All notable changes to zsmbd are documented here. The format follows [Keep a Cha
 - `zsmbd share NAME` shows shares `serve` was given with `--share`, and says why they can't be changed.
 - User and share names may not start with `-`.
 - `zsmbd set` shows the default server name upper-cased, as clients see it.
-- `zsmbd help` fits 78 columns; [docs/reference.md](docs/reference.md#usage) holds the same text.
+- `zsmbd help` fits 78 columns and ends with examples; [docs/reference.md](docs/reference.md#usage) holds the same text.
 - The control socket's `list sources` answers one line: the config file's path, `memory`, or `stdin`.
 - The server archive carries the reference, SECURITY.md, and the example config.
 - README rewritten for end users, quick start first; the full reference is now [docs/reference.md](docs/reference.md).
