@@ -68,6 +68,9 @@ pub const Lease = struct {
     /// Asked for with a V2 context, so answered with one, epochs counted.
     v2: bool,
     epoch: u16,
+    /// The ParentLeaseKey of the V2 context that made it, echoed in each
+    /// reply (MS-SMB2 3.3.5.9.11).
+    parent: ?[16]u8 = null,
 };
 
 /// A file system object that has at least one open handle: the state its

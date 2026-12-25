@@ -482,7 +482,8 @@ file, other clients' included; POSIX lacks them, so the server keeps a
   7.6).
 - **Leases:** `Lease` entries, one per connection and lease key, each
   held by the opens there that name it (`Open.lease_key`), with whether
-  it holds read caching and its epoch; `releaseLease` drops one with its
+  it holds read caching, its epoch, and the ParentLeaseKey it was made
+  with; `releaseLease` drops one with its
   last open (section 7.6).
 - **Lifetime:** created on first open, freed by `dropNodeIfUnused` at the
   last close; all node operations hold the server lock.
@@ -505,7 +506,9 @@ file, other clients' included; POSIX lacks them, so the server keeps a
   watcher's `outbox`, written by one `drainOutbox` task per watcher in the
   server's group, so a client that stops reading blocks only that task.
   Lease breaks (`breaks`, `postBreak`) go out by the same task, even to
-  the connection that caused them.
+  the connection that caused them. Each needs a grant since the last,
+  by a CREATE whose reply shares the stuck socket, so few wait; past
+  `max_breaks`, or without memory, the holder is shut down instead.
 - **Status:** completions report `STATUS_NOTIFY_ENUM_DIR` ("re-list"),
   which every client accepts; changes made directly on the host go
   unseen.
@@ -871,7 +874,8 @@ Commands:
   byte-range lock check; offset all-ones appends. Other handles'
   exclusive locks block both; shared locks block writes, the owner's too.
   A WRITE then `fsync`s when write-through, else starts writeback
-  (`vfs.startWriteback`, Linux's `sync_file_range`; a no-op elsewhere).
+  (`vfs.startWriteback`, Linux's `sync_file_range`; a no-op elsewhere),
+  ignoring its failure.
 - **LOCK:** all or nothing; a conflict is `STATUS_LOCK_NOT_GRANTED` at
   once; a request past a limit is refused whole. Locking needs
   `FILE_READ_DATA` or `FILE_WRITE_DATA`, as Windows's I/O manager does

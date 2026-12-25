@@ -476,13 +476,13 @@ extern "c" fn sync_file_range(fd: c_int, off: i64, n: i64, flags: c_uint) c_int;
 
 /// Start writing `len` bytes at `off` to disk, without waiting for them
 /// (Linux's `sync_file_range` with `SYNC_FILE_RANGE_WRITE`), so a later
-/// fsync finds them written; elsewhere nothing. Best effort: a failure
-/// leaves the data to the kernel's own writeback.
-pub fn startWriteback(fd: Fd, off: u64, len: u64) void {
+/// fsync finds them written; elsewhere nothing. Best effort: callers
+/// ignore a failure, which leaves the data to the kernel's own writeback.
+pub fn startWriteback(fd: Fd, off: u64, len: u64) Error!void {
     // A length of 0 would mean "to the end of the file".
     if (!is_linux or len == 0) return;
     const sync_file_range_write = 2;
-    _ = sync_file_range(fd, @intCast(off), @intCast(len), sync_file_range_write);
+    try call(sync_file_range, .{ fd, @as(i64, @intCast(off)), @as(i64, @intCast(len)), @as(c_uint, sync_file_range_write) });
 }
 
 pub fn chmod(fd: Fd, mode: u32) Error!void {
@@ -1401,6 +1401,25 @@ test "chmodPath changes a regular file's mode" {
     const gone = try std.fmt.allocPrintSentinel(gpa, "{s}/gone.txt", .{dir}, 0);
     defer gpa.free(gone);
     try std.testing.expectError(error.NotFound, chmodPath(gone, 0o644));
+}
+
+test "startWriteback works on a written file, and fsync follows it" {
+    // docs/reference.md, Protocol, Writeback.
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "art.bin", .data = "" });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(std.testing.io, &buf);
+    buf[n] = 0;
+    const dir = try openDir(buf[0..n :0]);
+    defer closeFd(dir);
+    const fd = try openAt(dir, "art.bin", .read_write);
+    defer closeFd(fd);
+    const data: [64 * 1024]u8 = @splat(0x5a);
+    try pwriteAll(fd, &data, 4096);
+    try startWriteback(fd, 4096, data.len);
+    try sync(fd);
 }
 
 test "a cross-device rename is STATUS_NOT_SAME_DEVICE, so clients copy" {

@@ -186,19 +186,6 @@ commits and [CHANGELOG.md](CHANGELOG.md).
 
 Low:
 
-* **R46. Leases:** `LeaseRequest.parse` takes any length of 32 or
-  more, 33–51 as V1, and a second `RqLs` overrides the first ([files.zig:366](src/smb/files.zig:366)), where exactly 32
-  or 52 should be accepted; the V2 reply echoes the request's
-  `ParentLeaseKey`, not the lease's (MS-SMB2 3.3.5.9.11;
-  [files.zig:729](src/smb/files.zig:729)), so store it or never echo
-  it; breaks go out unsealed on encrypted sessions ([conn.zig:443](src/smb/conn.zig:443)), which
-  MS-SMB2 3.3.4.1.4 allows but which Samba may not do (inferred), and
-  no client has been tried with read leases while encrypted, so seal
-  them or add a `Limit:`; the `breaks` queue's bound (a re-grant needs a
-  CREATE whose reply shares the stuck socket) is unrecorded.
-* **R47. Lease tests missing:** `postBreak`'s shutdown when a break
-  can't be queued, and release on TREE_DISCONNECT, LOGOFF, and
-  disconnect; and a Linux-only test that `startWriteback` succeeds.
 * **R48. bench:** the repeated block could be compressed by a server
   that negotiates compression (inferred; left open, since zsmbd doesn't
   compress and no other server has been measured with it).

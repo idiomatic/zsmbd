@@ -353,19 +353,23 @@ fn lockConflict(srv: *Server, o: *Open, off: u64, len: u64, transfer: Transfer) 
 
 const CreateCtxs = struct { mxac: bool = false, qfid: bool = false, lease: ?LeaseRequest = null };
 
-/// An `RqLs` create context (MS-SMB2 2.2.13.2.8, 2.2.13.2.10): 32 bytes
-/// for V1, 52 for V2.
+/// An `RqLs` create context (MS-SMB2 2.2.13.2.8, 2.2.13.2.10): exactly 32
+/// bytes for V1, 52 for V2; any other DataLength is
+/// `STATUS_INVALID_PARAMETER` (3.3.5.9, Create Context Validation).
 const LeaseRequest = struct {
     key: [16]u8,
     state: u32,
     v2: bool,
-    /// V2's ParentLeaseKey, when its flag says it's set; echoed back.
+    /// V2's ParentLeaseKey, when its flag says it's set.
     parent: ?[16]u8,
     epoch: u16,
 
     fn parse(d: []const u8) !LeaseRequest {
-        if (d.len < 32) return error.Malformed;
-        const v2 = d.len >= 52;
+        const v2 = switch (d.len) {
+            32 => false,
+            52 => true,
+            else => return error.Malformed,
+        };
         const has_parent = v2 and wire.get32(d, 20) & proto.LeaseFlags.parent_lease_key_set != 0;
         return .{
             .key = d[0..16].*,
@@ -385,7 +389,11 @@ fn parseCreateContexts(blob: []const u8) !CreateCtxs {
         const name = try wire.slice(blob, p + wire.get16(c, 4), wire.get16(c, 6));
         if (std.mem.eql(u8, name, "MxAc")) r.mxac = true;
         if (std.mem.eql(u8, name, "QFid")) r.qfid = true;
-        if (std.mem.eql(u8, name, "RqLs")) r.lease = try .parse(try wire.slice(blob, p + wire.get16(c, 10), wire.get32(c, 12)));
+        if (std.mem.eql(u8, name, "RqLs")) {
+            // A second is refused, rather than either one picked.
+            if (r.lease != null) return error.Malformed;
+            r.lease = try .parse(try wire.slice(blob, p + wire.get16(c, 10), wire.get32(c, 12)));
+        }
         const next = wire.get32(c, 0);
         if (next == 0) return r;
         if (next < 16) return error.Malformed;
@@ -720,15 +728,15 @@ fn createContexts(out: *Buf, ctxs: CreateCtxs, lease: ?Granted, max_access: u32,
     var prev: ?usize = null;
     if (lease) |g| {
         // SMB2_CREATE_RESPONSE_LEASE or _V2 (MS-SMB2 2.2.14.2.10, 2.2.14.2.11),
-        // as asked.
+        // as asked, with the lease's own ParentLeaseKey (3.3.5.9.11).
         const r = g.req;
         try contextHeader(out, &prev, "RqLs", if (r.v2) 52 else 32);
         try out.bytes(&r.key);
         try out.u32_(g.state);
-        try out.u32_(if (r.parent != null) proto.LeaseFlags.parent_lease_key_set else 0);
+        try out.u32_(if (r.v2 and g.parent != null) proto.LeaseFlags.parent_lease_key_set else 0);
         try out.u64_(0); // LeaseDuration
         if (r.v2) {
-            try out.bytes(&(r.parent orelse @as([16]u8, @splat(0))));
+            try out.bytes(&(g.parent orelse @as([16]u8, @splat(0))));
             try out.u16_(g.epoch);
             try out.u16_(0);
         }
@@ -801,7 +809,7 @@ fn attachPipe(ctx: *Ctx, o: *Open) !void {
 // ---------------------------------------------------------------- leases
 
 /// A lease as a CREATE answers it.
-const Granted = struct { req: LeaseRequest, state: u32, epoch: u16 };
+const Granted = struct { req: LeaseRequest, state: u32, epoch: u16, parent: ?[16]u8 };
 
 /// Give `o`, registered, the lease `req` names on its file, made if it's
 /// new: `READ_CACHING` when asked for, else none (MS-SMB2 3.3.5.9.8,
@@ -814,7 +822,7 @@ fn takeLease(srv: *Server, o: *Open, req: LeaseRequest) !Granted {
     const l = for (n.leases.items) |*l| {
         if (l.conn == o.conn and std.mem.eql(u8, &l.key, &req.key)) break l;
     } else l: {
-        try n.leases.append(srv.gpa, .{ .conn = o.conn, .key = req.key, .read = false, .v2 = req.v2, .epoch = req.epoch });
+        try n.leases.append(srv.gpa, .{ .conn = o.conn, .key = req.key, .read = false, .v2 = req.v2, .epoch = req.epoch, .parent = req.parent });
         break :l &n.leases.items[n.leases.items.len - 1];
     };
     o.lease_key = req.key;
@@ -822,7 +830,7 @@ fn takeLease(srv: *Server, o: *Open, req: LeaseRequest) !Granted {
         l.read = true;
         if (l.v2) l.epoch +%= 1;
     }
-    return .{ .req = req, .state = if (l.read) proto.LeaseState.read_caching else 0, .epoch = l.epoch };
+    return .{ .req = req, .state = if (l.read) proto.LeaseState.read_caching else 0, .epoch = l.epoch, .parent = l.parent };
 }
 
 /// Whether lease `l` is the one `o` was opened under.
@@ -1220,7 +1228,7 @@ fn write(ctx: *Ctx, msg: []const u8, b: []const u8, out: *Buf) !Reply {
             try beginChange(ctx.srv(), o);
             defer endChange(ctx.srv(), o);
             try vfs.pwriteAll(o.fd, data, off);
-            if (flags & 1 != 0 or o.create_options & CreateOptions.write_through != 0) try vfs.sync(o.fd) else vfs.startWriteback(o.fd, off, len);
+            if (flags & 1 != 0 or o.create_options & CreateOptions.write_through != 0) try vfs.sync(o.fd) else vfs.startWriteback(o.fd, off, len) catch {};
             o.position = off + len;
             if (len > 0) o.modified = true;
             _ = ctx.srv().stats.data_written.fetchAdd(len, .monotonic);
@@ -2462,6 +2470,49 @@ const Fixture = struct {
 
     const Leased = struct { fid: FileId, oplock: u8, state: ?u32, epoch: u16 };
 
+    /// A CREATE of `name` with OplockLevel `LEASE` and an `RqLs` context
+    /// for each of `datas`, its data; returns the status.
+    fn createRqLs(f: *Fixture, name: []const u8, datas: []const []const u8) !u32 {
+        const gpa = testing.allocator;
+        var b = Buf.init(gpa);
+        defer b.deinit();
+        try b.u16_(57);
+        try b.u8_(0);
+        try b.u8_(proto.OplockLevel.lease);
+        try b.zeros(20);
+        try b.u32_(Access.read_data);
+        try b.u32_(0);
+        try b.u32_(share_all);
+        try b.u32_(Disposition.open_if);
+        try b.u32_(0);
+        try b.u16_(hdr + 56);
+        try b.u16_(@intCast(wire.utf16Len(name)));
+        const ctx_at = b.len();
+        try b.zeros(8);
+        _ = try b.utf16(name);
+        try b.alignTo(8);
+        const start = b.len();
+        for (datas, 0..) |d, i| {
+            const at = b.len();
+            try b.u32_(0); // Next (patched)
+            try b.u16_(16);
+            try b.u16_(4);
+            try b.u16_(0);
+            try b.u16_(24);
+            try b.u32_(@intCast(d.len));
+            try b.bytes("RqLs");
+            try b.zeros(4);
+            try b.bytes(d);
+            if (i + 1 < datas.len) {
+                try b.alignTo(8);
+                wire.put32(b.items(), at, @intCast(b.len() - at));
+            }
+        }
+        wire.put32(b.items(), ctx_at, @intCast(hdr + start));
+        wire.put32(b.items(), ctx_at + 4, @intCast(b.len() - start));
+        return f.call(.create, b.items());
+    }
+
     /// A CREATE with OplockLevel `oplock` and an `RqLs` context (V2 when
     /// `v2`, epoch 3) asking for read, handle, and write caching under
     /// `key`, as Linux asks; `state` is the lease answered, if any.
@@ -2834,6 +2885,85 @@ test "a read lease is granted only on a file, and only when asked for" {
     // The last open under the key ends the lease.
     try testing.expectEqual(Status.success, try f.close(v2.fid));
     try testing.expect(!f.srv.nodes.contains(n.key));
+}
+
+test "a lease context is exactly 32 or 52 bytes, and one per CREATE" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var d: [53]u8 = @splat(0);
+    wire.put32(&d, 16, proto.LeaseState.read_caching);
+    // MS-SMB2 3.3.5.9, Create Context Validation; 2.2.13.2.8, 2.2.13.2.10.
+    for ([_]usize{ 0, 31, 33, 51, 53 }) |len| {
+        try testing.expectEqual(Status.invalid_parameter, try f.createRqLs("a", &.{d[0..len]}));
+    }
+    // docs/reference.md, Protocol, Lease contexts: a second is refused.
+    try testing.expectEqual(Status.invalid_parameter, try f.createRqLs("a", &.{ d[0..32], d[0..32] }));
+    try testing.expectEqual(Status.invalid_parameter, try f.createRqLs("a", &.{ d[0..52], d[0..32] }));
+    try testing.expectEqual(@as(u32, 0), f.srv.nodes.count());
+    try testing.expectEqual(Status.success, try f.createRqLs("a", &.{d[0..32]}));
+    try testing.expectEqual(Status.success, try f.close(FileId.get(f.body(), 64)));
+    try testing.expectEqual(Status.success, try f.createRqLs("a", &.{d[0..52]}));
+    try testing.expectEqual(Status.success, try f.close(FileId.get(f.body(), 64)));
+}
+
+test "a V2 reply carries the lease's own ParentLeaseKey" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const parent: [16]u8 = @splat(0x9a);
+    var d: [52]u8 = @splat(0);
+    @memcpy(d[0..16], &@as([16]u8, @splat(0xA1)));
+    wire.put32(&d, 16, proto.LeaseState.read_caching);
+    wire.put32(&d, 20, proto.LeaseFlags.parent_lease_key_set);
+    @memcpy(d[32..48], &parent);
+    // MS-SMB2 3.3.5.9.11: set from the context that makes the lease, then
+    // echoed whatever later ones say.
+    var fids: [2]FileId = undefined;
+    for (&fids, 0..) |*fid, i| {
+        if (i == 1) @memset(d[20..48], 0);
+        try testing.expectEqual(Status.success, try f.createRqLs("a", &.{&d}));
+        const r = f.body();
+        fid.* = FileId.get(r, 64);
+        const c = f.out.items()[wire.get32(r, 80)..];
+        try testing.expectEqualStrings("RqLs", c[16..20]);
+        const got = c[24..];
+        try testing.expectEqual(proto.LeaseFlags.parent_lease_key_set, wire.get32(got, 20));
+        try testing.expectEqualSlices(u8, &parent, got[32..48]);
+    }
+    for (fids) |fid| try testing.expectEqual(Status.success, try f.close(fid));
+}
+
+test "a lease ends with its opens at TREE_DISCONNECT, LOGOFF, and disconnect" {
+    // MS-SMB2 3.3.5.8, 3.3.5.6, 3.3.7.1 close the opens; docs/reference.md,
+    // Protocol, Leases: the lease goes with the last of them.
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const gpa = testing.allocator;
+    var other: Conn = .{ .gpa = gpa, .srv = &f.srv, .id = 2, .stream = undefined };
+    defer {
+        closeEveryOpen(&other);
+        other.opens.map.deinit(gpa);
+    }
+    // Another connection's open keeps the file's node.
+    f.ctx.conn = &other;
+    try testing.expectEqual(Status.success, (try f.create("a", rw, share_all, Disposition.create, 0)).status);
+    f.ctx.conn = f.conn;
+    const Exit = enum { tree_disconnect, logoff, disconnect };
+    for (std.enums.values(Exit)) |exit| {
+        const l = try f.createLeased("a", Disposition.open, 0, proto.OplockLevel.lease, @splat(0xA1), true);
+        try testing.expectEqual(@as(?u32, proto.LeaseState.read_caching), l.state);
+        const n = f.conn.opens.map.get(l.fid.volatile_).?.node.?;
+        try testing.expectEqual(@as(usize, 1), n.leases.items.len);
+        switch (exit) {
+            .tree_disconnect => closeTreeOpens(f.conn, &f.tree),
+            .logoff => closeSessionOpens(f.conn, f.session.id),
+            .disconnect => closeEveryOpen(f.conn),
+        }
+        try testing.expectEqual(@as(usize, 0), f.conn.opens.map.count());
+        try testing.expectEqual(@as(usize, 0), n.leases.items.len);
+    }
 }
 
 test "another open's change breaks a read lease, and its own don't" {

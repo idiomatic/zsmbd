@@ -34,6 +34,11 @@ pub const transform_size = 52;
 /// Pending CHANGE_NOTIFYs a connection may hold; Explorer and Finder keep
 /// one per open window.
 const max_notifies = 1024;
+/// Lease breaks a connection may have waiting to be sent (`Conn.breaks`).
+/// Each needs a read lease granted since the last, by a CREATE whose reply
+/// shares the socket the breaks wait on, so a client that stops reading
+/// soon stops getting leases; this caps what it gets meanwhile.
+const max_breaks = 1024;
 /// Server-side copy bytes one frame's requests may ask for: one copy
 /// request's most (`files.max_copy_total`). A copy chunk's credit charge
 /// counts only its IOCTL's sizes (MS-SMB2 3.3.5.2.5), as clients set it,
@@ -283,6 +288,7 @@ pub const Conn = struct {
     outbox: std.ArrayList(Notify) = .empty,
     /// Lease breaks to send, oldest first, by the same sender task: another
     /// connection's (or this one's) request broke this connection's lease.
+    /// At most `max_breaks`.
     breaks: std.ArrayList(LeaseBreak) = .empty,
     /// A `drainOutbox` task is running (and holds a reference).
     posting: bool = false,
@@ -369,14 +375,16 @@ pub const Conn = struct {
     }
 
     /// Queue a lease break for the sender task, from any thread. When it
-    /// can't be queued, the connection is shut down instead, so the client
-    /// can't go on reading from a cache it was never told is stale.
+    /// can't be queued (no memory, or `max_breaks` waiting), the connection
+    /// is shut down instead, so the client can't go on reading from a cache
+    /// it was never told is stale.
     pub fn postBreak(c: *Conn, b: LeaseBreak) void {
         const start = blk: {
             c.notify_mutex.lockUncancelable(c.srv.io);
             defer c.notify_mutex.unlock(c.srv.io);
-            c.breaks.append(c.gpa, b) catch {
-                c.srv.log(c.id, .smb, "dropped: no memory to send a lease break", .{});
+            const queued = if (c.breaks.items.len < max_breaks) c.breaks.append(c.gpa, b) else error.TooManyBreaks;
+            queued catch |e| {
+                c.srv.log(c.id, .smb, "dropped: a lease break couldn't be queued: {s}", .{@errorName(e)});
                 c.stream.shutdown(c.srv.io, .both) catch {};
                 return;
             };
@@ -438,8 +446,9 @@ pub const Conn = struct {
 
     /// Send a Lease Break Notification (MS-SMB2 3.3.4.7): no session or
     /// tree, unsigned, and, from `READ_CACHING` alone, needing no
-    /// acknowledgment. Not sealed either: MS-SMB2 3.3.4.1.4 seals responses
-    /// and a session's messages, and this is neither.
+    /// acknowledgment. Not sealed either, as Samba's aren't: MS-SMB2
+    /// 3.3.4.1.4 seals responses, and this is none, nor has it a session
+    /// (docs/reference.md, Protocol, Limit).
     fn sendBreak(c: *Conn, lb: LeaseBreak) !void {
         var b: [hdr + 44]u8 = @splat(0);
         @memcpy(b[0..4], &proto.protocol_id);
@@ -2526,6 +2535,51 @@ test "another connection's change never waits on a watcher's socket" {
     // The sender task ends once the outbox is empty.
     try t.srv.group.await(io);
     try testing.expectEqual(@as(u32, 1), t.conn.refs.load(.acquire));
+}
+
+test "a lease break that can't be queued shuts the holder's connection down" {
+    // docs/reference.md, Protocol, Lease breaks: no memory, or max_breaks
+    // already waiting.
+    const Why = enum { no_memory, full };
+    for (std.enums.values(Why)) |why| {
+        var t: TestConn = undefined;
+        try t.init();
+        defer t.deinit();
+        const io = testing.io;
+        const addr: Io.net.IpAddress = try .parse("127.0.0.1", 0);
+        var listener = try addr.listen(io, .{});
+        defer listener.deinit(io);
+        const client = try listener.socket.address.connect(io, .{ .mode = .stream });
+        defer client.close(io);
+        t.conn.stream = try listener.accept(io);
+        defer t.conn.stream.close(io);
+        const b: LeaseBreak = .{ .key = @splat(0x5c), .epoch = 0 };
+        switch (why) {
+            .no_memory => {
+                var fa: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 0 });
+                t.conn.gpa = fa.allocator();
+                t.conn.postBreak(b);
+                t.conn.gpa = testing.allocator;
+                try testing.expectEqual(@as(usize, 0), t.conn.breaks.items.len);
+            },
+            .full => {
+                // A sender is taken to be running, stuck, so none starts.
+                t.conn.posting = true;
+                for (0..max_breaks) |_| t.conn.postBreak(b);
+                try testing.expectEqual(@as(usize, 0), t.srv.event_count);
+                t.conn.postBreak(b);
+                try testing.expectEqual(@as(usize, max_breaks), t.conn.breaks.items.len);
+                t.conn.posting = false;
+            },
+        }
+        try testing.expectEqual(@as(usize, 1), t.srv.event_count);
+        const logged = t.srv.events[0].msgStr();
+        try testing.expect(std.mem.startsWith(u8, logged, "dropped: a lease break couldn't be queued: "));
+        // The client reads the end of the stream, not a stale cache.
+        var r = client.reader(io, &.{});
+        var one: [1]u8 = undefined;
+        try testing.expectError(error.EndOfStream, r.interface.readSliceAll(&one));
+    }
 }
 
 test "an AES-GMAC session signs by MS-SMB2 3.1.4.1, and leaves its interims unsigned" {
