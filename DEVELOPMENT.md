@@ -186,16 +186,6 @@ commits and [CHANGELOG.md](CHANGELOG.md).
 
 Medium:
 
-* **R42. `zig build test` fails on a Mac where Finder opened `src/`:**
-  the source-layout check ([layering.zig:688](test/layering/layering.zig:688))
-  walks every file, ignored ones included, so `src/.DS_Store` fails it.
-  Fix: walk `git ls-files src`, or skip dot files.
-* **R43. The long-password test can turn off a terminal's echo:**
-  `readPassword` reads the injected `c.stdin` but checks the process's
-  real stdin for a terminal ([cli.zig:156](src/cli.zig:156), test at
-  [cli.zig:964](src/cli.zig:964)), so the test binary run by hand at a
-  terminal calls `tcsetattr` on it (inferred). Fix: keep the file behind
-  the reader in `Cli` and check that.
 * **R44. bench's file system name outlives its buffer:** `writeFs`
   returns an `Fs` whose `name` points into its own stack array on macOS
   and for Linux's hex fallback ([host.zig:83](src/bench/host.zig:83));
@@ -271,8 +261,7 @@ From earlier rounds:
 * **Notes:** `dropReplacedDir`'s ctime check can't help (the held
   descriptor keeps the inode from reuse); `cli.subject` needs
   `unreachable` for `.kick` and `.list` where a narrower type would do;
-  a 1,023-byte password ended by CRLF is refused
-  ([cli.zig:161](src/cli.zig:161)); `docs_check` in
+  `docs_check` in
   [main.zig:12](src/main.zig:12) is a test hook without saying so;
   `distlinks.rewrite` also rewrites `](` in code and cuts a target at
   its first `)`; directory-only rename counting

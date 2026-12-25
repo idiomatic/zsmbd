@@ -692,7 +692,8 @@ test "ARCHITECTURE.md's source layout names every file under src/" {
     var bad: usize = 0;
     var found: usize = 0;
     while (try walker.next(io)) |e| {
-        if (e.kind != .file) continue;
+        // Dot files are the host's (Finder's `.DS_Store`), never source.
+        if (e.kind != .file or e.basename[0] == '.') continue;
         const p = try std.fmt.allocPrint(arena, "src/{s}", .{e.path});
         if (listed.remove(p)) {
             found += 1;

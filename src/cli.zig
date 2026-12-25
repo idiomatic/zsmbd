@@ -76,14 +76,21 @@ pub const Cli = struct {
     /// The control socket of a running `serve` on this store, if any.
     control: ?[]const u8 = null,
     pos: usize = 0,
-    /// A password line and its newline.
-    stdin_buf: [max_password + 1]u8 = undefined,
+    /// A password line and its newline, CRLF included.
+    stdin_buf: [max_password + 2]u8 = undefined,
     stdin: ?Io.File.Reader = null,
+    /// Where passwords come from: the process's stdin unless a test gives
+    /// a file, whose terminal check then is its own.
+    stdin_file: ?Io.File = null,
 
     pub fn next(c: *Cli) ?[]const u8 {
         if (c.pos >= c.args.len) return null;
         defer c.pos += 1;
         return c.args[c.pos];
+    }
+
+    fn input(c: *const Cli) Io.File {
+        return c.stdin_file orelse Io.File.stdin();
     }
 
     pub fn need(c: *Cli) ![]const u8 {
@@ -92,7 +99,7 @@ pub const Cli = struct {
 
     /// One reader for the whole command, so consecutive lines aren't lost.
     pub fn stdinReader(c: *Cli) *Io.Reader {
-        if (c.stdin == null) c.stdin = Io.File.stdin().reader(c.io, &c.stdin_buf);
+        if (c.stdin == null) c.stdin = c.input().reader(c.io, &c.stdin_buf);
         return &c.stdin.?.interface;
     }
 
@@ -153,7 +160,7 @@ fn printSetting(c: *Cli, s: auth.Setting) !void {
 /// Prompts for an SMB password.
 fn readPassword(c: *Cli) ![]u8 {
     say("SMB password: ", .{});
-    const stdin = Io.File.stdin();
+    const stdin = c.input();
     // At a terminal, don't echo the password.
     const saved: ?std.posix.termios = if (try stdin.isTty(c.io)) std.posix.tcgetattr(stdin.handle) catch null else null;
     if (saved) |t| {
@@ -169,10 +176,7 @@ fn readPassword(c: *Cli) ![]u8 {
     // A line too long for the buffer fills it with the password: wipe it.
     const line = (c.stdinReader().takeDelimiter('\n') catch |e| {
         c.wipeStdin();
-        if (e == error.StreamTooLong) {
-            say("\nzsmbd: a password is at most {d} bytes\n", .{max_password});
-            return error.Reported;
-        }
+        if (e == error.StreamTooLong) return tooLong();
         return e;
     }) orelse {
         say("\n", .{});
@@ -181,8 +185,14 @@ fn readPassword(c: *Cli) ![]u8 {
     // The line is in the reader's buffer; wipe it once copied.
     defer std.crypto.secureZero(u8, line);
     const pw = std.mem.trimEnd(u8, line, "\r");
+    if (pw.len > max_password) return tooLong();
     say("\n", .{});
     return c.gpa.dupe(u8, pw);
+}
+
+fn tooLong() error{Reported} {
+    say("\nzsmbd: a password is at most {d} bytes\n", .{max_password});
+    return error.Reported;
 }
 
 /// Turns echo back on if a signal ends the process at a password prompt
@@ -975,10 +985,21 @@ test "a password too long is refused, and nothing is set" {
     defer db.close();
     var buf: [64]u8 = undefined;
     var w: Io.Writer = .fixed(&buf);
-    var c: Cli = .{ .gpa = gpa, .io = io, .db = &db, .out = &w, .args = &.{ "hal", "passwd" } };
-    c.stdin = file.reader(io, &c.stdin_buf);
+    var c: Cli = .{ .gpa = gpa, .io = io, .db = &db, .out = &w, .args = &.{ "hal", "passwd" }, .stdin_file = file };
     try testing.expectError(error.Reported, userCmd(&c));
     try testing.expectEqual(null, try db.findUser(gpa, "hal"));
+
+    // docs/reference.md, CLI, user: the longest is taken, ended by CRLF too.
+    const most: [max_password]u8 = @splat('x');
+    try tmp.dir.writeFile(io, .{ .sub_path = "crlf", .data = &most ++ "\r\n" });
+    const crlf = try tmp.dir.openFile(io, "crlf", .{});
+    defer crlf.close(io);
+    w = .fixed(&buf);
+    var ok: Cli = .{ .gpa = gpa, .io = io, .db = &db, .out = &w, .args = &.{ "hal", "passwd" }, .stdin_file = crlf };
+    try userCmd(&ok);
+    const hal = (try db.findUser(gpa, "hal")).?;
+    defer gpa.free(hal.name);
+    try testing.expect(hal.has_password);
 }
 
 test "a share's misplaced or relative path, and a repeated option, say so" {
