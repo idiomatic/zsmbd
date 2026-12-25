@@ -19,6 +19,21 @@ zig build run -- help   # zsmbd with arguments
 zig fmt build.zig src test
 ```
 
+* **Optimized builds:** releases are `-Doptimize=ReleaseSafe` with a `-Dcpu` that has hardware AES, as below; without it (`-Dcpu=x86_64`, the `-compat` archives) signing and encryption run many times slower.
+* **Archives:** [dist.sh](.github/dist.sh) smoke-tests them on the building host, so it builds only for that host.
+
+```sh
+zig build -Doptimize=ReleaseSafe -Dcpu=native        # this machine
+zig build -Doptimize=ReleaseSafe -Dtarget=x86_64-linux-musl \
+  -Dcpu=x86_64_v2+aes+avx+pclmul --prefix var/x86    # release x86_64
+zig build -Doptimize=ReleaseSafe -Dtarget=aarch64-linux-musl \
+  -Dcpu=generic+aes+sha2 --prefix var/arm            # release aarch64
+zig build -Doptimize=ReleaseSafe -Dtarget=aarch64-macos.13.0 \
+  -Dcpu=apple_m1 --prefix var/mac                    # release Apple silicon
+sh .github/dist.sh aarch64-macos -Dtarget=aarch64-macos.13.0 \
+  -Dcpu=apple_m1                                     # archives, in dist/
+```
+
 ### Layout
 
 | Path | Contents |
