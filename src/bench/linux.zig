@@ -277,7 +277,7 @@ const session_sealed_data =
     \\
 ;
 
-// docs/reference.md, bench, Facts.
+// docs/reference.md, bench, Client session.
 test "the session of a mount's share, signed or encrypted" {
     const t = std.testing;
     const s = session(signed_data, "\\\\192.168.64.1\\BENCH").?;
@@ -296,7 +296,7 @@ test "the session of a mount's share, signed or encrypted" {
     try t.expectEqualStrings("AES256-GCM", whole.cipher.?);
 }
 
-// docs/reference.md, bench, Facts.
+// docs/reference.md, bench, Client mount.
 test "the mount options worth reporting, in their order" {
     var buf: [256]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);

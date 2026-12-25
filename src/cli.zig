@@ -853,7 +853,7 @@ test "user adds, shows, clears a password, and deletes" {
             return userCmd(&c);
         }
     }.f;
-    // docs/reference.md, CLI, user: a user added says so, as NAME may be
+    // docs/reference.md, CLI, Adding: a user added says so, as NAME may be
     // mistyped.
     try run_(&db, &w, &e, &.{"hal"});
     try testing.expectEqualStrings("zsmbd: added user hal\n", e.buffered());

@@ -3082,7 +3082,7 @@ test "another open's change breaks a read lease, and its own don't" {
 
 test "a lease break waits for the reply that granted the lease" {
     // MS-SMB2 3.2.5.19.2: a client ignores a break for a lease it doesn't
-    // hold yet; docs/reference.md, Protocol, Lease breaks: none goes out
+    // hold yet; docs/reference.md, Protocol, Break timing: none goes out
     // before the reply that granted the lease.
     var f: Fixture = undefined;
     try f.init();

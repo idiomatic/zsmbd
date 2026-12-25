@@ -574,7 +574,7 @@ test "seed replaces links planted at its names, leaving what they name, and refu
     try t.expect(!dirTrusted(0, 0o1777, 0));
 }
 
-// docs/reference.md, bench, Share's links.
+// docs/reference.md, bench, Share's links and Share's files.
 test "run follows no link the server planted, and reads only regular files" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const t = std.testing;
