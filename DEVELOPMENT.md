@@ -23,7 +23,7 @@ accepted as a limit (noted where it applies, with why).
 
 | Task | Scope | Last done | Commit |
 |---|---|---|---|
-| Security review | Untrusted SMB clients (before and after signing in), share confinement and symlink races, authentication and crypto, resource limits, the web console, the control socket, secrets at rest, and the CI and release supply chain | 2026-12-20 | `709bcb4` |
+| Security review | Untrusted SMB clients (before and after signing in), share confinement and symlink races, authentication and crypto, resource limits, the web console, the control socket, secrets at rest, and the CI and release supply chain | 2026-12-25 | `15af5df` |
 | Code review | libsmbd and zsmbd: correctness, clarity, and conformance to [docs/reference.md](docs/reference.md) and the [specifications](docs/specifications/README.md) | 2026-12-25 | `ccfc578` |
 | Documentation audit | Every document against current behavior and [docs/reference.md](docs/reference.md) | 2026-12-20 | `709bcb4` |
 | Interoperability | Current macOS (`mount_smbfs`) and Windows (mapped drives) clients in VMs, running `zsmbw client` ([test/clients](test/clients/README.md)), and Finder and Explorer by hand, with captures; [test/interop](test/interop/README.md) covers Linux in CI; `zsmbt` under `--profile samba` and `--profile windows` against those servers | 2026-12-21 (`zsmbw client` signed and encrypted: macOS 27.2, 36 passed, 5 skipped each; Windows 11, 35 passed, 4 skipped each; in macOS 27.2, `serve --run-as` as root and port 445 by address; the README's LaunchDaemon last at `641347e`, Finder and Explorer by hand at `633ee8f`) | `e27459f` |
@@ -178,6 +178,112 @@ Bump [build.zig.zon](build.zig.zon)'s version, rename
 ## Open
 
 ### Review findings
+
+From the security review of `15af5df` (2026-12-25, covering
+`709bcb4..15af5df`: read leases, writeback, bench, the one-file store,
+and the CLI's input), in two parts run in parallel: SMB peers; and
+local users, bench, and CI. Each is marked Read (from code) or
+Inferred (depends on behavior not tried).
+
+**High**
+
+* **R51, `bench seed` writes through planted links** (Read): it creates
+  `zsmbd-bench.bin` and `zsmbd-bench.txt` with `createFile` and
+  `writeFile`, which follow a final symbolic link and truncate what's
+  there ([root.zig:142](src/bench/root.zig:142),
+  [root.zig:159](src/bench/root.zig:159)), in a DIR it opens whoever
+  owns it. A local user who can write DIR, or made it first (its own
+  warning suggests `/var/tmp/bench`), points either name at a file of
+  their choosing (`/etc/shadow`, the admin's `zsmbd.conf`), and a seed
+  run as root overwrites it with up to 64 GiB or the facts; on macOS a
+  hard link does it too. Fix: write both with `createFileAtomic` and
+  replace, as [textfile.zig](src/store/textfile.zig) does; refuse a DIR
+  another user owns or can write; a Trust row and a `Limit:` line.
+
+**Medium**
+
+* **R52, `bench run` follows the server's links** (Inferred: needs a
+  client that resolves server-supplied links locally, as Linux's CIFS
+  does for POSIX-extension, `mfsymlinks`, and reparse-point links): it
+  opens `zsmbd-bench` following links
+  ([root.zig:227](src/bench/root.zig:227)) and creates `big`, `lat`, and
+  `small/fN` truncating, without `.exclusive`
+  ([root.zig:255](src/bench/root.zig:255),
+  [root.zig:303](src/bench/root.zig:303),
+  [root.zig:345](src/bench/root.zig:345)), and deletes through
+  `small` ([root.zig:338](src/bench/root.zig:338)). The share's server,
+  already untrusted for `zsmbd-bench.txt`, can make the client overwrite
+  or delete the client user's own files of those names. `deleteTree` is
+  safe. Fix: open `zsmbd-bench` and `small` without following links,
+  create with `.exclusive`, and work relative to the `small` handle.
+* **R53, a break can overtake the CREATE reply that granted its lease**
+  (Inferred): `takeLease` grants under the server lock
+  ([files.zig:816](src/smb/files.zig:816)), but the reply is written
+  later by the holder's task, after its whole compound; another
+  connection's `beginChange` in between queues a break that the
+  separate sender task ([conn.zig:404](src/smb/conn.zig:404)) may send
+  first. A client that finds no lease under the key ignores the break
+  (MS-SMB2 3.2.5.19.2), then trusts the reply's `READ_CACHING` and reads
+  stale data until it closes the file. No attacker is needed: any
+  writer on another connection. Linux matches pending opens by key;
+  macOS and Windows untried. Fix: mark a new grant pending until its
+  reply is written, and have the reply's writer post a break held for
+  it; or send breaks from the holder's own task after its reply.
+
+**Low**
+
+* **R54, lease lists grow under the server lock** (Read): one
+  connection can hold up to `max_files` (16,384) leases on one file,
+  one key per open, and every other client's WRITE, LOCK, or truncation
+  of it scans them twice under the global lock
+  ([files.zig:851](src/smb/files.zig:851)), as `takeLease` and
+  `releaseLease` do ([files.zig:822](src/smb/files.zig:822),
+  [files.zig:909](src/smb/files.zig:909)); every WRITE also takes the
+  lock twice more even with no leases. Fix: count read leases on
+  `Node`, skipping the lock at 0; cap leases per connection per node
+  (8, say), past which a CREATE gets state 0; record the cap.
+* **R55, the unsealed-breaks `Limit:` understates it** (Read): an
+  on-path attacker can also drop a break, leaving the client's cache
+  stale until it closes the file, on signed sessions too
+  ([reference.md:103](docs/reference.md:103)); and zsmbd sends
+  SessionId 0 where Samba sends the session's. Fix: say so.
+* **R56, a read-only user can turn off leasing on a file** (Read): one
+  held byte-range lock stops all grants on the file, and each LOCK
+  breaks the leases ([files.zig:829](src/smb/files.zig:829)); MS-FSA
+  2.1.4.12 breaks on LOCK too, while refusing grants is zsmbd's choice.
+  Performance only (Linux back to one READ at a time). Fix: a `Limit:`
+  beside Leases.
+* **R57, bench's reads follow links too** (Inferred, as R52):
+  `zsmbd-bench.txt` and `zsmbd-bench.bin`
+  ([root.zig:200](src/bench/root.zig:200),
+  [root.zig:272](src/bench/root.zig:272)); a link to `/dev/zero` makes
+  `read-seq` loop forever, a FIFO hangs the open, and a client file's
+  `name value` lines leak into results meant to be shared. Fix: open
+  without following links or directories, and stop `read-seq` at
+  `fstat`'s size.
+* **R58, build.zig's `serve` cases would listen everywhere**
+  ([build.zig:128](build.zig:128)): expected to fail before binding, on
+  the default `0.0.0.0:445`; a regression would serve `/tmp` to the
+  network and hang the test. Fix: add `--smb 127.0.0.1:0`.
+* **R59, SECURITY.md misses the new boundaries**: no Trust rows for a
+  share's server as bench sees it or for users who can write seed's
+  DIR; the File commands row omits lease contexts (exactly 32 or 52
+  bytes, one per CREATE); the limits omit `max_breaks`.
+* **R60, `startWriteback` trusts its caller's range**
+  ([vfs.zig:482](src/smb/vfs.zig:482)): it casts `off` and `len` to
+  `i64` unchecked, safe only because `pwriteAll`'s `checkRange` ran
+  first; it's `pub`. Fix: `try checkRange(off, len)`.
+
+Checked and fine: lease context parsing; connection references held
+across the lock in `Breaks`; lock order (no lock across socket I/O, no
+deadlock between `beginChange` and LOCK); every `beginChange` paired;
+the breaks queue's cap; lease isolation per connection; `sendBreak`
+against MS-SMB2 3.3.4.7; handshake's early refusal (which removes a
+password oracle); `relay`'s escaping and bounds; `/proc` parsing;
+`readPassword`'s wiping and echo; the store's fail-closed `Health`; the
+control socket's C1 refusal. Not covered: anything run (tests, fuzzing,
+clients' handling of R53's early break), Android's `sync_file_range`,
+and code from before `709bcb4`.
 
 From the code review of `ccfc578` (2026-12-25, covering
 `709bcb4..ccfc578`: read leases, writeback, bench, and the one-file
