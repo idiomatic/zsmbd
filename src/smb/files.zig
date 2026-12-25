@@ -545,8 +545,10 @@ fn create(ctx: *Ctx, msg: []const u8, b: []const u8, out: *Buf) !Reply {
     // ignored on a directory, without directory leasing.
     const lease: ?Granted = if (ctxs.lease) |l| if (b[3] == proto.OplockLevel.lease and !p.is_dir) try takeLease(ctx.srv(), o, l) else null else null;
     if (p.trunc) {
-        try breakLeases(ctx.srv(), o);
-        vfs.truncate(o.fd, 0) catch |e| {
+        try beginChange(ctx.srv(), o);
+        const truncated = vfs.truncate(o.fd, 0);
+        endChange(ctx.srv(), o);
+        truncated catch |e| {
             closeOpen(ctx.conn, o);
             return st(vfs.status(e));
         };
@@ -816,7 +818,7 @@ fn takeLease(srv: *Server, o: *Open, req: LeaseRequest) !Granted {
         break :l &n.leases.items[n.leases.items.len - 1];
     };
     o.lease_key = req.key;
-    if (!l.read and req.state & proto.LeaseState.read_caching != 0 and n.locks.items.len == 0) {
+    if (!l.read and req.state & proto.LeaseState.read_caching != 0 and n.locks.items.len == 0 and n.changing == 0) {
         l.read = true;
         if (l.v2) l.epoch +%= 1;
     }
@@ -829,25 +831,22 @@ fn ownLease(l: *const state.Lease, o: *const Open) bool {
     return l.conn == o.conn and std.mem.eql(u8, &l.key, &k);
 }
 
-/// Break to none every read lease on `o`'s file but its own, before `o`
-/// changes the file's data, as MS-FSA 2.1.4.12 lists (a write, a
-/// byte-range lock, setting the end of file or allocation, an
-/// overwriting open), and tell each holder. From `READ_CACHING` no
-/// acknowledgment is due (MS-SMB2 3.3.4.7), so the change goes on at once.
-fn breakLeases(srv: *Server, o: *const Open) !void {
+/// The lease breaks one change owes, collected under the server lock and
+/// sent after it.
+const Breaks = struct {
     const Due = struct { conn: *Conn, b: conn_mod.LeaseBreak };
-    var due: std.ArrayList(Due) = .empty;
-    defer due.deinit(srv.gpa);
-    {
-        srv.lock();
-        defer srv.unlock();
-        const n = o.node orelse return;
+    list: std.ArrayList(Due) = .empty,
+
+    /// Under the server lock: break to none every read lease on node `n`
+    /// but `o`'s own, as MS-FSA 2.1.4.12 lists for a change to the data
+    /// (a write, a byte-range lock, setting the end of file or
+    /// allocation, an overwriting open). All or nothing.
+    fn collect(br: *Breaks, gpa: Allocator, n: *Node, o: *const Open) !void {
         var count: usize = 0;
         for (n.leases.items) |*l| {
             if (l.read and !ownLease(l, o)) count += 1;
         }
-        if (count == 0) return;
-        try due.ensureTotalCapacity(srv.gpa, count);
+        try br.list.ensureUnusedCapacity(gpa, count);
         for (n.leases.items) |*l| {
             if (!l.read or ownLease(l, o)) continue;
             l.read = false;
@@ -855,13 +854,46 @@ fn breakLeases(srv: *Server, o: *const Open) !void {
             // Held past the lock, which is all that keeps the holder's
             // opens, and so the connection, alive.
             l.conn.ref();
-            due.appendAssumeCapacity(.{ .conn = l.conn, .b = .{ .key = l.key, .epoch = if (l.v2) l.epoch else 0 } });
+            br.list.appendAssumeCapacity(.{ .conn = l.conn, .b = .{ .key = l.key, .epoch = if (l.v2) l.epoch else 0 } });
         }
     }
-    for (due.items) |d| {
-        d.conn.postBreak(d.b);
-        d.conn.unref();
+
+    /// Outside the server lock: tell each holder. From `READ_CACHING` no
+    /// acknowledgment is due (MS-SMB2 3.3.4.7), so the change goes on at
+    /// once.
+    fn post(br: *Breaks, gpa: Allocator) void {
+        for (br.list.items) |d| {
+            d.conn.postBreak(d.b);
+            d.conn.unref();
+        }
+        br.list.deinit(gpa);
     }
+};
+
+/// Before `o` changes its file's data: break the other read leases on it,
+/// and grant none until `endChange`, which the caller must call once the
+/// change is done or failed.
+fn beginChange(srv: *Server, o: *const Open) !void {
+    var br: Breaks = .{};
+    {
+        srv.lock();
+        defer srv.unlock();
+        const n = o.node orelse return;
+        br.collect(srv.gpa, n, o) catch |e| {
+            br.list.deinit(srv.gpa);
+            return e;
+        };
+        n.changing += 1;
+    }
+    br.post(srv.gpa);
+}
+
+/// The change `beginChange` announced is over.
+fn endChange(srv: *Server, o: *const Open) void {
+    srv.lock();
+    defer srv.unlock();
+    const n = o.node orelse return;
+    n.changing -= 1;
 }
 
 /// Under the server lock, as `o` leaves node `n`: end its lease when no
@@ -1185,7 +1217,8 @@ fn write(ctx: *Ctx, msg: []const u8, b: []const u8, out: *Buf) !Reply {
             if (o.access & write_rights == 0) return st(Status.access_denied);
             if (off == std.math.maxInt(u64)) off = (try vfs.statFd(o.fd)).size;
             if (lockConflict(ctx.srv(), o, off, len, .write)) return st(Status.file_lock_conflict);
-            try breakLeases(ctx.srv(), o);
+            try beginChange(ctx.srv(), o);
+            defer endChange(ctx.srv(), o);
             try vfs.pwriteAll(o.fd, data, off);
             if (flags & 1 != 0 or o.create_options & CreateOptions.write_through != 0) try vfs.sync(o.fd) else vfs.startWriteback(o.fd, off, len);
             o.position = off + len;
@@ -1225,8 +1258,10 @@ fn lock(ctx: *Ctx, b: []const u8, out: *Buf) !Reply {
         const len = wire.get64(elems, k * 24 + 8);
         if (len != 0 and off +% (len - 1) < off) return st(Status.invalid_lock_range);
     }
-    try breakLeases(srv, o);
-
+    // Leases break once the locks are in, under the same hold, so none is
+    // granted in between; the breaks go out after it.
+    var br: Breaks = .{};
+    defer br.post(srv.gpa);
     srv.lock();
     defer srv.unlock();
     const n = o.node.?;
@@ -1268,6 +1303,10 @@ fn lock(ctx: *Ctx, b: []const u8, out: *Buf) !Reply {
         };
         owned += 1;
     }
+    if (!unlocking) br.collect(srv.gpa, n, o) catch {
+        n.locks.shrinkRetainingCapacity(before);
+        return st(Status.insufficient_resources);
+    };
     try out.u16_(4);
     try out.u16_(0);
     return st(Status.success);
@@ -1725,7 +1764,8 @@ fn setFile(ctx: *Ctx, o: *Open, class: u8, data: []const u8) !?u32 {
             if (o.kind != .file) return Status.invalid_parameter;
             const v = wire.get64(data, 0);
             if (class == FileInfo.allocation and v >= (try vfs.statFd(o.fd)).size) return null;
-            try breakLeases(ctx.srv(), o);
+            try beginChange(ctx.srv(), o);
+            defer endChange(ctx.srv(), o);
             try vfs.truncate(o.fd, v);
             o.modified = true;
         },
@@ -2274,7 +2314,8 @@ fn copyChunk(ctx: *Ctx, dst: *Open, dst_rights: u32, input: []const u8, out: *Bu
     if (src.access & Access.read_data == 0) return st(Status.access_denied);
     if (dst.access & dst_rights != dst_rights) return st(Status.access_denied);
 
-    try breakLeases(srv, dst);
+    try beginChange(srv, dst);
+    defer endChange(srv, dst);
     const buf = try gpa.alloc(u8, max_chunk_size);
     defer gpa.free(buf);
     var written: u32 = 0;
@@ -2563,6 +2604,32 @@ const Fixture = struct {
         return f.call(.query_info, &b);
     }
 
+    /// FSCTL_SRV_COPYCHUNK of `len` bytes from the start of `src` to
+    /// `dst` at `dst_off`, the resume key asked for first.
+    fn copyChunk(f: *Fixture, src: FileId, dst: FileId, dst_off: u64, len: u32) !u32 {
+        var b = try f.withFid(56, &.{ 57, 0 }, src, 8);
+        wire.put32(&b, 4, Fsctl.srv_request_resume_key);
+        wire.put32(&b, 44, 32);
+        wire.put32(&b, 48, 1);
+        const got = try f.call(.ioctl, &b);
+        if (got != Status.success) return got;
+        const key = f.body()[48..][0..24].*;
+        var req: [56 + 32 + 24]u8 = @splat(0);
+        wire.put16(&req, 0, 57);
+        wire.put32(&req, 4, Fsctl.srv_copychunk);
+        wire.put64(&req, 8, dst.persistent);
+        wire.put64(&req, 16, dst.volatile_);
+        wire.put32(&req, 24, hdr + 56);
+        wire.put32(&req, 28, 32 + 24);
+        wire.put32(&req, 44, 12);
+        wire.put32(&req, 48, 1);
+        @memcpy(req[56..80], &key);
+        wire.put32(&req, 80, 1);
+        wire.put64(&req, 88 + 8, dst_off); // TargetOffset
+        wire.put32(&req, 88 + 16, len);
+        return f.call(.ioctl, &req);
+    }
+
     fn lockRange(f: *Fixture, fid: FileId, off: u64, len: u64, flags: u32) !u32 {
         var b = try f.withFid(48, &.{ 48, 0, 1, 0 }, fid, 8);
         wire.put64(&b, 24, off);
@@ -2744,6 +2811,25 @@ test "a read lease is granted only on a file, and only when asked for" {
     const none = try f.createLeased("e", Disposition.open, 0, proto.OplockLevel.lease, @splat(0xE1), true);
     try testing.expectEqual(proto.OplockLevel.lease, none.oplock);
     try testing.expectEqual(@as(?u32, 0), none.state);
+    // Nor while a change is under way past its breaks, whose holder would
+    // cache what's about to change and hear no break.
+    const writer = try f.create("f", Access.read_data | Access.write_data, ShareAccess.read | ShareAccess.write, Disposition.create, 0);
+    const w = f.conn.opens.map.get(writer.fid.volatile_).?;
+    try beginChange(&f.srv, w);
+    const during = try f.createLeased("f", Disposition.open, 0, proto.OplockLevel.lease, @splat(0xF1), true);
+    try testing.expectEqual(@as(?u32, 0), during.state);
+    endChange(&f.srv, w);
+    const after = try f.createLeased("f", Disposition.open, 0, proto.OplockLevel.lease, @splat(0xF1), true);
+    try testing.expectEqual(@as(?u32, proto.LeaseState.read_caching), after.state);
+    try testing.expectEqual(@as(u32, 0), w.node.?.changing);
+    // A lock that fails, and an unlock, change nothing, so break nothing.
+    const holder = try f.createLeased("g", Disposition.create, 0, proto.OplockLevel.lease, @splat(0x61), true);
+    try testing.expectEqual(Status.success, try f.lockRange(holder.fid, 0, 1, proto.LockFlags.exclusive | proto.LockFlags.fail_immediately));
+    const g = f.conn.opens.map.get(holder.fid.volatile_).?.node.?;
+    const other = try f.create("g", Access.read_data | Access.write_data, ShareAccess.read | ShareAccess.write, Disposition.open, 0);
+    try testing.expectEqual(Status.lock_not_granted, try f.lockRange(other.fid, 0, 1, proto.LockFlags.shared | proto.LockFlags.fail_immediately));
+    try testing.expectEqual(Status.range_not_locked, try f.lockRange(other.fid, 0, 1, proto.LockFlags.unlock));
+    try testing.expect(g.leases.items[0].read);
 
     // The last open under the key ends the lease.
     try testing.expectEqual(Status.success, try f.close(v2.fid));
@@ -2783,7 +2869,7 @@ test "another open's change breaks a read lease, and its own don't" {
 
     // MS-FSA 2.1.4.12: each of these, through another connection's open,
     // breaks it; the holder asks again before the next.
-    const Change = enum { write, lock, end_of_file, overwrite };
+    const Change = enum { write, allocation, copy_chunk, lock, end_of_file, overwrite };
     var epoch: u16 = held.epoch;
     for (std.enums.values(Change)) |change| {
         f.ctx.conn = &other;
@@ -2791,6 +2877,13 @@ test "another open's change breaks a read lease, and its own don't" {
         try testing.expectEqual(Status.success, o.status);
         try testing.expectEqual(Status.success, switch (change) {
             .write => try f.write(o.fid, 0, "two"),
+            .allocation => try f.setInfo(o.fid, FileInfo.allocation, &@as([8]u8, @splat(0))),
+            .copy_chunk => copy: {
+                const src = try f.create("src", rw, share, Disposition.open_if, 0);
+                try testing.expectEqual(Status.success, try f.write(src.fid, 0, "art"));
+                defer _ = f.close(src.fid) catch {};
+                break :copy try f.copyChunk(src.fid, o.fid, 0, 3);
+            },
             .lock => try f.lockRange(o.fid, 8, 1, proto.LockFlags.shared | proto.LockFlags.fail_immediately),
             .end_of_file => try f.setInfo(o.fid, FileInfo.end_of_file, &@as([8]u8, @splat(0))),
             .overwrite => Status.success,
@@ -3511,33 +3604,12 @@ test "server-side copy" {
     try testing.expectEqual(Status.success, try f.write(src.fid, 0, "copy me, art"));
     const dst = try f.create("dst", rw, share_all, Disposition.create, 0);
 
-    var b = try f.withFid(56, &.{ 57, 0 }, src.fid, 8);
-    wire.put32(&b, 4, Fsctl.srv_request_resume_key);
-    wire.put32(&b, 44, 32);
-    wire.put32(&b, 48, 1);
-    try testing.expectEqual(Status.success, try f.call(.ioctl, &b));
-    const key = f.body()[48..][0..24].*;
-
-    var req: [56 + 32 + 24]u8 = @splat(0);
-    wire.put16(&req, 0, 57);
-    wire.put32(&req, 4, Fsctl.srv_copychunk);
-    wire.put64(&req, 8, dst.fid.persistent);
-    wire.put64(&req, 16, dst.fid.volatile_);
-    wire.put32(&req, 24, hdr + 56);
-    wire.put32(&req, 28, 32 + 24);
-    wire.put32(&req, 44, 12);
-    wire.put32(&req, 48, 1);
-    @memcpy(req[56..80], &key);
-    wire.put32(&req, 80, 1);
-    wire.put64(&req, 88 + 8, 4); // TargetOffset
-    wire.put32(&req, 88 + 16, 12);
-    try testing.expectEqual(Status.success, try f.call(.ioctl, &req));
+    try testing.expectEqual(Status.success, try f.copyChunk(src.fid, dst.fid, 4, 12));
     try testing.expectEqual(@as(u32, 12), wire.get32(f.body(), 48 + 8));
     try testing.expectEqual(Status.success, try f.read(dst.fid, 0, 100));
     try testing.expectEqualSlices(u8, "\x00\x00\x00\x00copy me, art", f.body()[16..]);
 
-    wire.put32(&req, 88 + 16, 2 * 1024 * 1024);
-    try testing.expectEqual(Status.invalid_parameter, try f.call(.ioctl, &req));
+    try testing.expectEqual(Status.invalid_parameter, try f.copyChunk(src.fid, dst.fid, 4, 2 * 1024 * 1024));
     try testing.expectEqual(@as(u32, max_chunks), wire.get32(f.body(), 48));
 }
 

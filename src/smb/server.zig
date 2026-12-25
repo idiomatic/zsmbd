@@ -54,9 +54,6 @@ pub const Lock = struct {
     }
 };
 
-/// A file system object that has at least one open handle: the state its
-/// opens share. It has no path: each open keeps its own (`Open.path`),
-/// since hard links, bind mounts, and spellings name one file many ways.
 /// A lease on a file (MS-SMB2 3.3.1.4), held by one connection under one
 /// lease key, by the opens there that name it (`Open.lease_key`); it ends
 /// with the last of them. Scoped to the connection rather than the
@@ -73,6 +70,9 @@ pub const Lease = struct {
     epoch: u16,
 };
 
+/// A file system object that has at least one open handle: the state its
+/// opens share. It has no path: each open keeps its own (`Open.path`),
+/// since hard links, bind mounts, and spellings name one file many ways.
 pub const Node = struct {
     key: NodeKey,
     is_dir: bool,
@@ -80,6 +80,10 @@ pub const Node = struct {
     locks: std.ArrayList(Lock) = .empty,
     /// At most one per open, so bounded by `opens`.
     leases: std.ArrayList(Lease) = .empty,
+    /// Changes to the data under way, each past its lease breaks but not
+    /// yet done; while any is, no read lease is granted, since its holder
+    /// could cache what's about to change and hear no break.
+    changing: u32 = 0,
     /// A delete is pending: the host path of the name to remove at the
     /// last close, that of the open that asked (`Open.namePath`), so one
     /// hard link's delete removes no other.

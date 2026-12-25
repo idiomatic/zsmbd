@@ -855,11 +855,16 @@ Commands:
     nearly every open); the rest are ignored ("not granted").
   - **Leases:** `takeLease`, once the open is registered, finds or adds
     the node's entry for its connection and key and grants read caching
-    when asked and the file has no byte-range locks; V2 epochs count each
-    grant and break. `breakLeases` runs before WRITE, LOCK, end of file
-    and allocation, copy chunks, and an overwriting CREATE: under the
-    server lock it clears every other entry's read caching and refs its
-    connection, then, unlocked, posts each a break.
+    when asked, the file has no byte-range locks, and no change is under
+    way (`Node.changing`); V2 epochs count each grant and break.
+    `beginChange` runs before WRITE, end of file and allocation, copy
+    chunks, and an overwriting CREATE: under the server lock it clears
+    every other entry's read caching (`Breaks.collect`), refs its
+    connection, and counts the change; then, unlocked, it posts each a
+    break, and `endChange` uncounts the change once it's done, so no
+    lease granted in between caches the old data. LOCK collects its
+    breaks under the hold that adds the locks, once they're all in, and
+    posts them after; an unlock or a refused lock breaks nothing.
 - **READ and WRITE:** `pread`/`pwrite`, up to 4 MiB, uncached, after a
   byte-range lock check; offset all-ones appends. Other handles'
   exclusive locks block both; shared locks block writes, the owner's too.

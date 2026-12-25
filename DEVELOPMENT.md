@@ -186,18 +186,6 @@ commits and [CHANGELOG.md](CHANGELOG.md).
 
 Medium:
 
-* **R41. A lease granted between a break and its change goes stale:**
-  `breakLeases` ([files.zig:837](src/smb/files.zig:837)) clears leases
-  under the server lock, then the write, truncate, or copy chunk runs
-  unlocked, so a `takeLease` on another connection in between caches
-  the old bytes and is never broken; LOCK
-  ([files.zig:1228](src/smb/files.zig:1228)) breaks, unlocks, and locks
-  again, so a lease can also slip past "none while the file has
-  byte-range locks". Fix: a per-`Node` count of changes in flight,
-  raised by `breakLeases` and lowered after the change, under which
-  `takeLease` grants none; for LOCK, collect breaks inside the section
-  that adds the locks and post them after it. Test by driving the
-  interleaving by hand.
 * **R42. `zig build test` fails on a Mac where Finder opened `src/`:**
   the source-layout check ([layering.zig:688](test/layering/layering.zig:688))
   walks every file, ignored ones included, so `src/.DS_Store` fails it.
@@ -223,27 +211,19 @@ Medium:
 
 Low:
 
-* **R46. Leases:** a zero-length WRITE starts writeback to the end of
-  the file (`sync_file_range` reads 0 as "to EOF";
-  [vfs.zig:481](src/smb/vfs.zig:481)), so return early on 0; `Lease`
-  sits between `Node`'s doc comment and `Node`, taking it
-  ([server.zig:57](src/smb/server.zig:57)); `LeaseRequest.parse` takes
-  any length of 32 or more, 33–51 as V1, and a second `RqLs` overrides
-  the first ([files.zig:366](src/smb/files.zig:366)), where exactly 32
+* **R46. Leases:** `LeaseRequest.parse` takes any length of 32 or
+  more, 33–51 as V1, and a second `RqLs` overrides the first ([files.zig:366](src/smb/files.zig:366)), where exactly 32
   or 52 should be accepted; the V2 reply echoes the request's
   `ParentLeaseKey`, not the lease's (MS-SMB2 3.3.5.9.11;
   [files.zig:729](src/smb/files.zig:729)), so store it or never echo
-  it; LOCK breaks leases for unlocks and for locks that then fail
-  ([files.zig:1228](src/smb/files.zig:1228)); breaks go out unsealed on
-  encrypted sessions ([conn.zig:443](src/smb/conn.zig:443)), which
+  it; breaks go out unsealed on encrypted sessions ([conn.zig:443](src/smb/conn.zig:443)), which
   MS-SMB2 3.3.4.1.4 allows but which Samba may not do (inferred), and
   no client has been tried with read leases while encrypted, so seal
   them or add a `Limit:`; the `breaks` queue's bound (a re-grant needs a
   CREATE whose reply shares the stuck socket) is unrecorded.
-* **R47. Lease tests missing:** breaks from copy chunk and from setting
-  the allocation, `postBreak`'s shutdown when a break can't be queued,
-  and release on TREE_DISCONNECT, LOGOFF, and disconnect; and a
-  Linux-only test that `startWriteback` succeeds.
+* **R47. Lease tests missing:** `postBreak`'s shutdown when a break
+  can't be queued, and release on TREE_DISCONNECT, LOGOFF, and
+  disconnect; and a Linux-only test that `startWriteback` succeeds.
 * **R48. bench:** zsmbw's messages say `zsmbd: bench:`
   ([root.zig:120](src/bench/root.zig:120)); tmpfs's and ramfs's magic
   numbers are written twice ([linux.zig:30](src/bench/linux.zig:30),

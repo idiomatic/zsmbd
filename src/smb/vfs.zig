@@ -479,7 +479,8 @@ extern "c" fn sync_file_range(fd: c_int, off: i64, n: i64, flags: c_uint) c_int;
 /// fsync finds them written; elsewhere nothing. Best effort: a failure
 /// leaves the data to the kernel's own writeback.
 pub fn startWriteback(fd: Fd, off: u64, len: u64) void {
-    if (!is_linux) return;
+    // A length of 0 would mean "to the end of the file".
+    if (!is_linux or len == 0) return;
     const sync_file_range_write = 2;
     _ = sync_file_range(fd, @intCast(off), @intCast(len), sync_file_range_write);
 }
