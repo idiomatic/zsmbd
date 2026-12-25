@@ -24,7 +24,7 @@ accepted as a limit (noted where it applies, with why).
 | Task | Scope | Last done | Commit |
 |---|---|---|---|
 | Security review | Untrusted SMB clients (before and after signing in), share confinement and symlink races, authentication and crypto, resource limits, the web console, the control socket, secrets at rest, and the CI and release supply chain | 2026-12-20 | `709bcb4` |
-| Code review | libsmbd and zsmbd: correctness, clarity, and conformance to [docs/reference.md](docs/reference.md) and the [specifications](docs/specifications/README.md) | 2026-12-20 | `709bcb4` |
+| Code review | libsmbd and zsmbd: correctness, clarity, and conformance to [docs/reference.md](docs/reference.md) and the [specifications](docs/specifications/README.md) | 2026-12-25 | `ccfc578` |
 | Documentation audit | Every document against current behavior and [docs/reference.md](docs/reference.md) | 2026-12-20 | `709bcb4` |
 | Interoperability | Current macOS (`mount_smbfs`) and Windows (mapped drives) clients in VMs, running `zsmbw client` ([test/clients](test/clients/README.md)), and Finder and Explorer by hand, with captures; [test/interop](test/interop/README.md) covers Linux in CI; `zsmbt` under `--profile samba` and `--profile windows` against those servers | 2026-12-21 (`zsmbw client` signed and encrypted: macOS 27.2, 36 passed, 5 skipped each; Windows 11, 35 passed, 4 skipped each; in macOS 27.2, `serve --run-as` as root and port 445 by address; the README's LaunchDaemon last at `641347e`, Finder and Explorer by hand at `633ee8f`) | `e27459f` |
 | Performance baseline | Sequential read and write throughput (signed and encrypted), metadata-heavy work (Finder listings, `git status`, `rsync`), server-side copies, and latency by connection count, from Linux and macOS clients; profile the hot paths; record the numbers here ([Performance baseline](#performance-baseline)) | 2026-12-07 (Linux and macOS clients; no Finder) | `d8b36fb` |
@@ -179,9 +179,112 @@ Bump [build.zig.zon](build.zig.zon)'s version, rename
 
 ### Review findings
 
-From the code review and security audit of `709bcb4` (2026-12-20,
-covering `ee5299f..709bcb4`). Earlier rounds' findings are fixed or
-`Limit:` lines; the commits and [CHANGELOG.md](CHANGELOG.md) record them.
+From the code review of `ccfc578` (2026-12-25, covering
+`709bcb4..ccfc578`: read leases, writeback, bench, and the one-file
+store and CLI), then earlier rounds. Fixed findings are recorded by the
+commits and [CHANGELOG.md](CHANGELOG.md).
+
+Medium:
+
+* **R41. A lease granted between a break and its change goes stale:**
+  `breakLeases` ([files.zig:837](src/smb/files.zig:837)) clears leases
+  under the server lock, then the write, truncate, or copy chunk runs
+  unlocked, so a `takeLease` on another connection in between caches
+  the old bytes and is never broken; LOCK
+  ([files.zig:1228](src/smb/files.zig:1228)) breaks, unlocks, and locks
+  again, so a lease can also slip past "none while the file has
+  byte-range locks". Fix: a per-`Node` count of changes in flight,
+  raised by `breakLeases` and lowered after the change, under which
+  `takeLease` grants none; for LOCK, collect breaks inside the section
+  that adds the locks and post them after it. Test by driving the
+  interleaving by hand.
+* **R42. `zig build test` fails on a Mac where Finder opened `src/`:**
+  the source-layout check ([layering.zig:688](test/layering/layering.zig:688))
+  walks every file, ignored ones included, so `src/.DS_Store` fails it.
+  Fix: walk `git ls-files src`, or skip dot files.
+* **R43. The long-password test can turn off a terminal's echo:**
+  `readPassword` reads the injected `c.stdin` but checks the process's
+  real stdin for a terminal ([cli.zig:156](src/cli.zig:156), test at
+  [cli.zig:964](src/cli.zig:964)), so the test binary run by hand at a
+  terminal calls `tcsetattr` on it (inferred). Fix: keep the file behind
+  the reader in `Cli` and check that.
+* **R44. bench's file system name outlives its buffer:** `writeFs`
+  returns an `Fs` whose `name` points into its own stack array on macOS
+  and for Linux's hex fallback ([host.zig:83](src/bench/host.zig:83));
+  latent, since only tmpfs's and ramfs's literal names are read now
+  ([root.zig:121](src/bench/root.zig:121)). Fix: the caller passes the
+  buffer, or `Fs` carries only `in_memory`.
+* **R45. bench's documented limits aren't checked against the code:**
+  `max_mib`, `max_block_kib`, `max_files`, `max_info`,
+  `max_info_lines`, `latency_ops`, `small_size`, and the bare 32-byte
+  name limit ([root.zig:19](src/bench/root.zig:19),
+  [root.zig:150](src/bench/root.zig:150)). Fix: rows in layering's limit
+  table, and a `max_name` constant.
+
+Low:
+
+* **R46. Leases:** a zero-length WRITE starts writeback to the end of
+  the file (`sync_file_range` reads 0 as "to EOF";
+  [vfs.zig:481](src/smb/vfs.zig:481)), so return early on 0; `Lease`
+  sits between `Node`'s doc comment and `Node`, taking it
+  ([server.zig:57](src/smb/server.zig:57)); `LeaseRequest.parse` takes
+  any length of 32 or more, 33–51 as V1, and a second `RqLs` overrides
+  the first ([files.zig:366](src/smb/files.zig:366)), where exactly 32
+  or 52 should be accepted; the V2 reply echoes the request's
+  `ParentLeaseKey`, not the lease's (MS-SMB2 3.3.5.9.11;
+  [files.zig:729](src/smb/files.zig:729)), so store it or never echo
+  it; LOCK breaks leases for unlocks and for locks that then fail
+  ([files.zig:1228](src/smb/files.zig:1228)); breaks go out unsealed on
+  encrypted sessions ([conn.zig:443](src/smb/conn.zig:443)), which
+  MS-SMB2 3.3.4.1.4 allows but which Samba may not do (inferred), and
+  no client has been tried with read leases while encrypted, so seal
+  them or add a `Limit:`; the `breaks` queue's bound (a re-grant needs a
+  CREATE whose reply shares the stuck socket) is unrecorded.
+* **R47. Lease tests missing:** breaks from copy chunk and from setting
+  the allocation, `postBreak`'s shutdown when a break can't be queued,
+  and release on TREE_DISCONNECT, LOGOFF, and disconnect; and a
+  Linux-only test that `startWriteback` succeeds.
+* **R48. bench:** zsmbw's messages say `zsmbd: bench:`
+  ([root.zig:120](src/bench/root.zig:120)); tmpfs's and ramfs's magic
+  numbers are written twice ([linux.zig:30](src/bench/linux.zig:30),
+  [linux.zig:45](src/bench/linux.zig:45)); `Session` has two bools for
+  unsigned, signed, or encrypted ([linux.zig:116](src/bench/linux.zig:116));
+  the mount-option filter ([host.zig:193](src/bench/host.zig:193)) and
+  the session-level encryption branch
+  ([linux.zig:153](src/bench/linux.zig:153)) are untested; `session()`
+  matches a UNC without its port, so two mounts of one share report the
+  first ([linux.zig:126](src/bench/linux.zig:126)); usage errors print
+  only the synopsis, not what was wrong
+  ([root.zig:52](src/bench/root.zig:52)); `.iterate` on the work
+  directory is unused ([root.zig:192](src/bench/root.zig:192)); the info
+  file is read in one `readPositional`
+  ([root.zig:170](src/bench/root.zig:170)); the repeated block could be
+  compressed by a server that negotiates compression (inferred); zsmbw's
+  bench exit codes are untested
+  ([test/clients/main.zig:145](test/clients/main.zig:145)).
+* **R49. bench docs:** the README's sample output and Linux mount line
+  use `actimeo=1`, so `stat-small` and the latencies are cache hits
+  ([README.md:528](README.md:528)); [build.zig:184](build.zig:184)
+  names `src/bench.zig`; `writeTime`'s comment says `at`
+  ([host.zig:151](src/bench/host.zig:151)); `seed`'s usage puts "(N MiB,
+  default 1024)" after DIR and omits `zsmbd-bench.txt`
+  ([usage.txt:30](src/usage.txt:30)).
+* **R50. Store and CLI:** `say` silences every CLI message under
+  `builtin.is_test`, so none can be checked, while serve.zig and
+  main.zig print directly ([cli.zig:22](src/cli.zig:22)); fix with a
+  stderr writer in `Cli`; `broken` and `unchecked` are two bools for one
+  state ([textfile.zig:45](src/store/textfile.zig:45)); recovery
+  re-reports an old parse error and reruns `checkPrivate`
+  ([textfile.zig:187](src/store/textfile.zig:187)); `fail(...) catch {}`
+  catches nothing ([textfile.zig:182](src/store/textfile.zig:182)),
+  whose message also uses `@errorName`; `current` needn't be `pub`
+  ([textfile.zig:142](src/store/textfile.zig:142)); `addSetting`'s and
+  `addShare`'s comments say `parse` checked duplicates, though `put*`
+  call them too ([textconf.zig:100](src/store/textconf.zig:100)); the
+  test helper `TestServe.n` ([cli.zig:845](src/cli.zig:845)); an
+  unwrapped line at [ARCHITECTURE.md:307](ARCHITECTURE.md:307).
+
+From earlier rounds:
 
 * **R40:** untested still: the guest warning's wording, which only a
   running `serve` prints.
