@@ -472,6 +472,18 @@ pub fn sync(fd: Fd) Error!void {
     try call(fsync, .{fd});
 }
 
+extern "c" fn sync_file_range(fd: c_int, off: i64, n: i64, flags: c_uint) c_int;
+
+/// Start writing `len` bytes at `off` to disk, without waiting for them
+/// (Linux's `sync_file_range` with `SYNC_FILE_RANGE_WRITE`), so a later
+/// fsync finds them written; elsewhere nothing. Best effort: a failure
+/// leaves the data to the kernel's own writeback.
+pub fn startWriteback(fd: Fd, off: u64, len: u64) void {
+    if (!is_linux) return;
+    const sync_file_range_write = 2;
+    _ = sync_file_range(fd, @intCast(off), @intCast(len), sync_file_range_write);
+}
+
 pub fn chmod(fd: Fd, mode: u32) Error!void {
     try call(c.fchmod, .{ fd, @as(c.mode_t, @intCast(mode & 0o7777)) });
 }

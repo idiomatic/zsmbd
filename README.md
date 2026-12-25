@@ -494,6 +494,9 @@ gigabit Ethernet, the link's 110 MB/s or so is the ceiling.
 - **Small files from a Mac:** macOS takes about 50 ms to create each
   file, whatever the server (Apple's own included); `rsync` takes about
   6 ms a file.
+- **Over 2.5GbE:** an Intel N150 server and a Linux client ran 1 GiB
+  writes at 262 MiB/s signed and 227 encrypted, and reads at 248 and
+  214, near the link's 280.
 - **Trees:** 2,421 files from macOS, 5,018 from Linux.
 - **Hardware AES:** these need a build that has it; a `-compat`
   archive signs and encrypts many times slower

@@ -1187,7 +1187,7 @@ fn write(ctx: *Ctx, msg: []const u8, b: []const u8, out: *Buf) !Reply {
             if (lockConflict(ctx.srv(), o, off, len, .write)) return st(Status.file_lock_conflict);
             try breakLeases(ctx.srv(), o);
             try vfs.pwriteAll(o.fd, data, off);
-            if (flags & 1 != 0 or o.create_options & CreateOptions.write_through != 0) try vfs.sync(o.fd);
+            if (flags & 1 != 0 or o.create_options & CreateOptions.write_through != 0) try vfs.sync(o.fd) else vfs.startWriteback(o.fd, off, len);
             o.position = off + len;
             if (len > 0) o.modified = true;
             _ = ctx.srv().stats.data_written.fetchAdd(len, .monotonic);

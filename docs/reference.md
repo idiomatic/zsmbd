@@ -98,6 +98,8 @@ a link when it starts.
 * **Lease breaks:** before an open under another lease key, or on another connection, writes, locks, sets the end of file or allocation of, copies chunks into, or supersedes or overwrites a leased file (MS-FSA 2.1.4.12), the lease is broken to none with a Lease Break Notification: unsigned, unsealed (it has no session), and needing no acknowledgment (MS-SMB2 3.3.4.7), so the change goes on at once. A break that can't be queued drops the holder's connection instead (§7.6).[^user-leases]
 * **Limit:** changes made on the host, not through zsmbd, break no lease, so a client may read stale data until it closes the file; Samba's Linux default (`kernel oplocks = no`) shares the weakness, and macOS has nothing like Linux's `F_SETLEASE`.[^agent]
 * **Limit:** leases are kept per connection, not per client GUID, so a client's two connections to one file break each other's lease; and a lease key reused for another file isn't refused (MS-SMB2 3.3.5.9.8's `STATUS_INVALID_PARAMETER`).[^agent]
+* **Writeback:** on Linux, each WRITE not asking to write through starts its data's writeback (`sync_file_range` with `SYNC_FILE_RANGE_WRITE`) without waiting for it, so the disk works while the network does, and a client's FLUSH doesn't wait for gigabytes the kernel held dirty; a write-through WRITE, or one to a file opened write-through, waits for `fsync` instead. Elsewhere the kernel's own writeback decides. Over 2.5GbE this took Linux's 1 MiB writes and fsync from about 150 MB/s to the link's 270.[^user-writeback]
+* **Limit:** a file written and deleted within the kernel's writeback delay (30 s on Linux) still reaches the disk, and a WRITE can wait while the disk's queue is full.[^user-writeback]
 * **Not supported:** SMB before 3.1.1, oplocks, handle and write caching, directory leases, multichannel, DFS, named streams, durable handles, and Windows ACLs.
 * **Limit:** a CANCEL is verified only when flagged signed (MS-SMB2 3.3.5.16), so an on-path attacker can end a pending CHANGE_NOTIFY, forcing a re-list; refusing unsigned ones left clients waiting forever.
 * **Limit:** AES nonces are random, not counters (11 bytes for CCM, 12 for GCM, per message): a repeat under one key is negligible, not impossible.
@@ -253,4 +255,5 @@ a link when it starts.
 [^user-bench]: The user's request, 2026-12-24: a portable benchmark in the next release, its server step named (`seed`) rather than a flag.
 [^user-bench-info]: The user's request, 2026-12-24: `seed` writes the server's facts, and `run` relays them, then gives its own.
 [^user-leases]: The user's go-ahead, 2026-12-24, to fix Linux's one-READ-at-a-time reads with read leases, after a measurement showed Samba as slow without them.
+[^user-writeback]: The user's go-ahead, 2026-12-25, to improve write speed, choosing this over tuning advice once a lower `vm.dirty_background_bytes` confirmed the gain (DEVELOPMENT.md, P7).
 [^agent]: Suggested by an agent, with no source.

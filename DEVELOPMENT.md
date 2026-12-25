@@ -376,6 +376,24 @@ Findings:
   Mac's CMAC rate; the hosts' CMAC rate is unmeasured
   (`var/out/cmac.zig` measures it). With requests in flight, as leases
   allow, signing would overlap the network instead of adding to it.
+  With read leases (2026-12-25, at `ee778f4`; nostromo, an Intel N150
+  on ext4, serving monolith, an i9-13900K; iperf3 2.35 Gbit/s, about
+  280 MiB/s, both ways), `read-seq` reached 279.7 MiB/s unsigned, 247.8
+  signed, and 214.4 encrypted, and `read-small` 1,084 to 1,199 files/s.
+* **P7. Writes waited for the disk after the network:** over that link
+  `write-seq` was 142 to 146 MiB/s, whatever the signing or encryption,
+  while `dd conv=fsync` on the server's disk alone ran 287 MB/s. The
+  client sent at line rate (295 MB/s acknowledged, no retransmissions,
+  window-limited 0.1% of the time) while the server's kernel held it
+  all dirty, below its `dirty_background_ratio` of 10% (3.2 GB of 32),
+  until the FLUSH; then it wrote 3 GB at disk speed. Not CPU (36% of a
+  core), credits, `TCP_NODELAY` (152 MB/s with it), or the client's
+  caching (`cache=loose` 136). Over loopback on the server, 271. With
+  `vm.dirty_background_bytes` at 256 MB, `dd` reached 266 MB/s. Fixed by
+  starting writeback after each WRITE (docs/reference.md Protocol,
+  Writeback): 3 GiB `dd bs=1M conv=fsync` from 152 to 269 MB/s, and
+  `write-seq` from 145.7 to 272.6 MiB/s unsigned, 142.0 to 261.5 signed,
+  and 126.4 to 226.9 encrypted, with the sysctl at its default.
 * **P6. Linux opens and reads small files at about 22 a second:**
   `zsmbd bench run` from Alpine (2026-12-24, at 0.5.0), signed and
   encrypted alike: `read-small` 23.2 and 20.9 files/s, about 45 ms to

@@ -863,6 +863,8 @@ Commands:
 - **READ and WRITE:** `pread`/`pwrite`, up to 4 MiB, uncached, after a
   byte-range lock check; offset all-ones appends. Other handles'
   exclusive locks block both; shared locks block writes, the owner's too.
+  A WRITE then `fsync`s when write-through, else starts writeback
+  (`vfs.startWriteback`, Linux's `sync_file_range`; a no-op elsewhere).
 - **LOCK:** all or nothing; a conflict is `STATUS_LOCK_NOT_GRANTED` at
   once; a request past a limit is refused whole. Locking needs
   `FILE_READ_DATA` or `FILE_WRITE_DATA`, as Windows's I/O manager does
