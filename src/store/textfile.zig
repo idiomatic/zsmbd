@@ -40,15 +40,25 @@ pub const File = struct {
     dir_path: []const u8,
     name: []const u8,
     stamp: Stamp = .{},
-    /// The file on disk doesn't parse: lookups use the last good contents,
-    /// and changes are refused so they can't overwrite the hand edit.
-    broken: bool = false,
+    health: Health = .good,
     /// Where every problem with this file is reported (the store's).
     report: ?*Problem,
     /// Why the file is `broken`, with its line, for each refused change.
     parse_error: Problem = .{},
-    /// The last look for a change failed (`changed`), and was reported.
-    unchecked: bool = false,
+
+    /// Whether changes may be written. Unless `good`, lookups use the last
+    /// good contents, and changes are refused so they can't overwrite a
+    /// hand edit.
+    pub const Health = union(enum) {
+        good,
+        /// The file doesn't parse, or its read was refused: `parse_error`
+        /// says why.
+        broken,
+        /// The last look for a change failed with `err`, and was reported;
+        /// `was` is the health before, which a look finding the file as
+        /// `stamp` says it was restores.
+        unchecked: struct { err: anyerror, was: enum { good, broken } },
+    };
 
     /// Opens the file's directory if it exists; a missing one is created
     /// by the first write, so a mistyped path read by a command that
@@ -120,13 +130,13 @@ pub const File = struct {
     /// Reports an I/O failure on `what`, passing `Canceled` through.
     fn ioFail(to: ?*Problem, e: anyerror, comptime verb: []const u8, what: []const u8) Error {
         if (e == error.Canceled) return error.Canceled;
-        return fail(to, verb ++ " {s}: {s}", .{ what, @errorName(e) });
+        return fail(to, verb ++ " {s}: {s}", .{ what, describe(e) });
     }
 
     /// Notes that the file doesn't parse, for `writable` to repeat; the
     /// message is already in `parse_error`.
     pub fn markBroken(f: *File) void {
-        f.broken = true;
+        f.health = .broken;
         if (f.report) |r| r.* = f.parse_error;
     }
 
@@ -139,7 +149,7 @@ pub const File = struct {
     /// if the path's directory was replaced since (removed and made again,
     /// or a link to it moved), so a change there is still seen. A failure
     /// is returned unreported; `changed` reports it.
-    pub fn current(f: *File) !Stamp {
+    fn current(f: *File) !Stamp {
         try f.dropReplacedDir();
         const d = try f.dirNow() orelse return .{};
         const st = d.statFile(f.io, f.name, .{}) catch |e| switch (e) {
@@ -173,21 +183,21 @@ pub const File = struct {
     /// is reported once, as a file that doesn't parse is (`markBroken`):
     /// lookups keep the last good contents, and changes are refused, until
     /// the file changes again. So is a failed look for a change, until a
-    /// look succeeds, when the file is read again.
+    /// look succeeds: then a file as it was before keeps its health, and
+    /// isn't read or reported again; a changed one is read.
     pub fn changed(f: *File) Error!?[]u8 {
         const s = f.current() catch |e| {
             if (e == error.Canceled) return error.Canceled;
-            if (!f.unchecked) {
-                f.unchecked = true;
-                fail(&f.parse_error, "cannot check {s} for changes: {s}", .{ f.path, @errorName(e) }) catch {};
-                f.markBroken();
+            if (f.health != .unchecked) {
+                warn(f.report, "cannot check {s} for changes: {s}", .{ f.path, describe(e) });
+                const was: @FieldType(@FieldType(Health, "unchecked"), "was") = if (f.health == .good) .good else .broken;
+                f.health = .{ .unchecked = .{ .err = e, .was = was } };
             }
             return null;
         };
-        if (f.unchecked) {
-            f.unchecked = false;
-            // No real file has inode 0: read what's there now.
-            f.stamp = .{ .exists = true };
+        switch (f.health) {
+            .unchecked => |u| f.health = if (u.was == .good) .good else .broken,
+            .good, .broken => {},
         }
         if (std.meta.eql(s, f.stamp)) return null;
         if (!s.exists) {
@@ -264,7 +274,11 @@ pub const File = struct {
     }
 
     pub fn writable(f: *File) Error!void {
-        if (f.broken) return fail(f.report, "{s}; fix it before making changes", .{f.parse_error.text()});
+        switch (f.health) {
+            .good => {},
+            .broken => return fail(f.report, "{s}; fix it before making changes", .{f.parse_error.text()}),
+            .unchecked => |u| return fail(f.report, "cannot check {s} for changes: {s}; fix that before making changes", .{ f.path, describe(u.err) }),
+        }
     }
 
     /// Replaces the file with `data`, atomically, if it is still the file
@@ -507,6 +521,20 @@ pub const File = struct {
     }
 };
 
+/// An I/O failure's cause in everyday words, where it's a common one.
+fn describe(e: anyerror) []const u8 {
+    return switch (e) {
+        error.FileNotFound => "no such file or directory",
+        error.NotDir => "not a directory",
+        error.AccessDenied, error.PermissionDenied => "permission denied",
+        error.NoSpaceLeft => "no space left on the disk",
+        error.ReadOnlyFileSystem => "the disk is read-only",
+        error.NameTooLong => "the name is too long",
+        error.SymLinkLoop => "too many symbolic links",
+        else => @errorName(e),
+    };
+}
+
 /// Longest problem message kept; a longer one is cut.
 pub const max_problem = 512;
 
@@ -523,10 +551,16 @@ pub const Problem = struct {
     }
 };
 
-/// Report a store problem: logged, and kept in `p` if given. A warning,
+/// Reports a store problem, as `warn` does, and returns `error.Store`.
+pub fn fail(p: ?*Problem, comptime fmt: []const u8, args: anytype) error{Store} {
+    warn(p, fmt, args);
+    return error.Store;
+}
+
+/// Reports a store problem: logged, and kept in `p` if given. A warning,
 /// because a running server keeps working with the last good contents;
 /// callers that can't go on log errors.
-pub fn fail(p: ?*Problem, comptime fmt: []const u8, args: anytype) error{Store} {
+fn warn(p: ?*Problem, comptime fmt: []const u8, args: anytype) void {
     std.log.warn(fmt, args);
     if (p) |x| {
         var w: Io.Writer = .fixed(&x.buf);
@@ -537,7 +571,6 @@ pub fn fail(p: ?*Problem, comptime fmt: []const u8, args: anytype) error{Store} 
         };
         x.len = w.end;
     }
-    return error.Store;
 }
 
 /// Frees `b`, wiped first: a store file's text holds hashes.
@@ -633,7 +666,7 @@ test "a rewrite through a symbolic link replaces the file it names, and the link
 /// doesn't parse is, so a second look reads nothing, and changes refused.
 fn expectRefused(f: *File, why: []const u8) !void {
     try testing.expectEqual(null, try f.changed());
-    try testing.expect(f.broken);
+    try testing.expect(f.health == .broken);
     try testing.expect(std.mem.indexOf(u8, f.parse_error.text(), why) != null);
     try testing.expectEqual(null, try f.changed());
     try testing.expectError(error.Store, f.writable());
@@ -845,4 +878,50 @@ test "a replaced directory's file is still seen, and written" {
     const kept = try readBack(&tmp, "d/c");
     defer testing.allocator.free(kept);
     try testing.expectEqualStrings("c\n", kept);
+}
+
+test "a failed look for a change is reported once, and recovery keeps the health before" {
+    // Root may stat through a directory it can't search.
+    if (std.c.geteuid() == 0) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const saved = testing.log_level;
+    testing.log_level = .err;
+    defer testing.log_level = saved;
+    try tmp.dir.createDirPath(testing.io, "p/d");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "p/d/c", .data = "a\n" });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    var problem: Problem = .{};
+    var f = try File.open(testing.allocator, testing.io, try tmpPath(&tmp, &buf, "p/d/c"), &problem);
+    defer f.close();
+    try readFirst(&f);
+    // Good, then broken (as a file that doesn't parse is marked).
+    for ([_]bool{ false, true }) |broken| {
+        if (broken) {
+            warn(&f.parse_error, "c:1: bad line", .{});
+            f.markBroken();
+        }
+        const before = f.health;
+        // By name: on Linux the test directory is an O_PATH descriptor.
+        try tmp.dir.setFilePermissions(testing.io, "p", .fromMode(0o000), .{});
+        try testing.expectEqual(null, try f.changed());
+        try testing.expect(f.health == .unchecked);
+        try testing.expect(std.mem.indexOf(u8, problem.text(), "cannot check") != null);
+        try testing.expect(std.mem.indexOf(u8, problem.text(), "permission denied") != null);
+        try testing.expectError(error.Store, f.writable());
+        problem.len = 0;
+        try testing.expectEqual(null, try f.changed());
+        try testing.expectEqual(0, problem.len);
+        try tmp.dir.setFilePermissions(testing.io, "p", .fromMode(0o755), .{});
+        // Found as it was: not read or reported again.
+        try testing.expectEqual(null, try f.changed());
+        try testing.expectEqual(std.meta.activeTag(before), std.meta.activeTag(f.health));
+        if (broken) try testing.expectEqualStrings("c:1: bad line", f.parse_error.text());
+        try testing.expectEqual(0, problem.len);
+    }
+    // A change since is read.
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "p/d/c", .data = "bb\n" });
+    const text = (try f.changed()).?;
+    defer testing.allocator.free(text);
+    try testing.expectEqualStrings("bb\n", text);
 }

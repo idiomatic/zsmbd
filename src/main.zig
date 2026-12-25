@@ -25,6 +25,9 @@ pub fn main(init: std.process.Init) !void {
     var out_w = Io.File.stdout().writerStreaming(io, &out_buf);
     const out = &out_w.interface;
     defer out.flush() catch {};
+    var err_buf: [1024]u8 = undefined;
+    var err_w = Io.File.stderr().writerStreaming(io, &err_buf);
+    const err = &err_w.interface;
 
     // `--config FILE`, `--config -` (stdin, serve only), or none: memory.
     var config: Config = .memory;
@@ -33,29 +36,29 @@ pub fn main(init: std.process.Init) !void {
     while (i < args.len and std.mem.startsWith(u8, args[i], "--")) : (i += 1) {
         if (std.mem.eql(u8, args[i], "--config")) {
             i += 1;
-            const v = if (i < args.len) args[i] else unknownExit("--config needs FILE or -", .{});
+            const v = if (i < args.len) args[i] else unknownExit(err, "--config needs FILE or -", .{});
             config = if (std.mem.eql(u8, v, "-")) .stdin else .{ .file = v };
         } else if (std.mem.eql(u8, args[i], "--socket")) {
             i += 1;
-            socket_arg = if (i < args.len) args[i] else unknownExit("--socket needs PATH or none", .{});
+            socket_arg = if (i < args.len) args[i] else unknownExit(err, "--socket needs PATH or none", .{});
         } else if (std.mem.eql(u8, args[i], "--version")) {
             try out.print("zsmbd {s}\n", .{version});
             return;
         } else if (std.mem.eql(u8, args[i], "--help")) {
             try out.writeAll(usage);
             return;
-        } else unknownExit("unknown option {s}", .{args[i]});
+        } else unknownExit(err, "unknown option {s}", .{args[i]});
     }
-    if (i >= args.len) unknownExit("give a command", .{});
+    if (i >= args.len) unknownExit(err, "give a command", .{});
 
-    const cmd = cli.Command.parse(args[i]) orelse unknownExit("unknown command {s}", .{args[i]});
+    const cmd = cli.Command.parse(args[i]) orelse unknownExit(err, "unknown command {s}", .{args[i]});
     if (cmd == .help) {
-        if (i + 1 < args.len) usageExit(cmd);
+        if (i + 1 < args.len) usageExit(err, cmd);
         return out.writeAll(usage);
     }
     // `--help` after a command (no name may start with `-`): its synopsis.
     for (args[i + 1 ..]) |a| if (std.mem.eql(u8, a, "--help")) return cli.printUsage(out, cmd);
-    checkStore(cmd, config);
+    checkStore(err, cmd, config);
     // `hash` makes config-file lines for another machine, and `bench`
     // times a client, so they open no store.
     const no_store = cmd == .hash or cmd == .bench;
@@ -71,19 +74,19 @@ pub fn main(init: std.process.Init) !void {
         break :blk null;
     };
     var db: Db = undefined;
-    if (!no_store) db = openStore(gpa, io, config) catch |e| {
+    if (!no_store) db = openStore(gpa, io, err, config) catch |e| {
         // The store logged what it was (a file's line, for one that doesn't parse).
         if (e != error.Reported) std.log.err("cannot open the store: {s}", .{auth.describe(e)});
         std.process.exit(1);
     };
     defer if (!no_store) db.close();
 
-    var c: cli.Cli = .{ .gpa = gpa, .io = io, .db = &db, .out = out, .args = args[i + 1 ..], .control = control_path };
+    var c: cli.Cli = .{ .gpa = gpa, .io = io, .db = &db, .out = out, .err = err, .args = args[i + 1 ..], .control = control_path };
     cli.run(&c, cmd) catch |e| {
         out.flush() catch {};
-        if (e == error.Usage) usageExit(cmd);
+        if (e == error.Usage) usageExit(err, cmd);
         // Already reported where it happened.
-        if (e != error.Reported) std.debug.print("zsmbd: {s}\n", .{auth.describe(e)});
+        if (e != error.Reported) c.say("zsmbd: {s}\n", .{auth.describe(e)});
         std.process.exit(1);
     };
 }
@@ -99,15 +102,15 @@ const Config = union(enum) {
 /// Refuses, as a usage error, a command without the file it changes. Only
 /// `serve` keeps the store in memory (and says so); the CLI and the console
 /// change the file, and only through it reach `serve`.
-fn checkStore(cmd: cli.Command, config: Config) void {
+fn checkStore(err: *Io.Writer, cmd: cli.Command, config: Config) void {
     if (config == .stdin and cmd != .serve) {
-        std.debug.print("zsmbd: --config - works only with serve\n", .{});
-        usageExit(cmd);
+        cli.sayTo(err, "zsmbd: --config - works only with serve\n", .{});
+        usageExit(err, cmd);
     }
     switch (cmd) {
         .user, .share, .set, .web => if (config != .file) {
-            std.debug.print("zsmbd: give --config FILE\n", .{});
-            usageExit(cmd);
+            cli.sayTo(err, "zsmbd: give --config FILE\n", .{});
+            usageExit(err, cmd);
         },
         .serve => switch (config) {
             .memory => std.log.info("no --config: settings, users, and shares are in memory, so they end with this run", .{}),
@@ -121,7 +124,7 @@ fn checkStore(cmd: cli.Command, config: Config) void {
 /// The most `--config -` reads.
 const max_stdin = 1024 * 1024;
 
-fn openStore(gpa: std.mem.Allocator, io: Io, config: Config) !Db {
+fn openStore(gpa: std.mem.Allocator, io: Io, err: *Io.Writer, config: Config) !Db {
     return switch (config) {
         .memory => Db.memory(gpa, io),
         .file => |p| Db.openAt(gpa, io, .{ .file = p }),
@@ -137,11 +140,11 @@ fn openStore(gpa: std.mem.Allocator, io: Io, config: Config) !Db {
             defer std.crypto.secureZero(u8, &rbuf);
             var r = Io.File.stdin().reader(io, &rbuf);
             const n = r.interface.readSliceShort(buf) catch |e| {
-                std.debug.print("zsmbd: --config -: cannot read stdin: {s}\n", .{@errorName(r.err orelse e)});
+                cli.sayTo(err, "zsmbd: --config -: cannot read stdin: {s}\n", .{@errorName(r.err orelse e)});
                 return error.Reported;
             };
             if (n > max_stdin) {
-                std.debug.print("zsmbd: --config -: more than {d} bytes on stdin\n", .{max_stdin});
+                cli.sayTo(err, "zsmbd: --config -: more than {d} bytes on stdin\n", .{max_stdin});
                 return error.Reported;
             }
             return Db.openAt(gpa, io, .{ .stdin = buf[0..n] });
@@ -150,18 +153,16 @@ fn openStore(gpa: std.mem.Allocator, io: Io, config: Config) !Db {
 }
 
 /// Prints the usage of `cmd` to stderr and exits with status 2.
-fn usageExit(cmd: cli.Command) noreturn {
-    var buf: [1024]u8 = undefined;
-    const w = std.debug.lockStderr(&buf);
-    cli.printUsage(&w.file_writer.interface, cmd) catch {};
-    std.debug.unlockStderr();
+fn usageExit(err: *Io.Writer, cmd: cli.Command) noreturn {
+    cli.printUsage(err, cmd) catch {};
+    err.flush() catch {};
     std.process.exit(2);
 }
 
 /// Says what was wrong, prints all of the usage to stderr, and exits
 /// with status 2.
-fn unknownExit(comptime fmt: []const u8, args: anytype) noreturn {
-    std.debug.print("zsmbd: " ++ fmt ++ "\n{s}", args ++ .{usage});
+fn unknownExit(err: *Io.Writer, comptime fmt: []const u8, args: anytype) noreturn {
+    cli.sayTo(err, "zsmbd: " ++ fmt ++ "\n{s}", args ++ .{usage});
     std.process.exit(2);
 }
 

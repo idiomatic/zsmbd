@@ -2,7 +2,6 @@
 //! the web console; `serve` is in serve.zig.
 
 const std = @import("std");
-const builtin = @import("builtin");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Db = @import("store/store.zig").Db;
@@ -18,13 +17,6 @@ const bench = @import("bench/root.zig");
 /// `help`'s text, also docs/reference.md's Usage block, which
 /// test/layering/ holds identical to it.
 pub const usage = @embedFile("usage.txt");
-
-/// The CLI's messages, on stderr; tests of bad input expect theirs, so
-/// tests print none.
-fn say(comptime fmt: []const u8, args: anytype) void {
-    if (builtin.is_test) return;
-    std.debug.print(fmt, args);
-}
 
 /// The commands, parsed once from the command line.
 pub const Command = enum {
@@ -63,6 +55,13 @@ pub fn printUsage(w: *Io.Writer, cmd: Command) Io.Writer.Error!void {
     try w.writeAll("Run `zsmbd help` for more.\n");
 }
 
+/// Writes a message to `err`, flushed at once, as a prompt needs; one
+/// that can't be written is dropped.
+pub fn sayTo(err: *Io.Writer, comptime fmt: []const u8, args: anytype) void {
+    err.print(fmt, args) catch {};
+    err.flush() catch {};
+}
+
 /// The longest SMB password the CLI takes, in bytes.
 pub const max_password = 1023;
 
@@ -71,6 +70,9 @@ pub const Cli = struct {
     io: Io,
     db: *Db,
     out: *Io.Writer,
+    /// Messages for the person at the terminal: stderr, or a test's
+    /// buffer, for it to check.
+    err: *Io.Writer,
     /// The command's arguments, after its name.
     args: []const [:0]const u8,
     /// The control socket of a running `serve` on this store, if any.
@@ -82,6 +84,10 @@ pub const Cli = struct {
     /// Where passwords come from: the process's stdin unless a test gives
     /// a file, whose terminal check then is its own.
     stdin_file: ?Io.File = null,
+
+    pub fn say(c: *Cli, comptime fmt: []const u8, args: anytype) void {
+        sayTo(c.err, fmt, args);
+    }
 
     pub fn next(c: *Cli) ?[]const u8 {
         if (c.pos >= c.args.len) return null;
@@ -127,13 +133,13 @@ fn setCmd(c: *Cli) !void {
     const key = c.next() orelse return printSettings(c);
     // An unknown KEY is a mistyped command; a bad VALUE, a refusal.
     const setting = auth.findSetting(key) orelse {
-        say("zsmbd: unknown setting {s}\n", .{key});
+        c.say("zsmbd: unknown setting {s}\n", .{key});
         return error.Usage;
     };
     const raw = c.next() orelse return printSetting(c, setting);
     if (c.next() != null) return error.Usage;
     const value = auth.normalizeSetting(key, raw) catch |e| {
-        say("zsmbd: set {s}: {s}\n", .{ key, auth.describe(e) });
+        c.say("zsmbd: set {s}: {s}\n", .{ key, auth.describe(e) });
         return error.Reported;
     };
     try reaches(c);
@@ -159,7 +165,7 @@ fn printSetting(c: *Cli, s: auth.Setting) !void {
 
 /// Prompts for an SMB password.
 fn readPassword(c: *Cli) ![]u8 {
-    say("SMB password: ", .{});
+    c.say("SMB password: ", .{});
     const stdin = c.input();
     // At a terminal, don't echo the password.
     const saved: ?std.posix.termios = if (try stdin.isTty(c.io)) std.posix.tcgetattr(stdin.handle) catch null else null;
@@ -176,22 +182,22 @@ fn readPassword(c: *Cli) ![]u8 {
     // A line too long for the buffer fills it with the password: wipe it.
     const line = (c.stdinReader().takeDelimiter('\n') catch |e| {
         c.wipeStdin();
-        if (e == error.StreamTooLong) return tooLong();
+        if (e == error.StreamTooLong) return tooLong(c);
         return e;
     }) orelse {
-        say("\n", .{});
+        c.say("\n", .{});
         return error.EmptyPassword;
     };
     // The line is in the reader's buffer; wipe it once copied.
     defer std.crypto.secureZero(u8, line);
     const pw = std.mem.trimEnd(u8, line, "\r");
-    if (pw.len > max_password) return tooLong();
-    say("\n", .{});
+    if (pw.len > max_password) return tooLong(c);
+    c.say("\n", .{});
     return c.gpa.dupe(u8, pw);
 }
 
-fn tooLong() error{Reported} {
-    say("\nzsmbd: a password is at most {d} bytes\n", .{max_password});
+fn tooLong(c: *Cli) error{Reported} {
+    c.say("\nzsmbd: a password is at most {d} bytes\n", .{max_password});
     return error.Reported;
 }
 
@@ -249,7 +255,7 @@ fn userCmd(c: *Cli) !void {
         if (existing) |u| return printUserRecords(c.out, &.{u});
         try reaches(c);
         try auth.addUser(c.db, name);
-        noteAdded("user", name);
+        noteAdded(c, "user", name);
         return tell(c, .{ .user = name });
     }) {
         .del => {
@@ -271,15 +277,15 @@ fn userCmd(c: *Cli) !void {
             break :blk try auth.putNoPassword(c.gpa, c.db, name);
         },
     };
-    if (added) noteAdded("user", name);
+    if (added) noteAdded(c, "user", name);
     // Every change, a new password included: `serve` drops the user's
     // connections that the change shuts out.
     tell(c, .{ .user = name });
 }
 
 /// Says a name that may have been mistyped added a user or share.
-fn noteAdded(kind: []const u8, name: []const u8) void {
-    say("zsmbd: added {s} {s}\n", .{ kind, name });
+fn noteAdded(c: *Cli, kind: []const u8, name: []const u8) void {
+    c.say("zsmbd: added {s} {s}\n", .{ kind, name });
 }
 
 fn listUsers(c: *Cli) !void {
@@ -347,7 +353,7 @@ fn benchCmd(c: *Cli) !void {
     const tool: bench.Tool = .{ .name = "zsmbd", .version = @import("build_options").version };
     var refusal: bench.Refusal = .{};
     const o = bench.Options.parse(c.args[c.pos..], &refusal) catch |e| {
-        say("zsmbd: bench: {s}\n", .{refusal.msg});
+        c.say("zsmbd: bench: {s}\n", .{refusal.msg});
         return e;
     };
     c.pos = c.args.len;
@@ -357,7 +363,7 @@ fn benchCmd(c: *Cli) !void {
         .run => bench.run(c.gpa, c.io, o, tool, c.out, &why),
     }) catch |e| {
         c.out.flush() catch {};
-        say("zsmbd: bench: {s}: {s}\n", .{ why.step, bench.describe(e) });
+        c.say("zsmbd: bench: {s}: {s}\n", .{ why.step, bench.describe(e) });
         return error.Reported;
     };
 }
@@ -388,7 +394,7 @@ fn shareCmd(c: *Cli) !void {
     var bad: []const u8 = "";
     const opts = textconf.shareOptions(words, &bad) catch |e| switch (e) {
         error.UnknownOption, error.RepeatedOption => {
-            say("zsmbd: `{s}`: {s}\n", .{ textconf.optionWord(bad), optionProblem(e, bad, rest) });
+            c.say("zsmbd: `{s}`: {s}\n", .{ textconf.optionWord(bad), optionProblem(e, bad, rest) });
             return error.Usage;
         },
         else => |x| return x,
@@ -421,7 +427,7 @@ fn shareCmd(c: *Cli) !void {
     };
     try reaches(c);
     try c.db.putShare(share);
-    if (existing == null) noteAdded("share", name);
+    if (existing == null) noteAdded(c, "share", name);
     tell(c, .{ .share = name });
 }
 
@@ -486,15 +492,15 @@ fn listFromServe(c: *Cli, what: control.List) !bool {
         .same => {},
         .no_server => return false,
         .elsewhere => {
-            say("zsmbd: warning: the serve answering on {s} reads another store, so this is the file's list{s}\n", .{ path, missing });
+            c.say("zsmbd: warning: the serve answering on {s} reads another store, so this is the file's list{s}\n", .{ path, missing });
             return false;
         },
         .denied => {
-            say("zsmbd: warning: a running serve couldn't be asked (permission denied on {s}){s}\n", .{ path, missing });
+            c.say("zsmbd: warning: a running serve couldn't be asked (permission denied on {s}){s}\n", .{ path, missing });
             return false;
         },
         .refused, .failed => |why| {
-            say("zsmbd: warning: a running serve couldn't say which file it reads ({s}){s}\n", .{ why, missing });
+            c.say("zsmbd: warning: a running serve couldn't say which file it reads ({s}){s}\n", .{ why, missing });
             return false;
         },
     }
@@ -508,12 +514,12 @@ fn listFromServe(c: *Cli, what: control.List) !bool {
                 .activity, .sources => unreachable,
             };
             if (printed) return true;
-            say("zsmbd: warning: the running serve sent a list that can't be read{s}\n", .{missing});
+            c.say("zsmbd: warning: the running serve sent a list that can't be read{s}\n", .{missing});
         },
         .no_server => return false,
-        .denied => say("zsmbd: warning: a running serve couldn't be asked (permission denied on {s}){s}\n", .{ path, missing }),
-        .refused => |why| say("zsmbd: warning: the running serve couldn't list its {t}: {s}{s}\n", .{ what, why, missing }),
-        .failed => |why| say("zsmbd: warning: a running serve couldn't be asked ({s}){s}\n", .{ why, missing }),
+        .denied => c.say("zsmbd: warning: a running serve couldn't be asked (permission denied on {s}){s}\n", .{ path, missing }),
+        .refused => |why| c.say("zsmbd: warning: the running serve couldn't list its {t}: {s}{s}\n", .{ what, why, missing }),
+        .failed => |why| c.say("zsmbd: warning: a running serve couldn't be asked ({s}){s}\n", .{ why, missing }),
     }
     return false;
 }
@@ -586,15 +592,15 @@ fn reaches(c: *Cli) !void {
         .same, .no_server, .denied => {},
         .elsewhere => |theirs| {
             var msg: [2 * std.fs.max_path_bytes + 256]u8 = undefined;
-            say("zsmbd: {s}\n", .{control.elsewhereMessage(&msg, theirs, mine)});
+            c.say("zsmbd: {s}\n", .{control.elsewhereMessage(&msg, theirs, mine)});
             return error.Reported;
         },
         .refused => |why| {
-            say("zsmbd: nothing was changed: the running serve couldn't say which file it reads: {s}; --socket none skips asking\n", .{why});
+            c.say("zsmbd: nothing was changed: the running serve couldn't say which file it reads: {s}; --socket none skips asking\n", .{why});
             return error.Reported;
         },
         .failed => |why| {
-            say("zsmbd: nothing was changed: the running serve couldn't be asked which file it reads ({s}); --socket none skips asking\n", .{why});
+            c.say("zsmbd: nothing was changed: the running serve couldn't be asked which file it reads ({s}); --socket none skips asking\n", .{why});
             return error.Reported;
         },
     }
@@ -607,11 +613,11 @@ fn tell(c: *Cli, req: control.Request) void {
     const path = c.control orelse return;
     var reply: [control.reply_max]u8 = undefined;
     switch (control.notify(c.io, path, req, &reply) catch return) {
-        .done => |n| if (n > 0) say("zsmbd: {s}: {d} connection{s} dropped; each reconnects under the new rules\n", .{ subject(req), n, if (n == 1) "" else "s" }),
+        .done => |n| if (n > 0) c.say("zsmbd: {s}: {d} connection{s} dropped; each reconnects under the new rules\n", .{ subject(req), n, if (n == 1) "" else "s" }),
         .no_server => {},
-        .refused => |why| say("zsmbd: warning: the change is saved, but the running server didn't apply it: {s}\n", .{why}),
-        .denied => say("zsmbd: warning: a running server was not told (permission denied on {s}); the change reaches clients on their next connection\n", .{path}),
-        .failed => |why| say("zsmbd: warning: a running server was not told: {s}\n", .{why}),
+        .refused => |why| c.say("zsmbd: warning: the change is saved, but the running server didn't apply it: {s}\n", .{why}),
+        .denied => c.say("zsmbd: warning: a running server was not told (permission denied on {s}); the change reaches clients on their next connection\n", .{path}),
+        .failed => |why| c.say("zsmbd: warning: a running server was not told: {s}\n", .{why}),
     }
 }
 
@@ -638,7 +644,7 @@ fn webCmd(c: *Cli) !void {
     };
     // The terminal, not the log: the link signs in.
     var link: [128]u8 = undefined;
-    say("\n  Web console: sign in at {s}\n\n", .{admin.signInLink(&link) orelse "?"});
+    c.say("\n  Web console: sign in at {s}\n\n", .{admin.signInLink(&link) orelse "?"});
     try shutdown.install();
     shutdown.wait(c.io);
 }
@@ -703,6 +709,8 @@ test "unknown fields and extra arguments are usage errors" {
     defer db.close();
     var buf: [256]u8 = undefined;
     var w: Io.Writer = .fixed(&buf);
+    var ebuf: [1024]u8 = undefined;
+    var e: Io.Writer = .fixed(&ebuf);
     // Each command's function, not `run`: a test that reaches `serve`
     // pulls libsmbd's tests, fuzz targets included, into this binary too.
     const Cmd = *const fn (*Cli) anyerror!void;
@@ -717,7 +725,7 @@ test "unknown fields and extra arguments are usage errors" {
         .{ shareCmd, &.{ "docs", "del", "x" } },
         .{ setCmd, &.{ "workgroup", "HOME", "extra" } },
     }) |t| {
-        var c: Cli = .{ .gpa = testing.allocator, .io = testing.io, .db = &db, .out = &w, .args = t[1] };
+        var c: Cli = .{ .gpa = testing.allocator, .io = testing.io, .db = &db, .out = &w, .err = &e, .args = t[1] };
         try testing.expectError(error.Usage, t[0](&c));
     }
     // Nothing was made or set.
@@ -773,22 +781,30 @@ test "set lists, shows, and sets, as config-file lines" {
     defer db.close();
     var buf: [512]u8 = undefined;
     var w: Io.Writer = .fixed(&buf);
-    var c: Cli = .{ .gpa = testing.allocator, .io = testing.io, .db = &db, .out = &w, .args = &.{ "workgroup", "MY GROUP" } };
+    var ebuf: [1024]u8 = undefined;
+    var e: Io.Writer = .fixed(&ebuf);
+    var c: Cli = .{ .gpa = testing.allocator, .io = testing.io, .db = &db, .out = &w, .err = &e, .args = &.{ "workgroup", "MY GROUP" } };
     try setCmd(&c);
-    c = .{ .gpa = testing.allocator, .io = testing.io, .db = &db, .out = &w, .args = &.{"workgroup"} };
+    c = .{ .gpa = testing.allocator, .io = testing.io, .db = &db, .out = &w, .err = &e, .args = &.{"workgroup"} };
     try setCmd(&c);
     try testing.expectEqualStrings("set workgroup \"MY GROUP\"\n", w.buffered());
     w = .fixed(&buf);
-    c = .{ .gpa = testing.allocator, .io = testing.io, .db = &db, .out = &w, .args = &.{} };
+    c = .{ .gpa = testing.allocator, .io = testing.io, .db = &db, .out = &w, .err = &e, .args = &.{} };
     try setCmd(&c);
     // All four, defaults included (the server name is the host's).
     try testing.expectStringStartsWith(w.buffered(), "set server_name ");
     try testing.expect(std.mem.endsWith(u8, w.buffered(), "set workgroup \"MY GROUP\"\nset signing_required yes\nset encrypt no\n"));
-    // An unknown key is a mistyped command; a bad value, a refusal.
-    c = .{ .gpa = testing.allocator, .io = testing.io, .db = &db, .out = &w, .args = &.{"bogus"} };
+    // docs/reference.md, CLI, set: an unknown key is a mistyped command;
+    // a bad value, a refusal naming the key.
+    try testing.expectEqualStrings("", e.buffered());
+    c = .{ .gpa = testing.allocator, .io = testing.io, .db = &db, .out = &w, .err = &e, .args = &.{"bogus"} };
     try testing.expectError(error.Usage, setCmd(&c));
-    c = .{ .gpa = testing.allocator, .io = testing.io, .db = &db, .out = &w, .args = &.{ "encrypt", "maybe" } };
+    try testing.expectEqualStrings("zsmbd: unknown setting bogus\n", e.buffered());
+    e = .fixed(&ebuf);
+    c = .{ .gpa = testing.allocator, .io = testing.io, .db = &db, .out = &w, .err = &e, .args = &.{ "encrypt", "maybe" } };
     try testing.expectError(error.Reported, setCmd(&c));
+    var want: [256]u8 = undefined;
+    try testing.expectEqualStrings(try std.fmt.bufPrint(&want, "zsmbd: set encrypt: {s}\n", .{auth.describe(error.InvalidSetting)}), e.buffered());
 }
 
 test "share adds with a path, changes only what's given, shows, and deletes" {
@@ -800,7 +816,9 @@ test "share adds with a path, changes only what's given, shows, and deletes" {
     // `shareCmd`, not `run` (see "unknown fields ... are usage errors").
     const run_ = struct {
         fn f(d: *Db, out: *Io.Writer, args: []const [:0]const u8) !void {
-            var c: Cli = .{ .gpa = testing.allocator, .io = testing.io, .db = d, .out = out, .args = args };
+            var ebuf: [1024]u8 = undefined;
+            var e: Io.Writer = .fixed(&ebuf);
+            var c: Cli = .{ .gpa = testing.allocator, .io = testing.io, .db = d, .out = out, .err = &e, .args = args };
             return shareCmd(&c);
         }
     }.f;
@@ -827,26 +845,34 @@ test "user adds, shows, clears a password, and deletes" {
     defer db.close();
     var buf: [256]u8 = undefined;
     var w: Io.Writer = .fixed(&buf);
+    var ebuf: [1024]u8 = undefined;
+    var e: Io.Writer = .fixed(&ebuf);
     const run_ = struct {
-        fn f(d: *Db, out: *Io.Writer, args: []const [:0]const u8) !void {
-            var c: Cli = .{ .gpa = testing.allocator, .io = testing.io, .db = d, .out = out, .args = args };
+        fn f(d: *Db, out: *Io.Writer, err: *Io.Writer, args: []const [:0]const u8) !void {
+            var c: Cli = .{ .gpa = testing.allocator, .io = testing.io, .db = d, .out = out, .err = err, .args = args };
             return userCmd(&c);
         }
     }.f;
-    try run_(&db, &w, &.{"hal"});
+    // docs/reference.md, CLI, user: a user added says so, as NAME may be
+    // mistyped.
+    try run_(&db, &w, &e, &.{"hal"});
+    try testing.expectEqualStrings("zsmbd: added user hal\n", e.buffered());
     try db.putUser("hal", .{ .set = @splat(1) });
-    try run_(&db, &w, &.{"HAL"});
+    e = .fixed(&ebuf);
+    try run_(&db, &w, &e, &.{"HAL"});
     try testing.expectEqualStrings("user hal passwd\n", w.buffered());
-    try run_(&db, &w, &.{ "hal", "nopasswd" });
+    try run_(&db, &w, &e, &.{ "hal", "nopasswd" });
+    try testing.expectEqualStrings("", e.buffered());
     // A missing user is added without a password.
-    try run_(&db, &w, &.{ "art", "nopasswd" });
+    try run_(&db, &w, &e, &.{ "art", "nopasswd" });
+    try testing.expectEqualStrings("zsmbd: added user art\n", e.buffered());
     w = .fixed(&buf);
-    var c: Cli = .{ .gpa = testing.allocator, .io = testing.io, .db = &db, .out = &w, .args = &.{} };
+    var c: Cli = .{ .gpa = testing.allocator, .io = testing.io, .db = &db, .out = &w, .err = &e, .args = &.{} };
     try userCmd(&c);
     try testing.expectEqualStrings("user art nopasswd\nuser hal nopasswd\n", w.buffered());
-    try run_(&db, &w, &.{ "hal", "del" });
-    try testing.expectError(error.NotFound, run_(&db, &w, &.{ "hal", "del" }));
-    try testing.expectError(error.InvalidUserName, run_(&db, &w, &.{"a/b"}));
+    try run_(&db, &w, &e, &.{ "hal", "del" });
+    try testing.expectError(error.NotFound, run_(&db, &w, &e, &.{ "hal", "del" }));
+    try testing.expectError(error.InvalidUserName, run_(&db, &w, &e, &.{"a/b"}));
 }
 
 /// A stand-in `serve` for tests, on a control socket: it reads its store
@@ -856,9 +882,10 @@ const TestServe = struct {
     shares: []const db_mod.Share = &.{},
 
     fn start(t: *TestServe, gpa: Allocator, io: Io, sock: []const u8) !*control.Listener {
-        return control.Listener.start(gpa, io, sock, .{ .ctx = t, .share = n, .user = n, .settings = settings, .kick = kick, .users = serveUsers, .shares = serveShares, .activity = activity, .source = source }, null);
+        return control.Listener.start(gpa, io, sock, .{ .ctx = t, .share = noneDropped, .user = noneDropped, .settings = settings, .kick = kick, .users = serveUsers, .shares = serveShares, .activity = activity, .source = source }, null);
     }
-    fn n(_: ?*anyopaque, _: []const u8) anyerror!usize {
+    /// A change told, which drops no connection.
+    fn noneDropped(_: ?*anyopaque, _: []const u8) anyerror!usize {
         return 0;
     }
     fn settings(_: ?*anyopaque) anyerror!usize {
@@ -916,9 +943,15 @@ test "a change a running serve wouldn't read is refused; one it reads goes throu
 
     var buf: [256]u8 = undefined;
     var w: Io.Writer = .fixed(&buf);
-    var c: Cli = .{ .gpa = gpa, .io = io, .db = &db, .out = &w, .args = &.{"hal"}, .control = sock };
+    var ebuf: [1024]u8 = undefined;
+    var e: Io.Writer = .fixed(&ebuf);
+    var c: Cli = .{ .gpa = gpa, .io = io, .db = &db, .out = &w, .err = &e, .args = &.{"hal"}, .control = sock };
     try testing.expectError(error.Reported, userCmd(&c));
     try testing.expectEqual(null, try db.findUser(gpa, "hal"));
+    // docs/reference.md, Control socket, Changes reach `serve`: the refusal
+    // says which file to give instead.
+    try testing.expectStringStartsWith(e.buffered(), "zsmbd: the running serve took its settings, users, and shares from stdin (--config -), not ");
+    try testing.expectStringEndsWith(e.buffered(), ", so this change wouldn't reach it; use the --config file it was given, or stop it first\n");
 
     serve.from = .{ .file = conf };
     c.pos = 0;
@@ -955,7 +988,9 @@ test "a share only serve has shows, refuses changes, and lists only from a serve
     var w: Io.Writer = .fixed(&buf);
     const run_ = struct {
         fn f(d: *Db, out: *Io.Writer, path: []const u8, args: []const [:0]const u8) !void {
-            var c: Cli = .{ .gpa = testing.allocator, .io = testing.io, .db = d, .out = out, .args = args, .control = path };
+            var ebuf: [1024]u8 = undefined;
+            var e: Io.Writer = .fixed(&ebuf);
+            var c: Cli = .{ .gpa = testing.allocator, .io = testing.io, .db = d, .out = out, .err = &e, .args = args, .control = path };
             return shareCmd(&c);
         }
     }.f;
@@ -989,8 +1024,12 @@ test "a password too long is refused, and nothing is set" {
     defer db.close();
     var buf: [64]u8 = undefined;
     var w: Io.Writer = .fixed(&buf);
-    var c: Cli = .{ .gpa = gpa, .io = io, .db = &db, .out = &w, .args = &.{ "hal", "passwd" }, .stdin_file = file };
+    var ebuf: [1024]u8 = undefined;
+    var e: Io.Writer = .fixed(&ebuf);
+    var c: Cli = .{ .gpa = gpa, .io = io, .db = &db, .out = &w, .err = &e, .args = &.{ "hal", "passwd" }, .stdin_file = file };
     try testing.expectError(error.Reported, userCmd(&c));
+    // docs/reference.md, CLI, user: at most 1,023 bytes.
+    try testing.expectEqualStrings("SMB password: \nzsmbd: a password is at most 1023 bytes\n", e.buffered());
     try testing.expectEqual(null, try db.findUser(gpa, "hal"));
 
     // docs/reference.md, CLI, user: the longest is taken, ended by CRLF too.
@@ -999,7 +1038,7 @@ test "a password too long is refused, and nothing is set" {
     const crlf = try tmp.dir.openFile(io, "crlf", .{});
     defer crlf.close(io);
     w = .fixed(&buf);
-    var ok: Cli = .{ .gpa = gpa, .io = io, .db = &db, .out = &w, .args = &.{ "hal", "passwd" }, .stdin_file = crlf };
+    var ok: Cli = .{ .gpa = gpa, .io = io, .db = &db, .out = &w, .err = &e, .args = &.{ "hal", "passwd" }, .stdin_file = crlf };
     try userCmd(&ok);
     const hal = (try db.findUser(gpa, "hal")).?;
     defer gpa.free(hal.name);

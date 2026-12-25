@@ -97,7 +97,8 @@ const Parsed = struct {
         p.settings.items[i].value = v;
     }
 
-    /// Appends a setting, not looking for one of its key (`parse` has).
+    /// Appends a setting, not looking for one of its key: the caller has
+    /// looked.
     fn addSetting(p: *Parsed, gpa: Allocator, key: []const u8, value: []const u8) Allocator.Error!void {
         try p.settings.ensureUnusedCapacity(gpa, 1);
         const k = try gpa.dupe(u8, key);
@@ -121,7 +122,8 @@ const Parsed = struct {
         p.shares.items[i] = copy;
     }
 
-    /// Appends a share, not looking for one of its name (`parse` has).
+    /// Appends a share, not looking for one of its name: the caller has
+    /// looked.
     fn addShare(p: *Parsed, gpa: Allocator, s: Share) Allocator.Error!void {
         try p.shares.ensureUnusedCapacity(gpa, 1);
         var copy = try s.dupe(gpa);
@@ -217,7 +219,7 @@ pub const Conf = struct {
         } };
         errdefer c.close();
         try c.refresh();
-        if (c.file.?.broken) return error.Store;
+        if (c.file.?.health != .good) return error.Store;
         return c;
     }
 
@@ -257,7 +259,7 @@ pub const Conf = struct {
             c.parsed = p;
             freeSecret(c.gpa, c.text);
             c.text = text;
-            f.broken = false;
+            f.health = .good;
             if (f.stamp.exists) f.checkPrivate();
         } else |e| {
             freeSecret(c.gpa, text);
@@ -1153,7 +1155,8 @@ test "a file that can't be checked keeps its last good contents, reported" {
     }
     try testing.expect(std.mem.indexOf(u8, p.text(), "cannot check") != null);
     try testing.expectError(error.Store, c.setSetting("workgroup", "PERIHELION"));
-    // Reachable again, it is read again, and changes go through.
+    // Reachable again, and unchanged, it keeps its contents, and changes
+    // go through.
     try tmp.parent_dir.setFilePermissions(io, &tmp.sub_path, .fromMode(0o755), .{});
     try c.setSetting("workgroup", "PERIHELION");
     const v = (try c.getSetting(testing.allocator, "workgroup")).?;

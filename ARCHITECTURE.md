@@ -302,9 +302,11 @@ creates its directory. Example: [examples/zsmbd.conf](examples/zsmbd.conf).
   link in a root-only file); it `fstat`s again after reading, so a file
   written meanwhile isn't taken by a prefix. A refused read is stamped
   and handled as a parse error (below), so it is reported once, not at
-  every lookup; so is a failed look for a change (`File.unchecked`),
-  until a look succeeds and the file is read again. Read failures go
-  to the file's `parse_error`, passed down the walk as `to`. A write refuses a file whose stamp changed since the
+  every lookup; so is a failed look for a change (`File.health` is
+  `unchecked`), until a look succeeds: a file found as its stamp says
+  it was gets back its health, unread and unreported, and a changed one
+  is read. Read failures go to the file's `parse_error`, passed down the
+  walk as `to`. A write refuses a file whose stamp changed since the
   read ("changed while being edited; try again"), and takes its new
   stamp from its own descriptor.
 - **Writes:** a temporary file renamed over the old

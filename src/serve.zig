@@ -27,7 +27,7 @@ pub fn run(c: *Cli) !void {
         if (std.mem.eql(u8, opt, "--smb"))
             smb_addr = try c.need()
         else if (std.mem.eql(u8, opt, "--share"))
-            spec.addShare(try c.need()) catch |e| return badSpec(opt, e)
+            spec.addShare(try c.need()) catch |e| return badSpec(c, opt, e)
         else if (std.mem.eql(u8, opt, "--run-as"))
             user_arg = try c.need()
         else
@@ -35,8 +35,8 @@ pub fn run(c: *Cli) !void {
     }
     var name_buf: [256]u8 = undefined;
     // The account to become once root's work is done; null to stay.
-    const drop_to: ?runas.Account = if (user_arg) |n| try dropTarget(n, &name_buf) else null;
-    for (spec.shares.items) |x| c.db.addEphemeralShare(x) catch |e| return refused("--share", x.name, e);
+    const drop_to: ?runas.Account = if (user_arg) |n| try dropTarget(c, n, &name_buf) else null;
+    for (spec.shares.items) |x| c.db.addEphemeralShare(x) catch |e| return refused(c, "--share", x.name, e);
 
     const saddr = try cli.parseAddr(smb_addr, "0.0.0.0");
     raiseDescriptorLimit();
@@ -92,22 +92,22 @@ pub fn run(c: *Cli) !void {
 /// The account `--run-as NAME` names, when `serve` must become it; null
 /// when it already is (a no-op). Exit 2 for a NAME of the wrong form, else
 /// exit 1 (an unknown user, or another user without root).
-fn dropTarget(name: []const u8, buf: []u8) !?runas.Account {
+fn dropTarget(c: *Cli, name: []const u8, buf: []u8) !?runas.Account {
     if (name.len == 0) {
-        std.debug.print("zsmbd: --run-as: give a user name\n", .{});
+        c.say("zsmbd: --run-as: give a user name\n", .{});
         return error.Usage;
     }
     const z = std.fmt.bufPrintSentinel(buf, "{s}", .{name}, 0) catch {
-        std.debug.print("zsmbd: --run-as: no such user {s}\n", .{name});
+        c.say("zsmbd: --run-as: no such user {s}\n", .{name});
         return error.Reported;
     };
     const a = runas.lookup(z) orelse {
-        std.debug.print("zsmbd: --run-as: no such user {s} (give a user name, not a number)\n", .{name});
+        c.say("zsmbd: --run-as: no such user {s} (give a user name, not a number)\n", .{name});
         return error.Reported;
     };
     const euid = std.c.geteuid();
     return switch (runas.plan(euid, a.uid) catch {
-        std.debug.print("zsmbd: --run-as needs root (serve runs as user ID {d}; omit --run-as to run as yourself)\n", .{euid});
+        c.say("zsmbd: --run-as needs root (serve runs as user ID {d}; omit --run-as to run as yourself)\n", .{euid});
         return error.Reported;
     }) {
         .drop => a,
@@ -213,16 +213,16 @@ fn smbConfig(s: auth.ServerSettings) smbd.Config {
 }
 
 /// Reports an ephemeral entry the store refused; a failure, exit 1.
-fn refused(opt: []const u8, name: []const u8, e: anyerror) error{Reported} {
-    std.debug.print("zsmbd: {s} {s}: {s}\n", .{ opt, name, auth.describe(e) });
+fn refused(c: *Cli, opt: []const u8, name: []const u8, e: anyerror) error{Reported} {
+    c.say("zsmbd: {s} {s}: {s}\n", .{ opt, name, auth.describe(e) });
     return error.Reported;
 }
 
 /// A `--share` refused: a malformed one is a usage error (exit 2); one
 /// that parses but can't be served (a missing directory, a bad name, a
 /// name given twice) fails (exit 1).
-fn badSpec(opt: []const u8, e: anyerror) error{ Usage, Reported } {
-    std.debug.print("zsmbd: {s}: {s}\n", .{ opt, auth.describe(e) });
+fn badSpec(c: *Cli, opt: []const u8, e: anyerror) error{ Usage, Reported } {
+    c.say("zsmbd: {s}: {s}\n", .{ opt, auth.describe(e) });
     return switch (e) {
         error.InvalidShareSpec, error.InvalidOption => error.Usage,
         else => error.Reported,

@@ -202,20 +202,6 @@ Low:
 * **R48. bench:** the repeated block could be compressed by a server
   that negotiates compression (inferred; left open, since zsmbd doesn't
   compress and no other server has been measured with it).
-* **R50. Store and CLI:** `say` silences every CLI message under
-  `builtin.is_test`, so none can be checked, while serve.zig and
-  main.zig print directly ([cli.zig:22](src/cli.zig:22)); fix with a
-  stderr writer in `Cli`; `broken` and `unchecked` are two bools for one
-  state ([textfile.zig:45](src/store/textfile.zig:45)); recovery
-  re-reports an old parse error and reruns `checkPrivate`
-  ([textfile.zig:187](src/store/textfile.zig:187)); `fail(...) catch {}`
-  catches nothing ([textfile.zig:182](src/store/textfile.zig:182)),
-  whose message also uses `@errorName`; `current` needn't be `pub`
-  ([textfile.zig:142](src/store/textfile.zig:142)); `addSetting`'s and
-  `addShare`'s comments say `parse` checked duplicates, though `put*`
-  call them too ([textconf.zig:100](src/store/textconf.zig:100)); the
-  test helper `TestServe.n` ([cli.zig:845](src/cli.zig:845)); an
-  unwrapped line at [ARCHITECTURE.md:307](ARCHITECTURE.md:307).
 
 From earlier rounds:
 
