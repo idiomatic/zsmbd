@@ -27,7 +27,8 @@ cp README.md LICENSE CHANGELOG.md SECURITY.md "dist/$srv/"
 # What the README sends users to, at the same relative paths.
 mkdir -p "dist/$srv/docs" "dist/$srv/examples"
 cp docs/reference.md "dist/$srv/docs/"
-cp examples/zsmbd.conf "dist/$srv/examples/"
+cp examples/zsmbd.conf examples/zsmbd.service examples/zsmbd.openrc \
+    examples/zsmbd.plist "dist/$srv/examples/"
 cp -RP "$stage/lib" "$stage/include" "dist/$dev/"
 cp src/smb/README.md "dist/$dev/README.md"
 cp LICENSE CHANGELOG.md "dist/$dev/"
@@ -36,7 +37,10 @@ cp LICENSE CHANGELOG.md "dist/$dev/"
 repo=${GITHUB_SERVER_URL:-https://github.com}/${GITHUB_REPOSITORY:-idiomatic/zsmbd}/blob/v$version
 zig run .github/distlinks.zig -- "$repo" "dist/$srv" README.md=README.md \
     LICENSE=LICENSE CHANGELOG.md=CHANGELOG.md SECURITY.md=SECURITY.md \
-    docs/reference.md=docs/reference.md examples/zsmbd.conf=examples/zsmbd.conf
+    docs/reference.md=docs/reference.md examples/zsmbd.conf=examples/zsmbd.conf \
+    examples/zsmbd.service=examples/zsmbd.service \
+    examples/zsmbd.openrc=examples/zsmbd.openrc \
+    examples/zsmbd.plist=examples/zsmbd.plist
 zig run .github/distlinks.zig -- "$repo" "dist/$dev" src/smb/README.md=README.md \
     LICENSE=LICENSE CHANGELOG.md=CHANGELOG.md include/smbd.h=include/smbd.h
 

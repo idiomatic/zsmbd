@@ -1,0 +1,17 @@
+# systemd unit: /etc/systemd/system/zsmbd.service (README.md, Run it as a service).
+[Unit]
+Description=zsmbd SMB server
+After=network.target
+
+[Service]
+# Or start as the user, allowed to open port 445: uncomment these and
+# end ExecStart with `serve --smb 445`.
+#User=zsmbd
+#AmbientCapabilities=CAP_NET_BIND_SERVICE
+#StateDirectory=zsmbd
+ExecStart=/usr/local/bin/zsmbd \
+  --config /var/lib/zsmbd/zsmbd.conf \
+  serve --run-as zsmbd
+
+[Install]
+WantedBy=multi-user.target

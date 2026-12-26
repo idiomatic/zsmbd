@@ -7,6 +7,7 @@ All notable changes to zsmbd are documented here. The format follows [Keep a Cha
 ### Added
 - `zsmbd bench seed DIR` and `bench run ROOT` (and `zsmbw bench run` on Windows) time any SMB client against a mounted share, reporting the server's and client's build, OS, CPU, and file system; neither follows a link planted where it works.
 - README sections on running `serve` under OpenRC and launchd, macOS's privacy prompt for protected folders, and what performance to expect.
+- Service files for systemd, OpenRC, and launchd in `examples/`, shipped in each release archive.
 
 ### Changed
 - Clients that ask get read-caching leases, broken when another connection changes the file, so Linux clients cache and read ahead (buffered 1 MiB reads: about 100 MiB/s to 427 signed, 263 encrypted, in a local test).

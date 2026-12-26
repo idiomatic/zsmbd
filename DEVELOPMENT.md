@@ -49,7 +49,7 @@ sh .github/dist.sh aarch64-macos -Dtarget=aarch64-macos.13.0 \
 | [test/c/](test/c/smoke.c) | The C test of libsmbd's interface |
 | [test/package/](test/package/build.zig) | A host built against this checkout fetched as a package |
 | [.github/](.github/workflows/ci.yml) | CI, Zig pinned by SHA-256 ([zig.sh](.github/zig.sh)), the package check ([package.sh](.github/package.sh)), release archives ([dist.sh](.github/dist.sh), links by [distlinks.zig](.github/distlinks.zig)) |
-| [examples/](examples/zsmbd.conf) | An example config file |
+| [examples/](examples/) | An example config file and service files |
 | [docs/specifications/](docs/specifications/README.md) | Copies of the external specifications, indexed |
 
 ## Testing

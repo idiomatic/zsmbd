@@ -47,7 +47,7 @@ sharing its config file and control socket](docs/images/process-overview.svg)
 ```
 build.zig            build, test, check, lib steps
 include/smbd.h       libsmbd's C header
-examples/            example --config file
+examples/            example --config file and service files
 src/
   main.zig           global flags, store, dispatch
   cli.zig            commands; Command, printUsage

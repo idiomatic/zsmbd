@@ -220,95 +220,40 @@ elsewhere, tunnel to it (`ssh -L 8445:127.0.0.1:8445 HOST`).
 
 Each example serves as a user who owns the config file's directory and
 can read the shared files, and who owns the files clients create.
-Change shares and users with the same `--config` path.
+Change shares and users with the same `--config` path. The files are in
+the archive's `examples` folder.
 
 **systemd (Fedora, Debian, Ubuntu):** make a system user `zsmbd` that
-owns `/var/lib/zsmbd`, save this as `/etc/systemd/system/zsmbd.service`,
-and run `sudo systemctl enable --now zsmbd`:
+owns `/var/lib/zsmbd`, then install
+[zsmbd.service](examples/zsmbd.service) (its comments show how to start
+as that user instead of root) and start it:
 
-```ini
-[Unit]
-Description=zsmbd SMB server
-After=network.target
-
-[Service]
-ExecStart=/usr/local/bin/zsmbd \
-  --config /var/lib/zsmbd/zsmbd.conf \
-  serve --run-as zsmbd
-
-[Install]
-WantedBy=multi-user.target
+```bash
+sudo install -m 644 examples/zsmbd.service /etc/systemd/system/
+sudo systemctl enable --now zsmbd
 ```
 
-Or start as that user, allowed to open port 445: in `[Service]`, set
-`User=zsmbd`, `AmbientCapabilities=CAP_NET_BIND_SERVICE`, and
-`StateDirectory=zsmbd` (which makes `/var/lib/zsmbd`), and end
-`ExecStart` with `serve --smb 445`.
-
-**OpenRC (Alpine):** make the user and its directory, save the script
-as `/etc/init.d/zsmbd`, mode 755, and start it:
+**OpenRC (Alpine):** make the user and its directory, then install
+[zsmbd.openrc](examples/zsmbd.openrc) and start it:
 
 ```bash
 addgroup -S zsmbd
 adduser -S -D -H -h /var/lib/zsmbd -s /sbin/nologin -G zsmbd zsmbd
 install -d -o zsmbd -g zsmbd -m 700 /var/lib/zsmbd
+install -m 755 examples/zsmbd.openrc /etc/init.d/zsmbd
 rc-update add zsmbd default && rc-service zsmbd start
 ```
 
-```sh
-#!/sbin/openrc-run
-description="zsmbd SMB file server"
-supervisor=supervise-daemon
-command=/usr/local/bin/zsmbd
-command_args="--config /var/lib/zsmbd/zsmbd.conf
-  serve --run-as zsmbd"
-output_log=/var/log/zsmbd.log
-error_log=/var/log/zsmbd.log
-
-depend() {
-	need net
-	after firewall
-}
-```
-
 **launchd (macOS):** run zsmbd as the user who owns the shared files
-(`hal` here), who may open port 445 without root once File Sharing is
-off (System Settings ▸ General ▸ Sharing). Make the directory, save the
-plist as `/Library/LaunchDaemons/zsmbd.plist`, owned by root, mode 644,
+(`hal` in [zsmbd.plist](examples/zsmbd.plist); change `UserName`), who
+may open port 445 without root once File Sharing is off (System
+Settings ▸ General ▸ Sharing). Make the directory, install the plist,
 and load it (`sudo launchctl bootout system/zsmbd` stops it):
 
 ```bash
 sudo install -d -o hal -g staff -m 700 /usr/local/var/zsmbd
+sudo install -m 644 -o root -g wheel examples/zsmbd.plist /Library/LaunchDaemons/
 sudo launchctl bootstrap system /Library/LaunchDaemons/zsmbd.plist
-```
-
-```xml
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
-  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key>
-  <string>zsmbd</string>
-  <key>UserName</key>
-  <string>hal</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>/usr/local/bin/zsmbd</string>
-    <string>--config</string>
-    <string>/usr/local/var/zsmbd/zsmbd.conf</string>
-    <string>serve</string>
-    <string>--smb</string>
-    <string>445</string>
-  </array>
-  <key>RunAtLoad</key>
-  <true/>
-  <key>KeepAlive</key>
-  <true/>
-  <key>StandardErrorPath</key>
-  <string>/usr/local/var/zsmbd/zsmbd.log</string>
-</dict>
-</plist>
 ```
 
 **Elsewhere:** `sudo setcap cap_net_bind_service=+ep /usr/local/bin/zsmbd`

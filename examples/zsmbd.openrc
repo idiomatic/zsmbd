@@ -1,0 +1,14 @@
+#!/sbin/openrc-run
+# OpenRC script: /etc/init.d/zsmbd, mode 755 (README.md, Run it as a service).
+description="zsmbd SMB file server"
+supervisor=supervise-daemon
+command=/usr/local/bin/zsmbd
+command_args="--config /var/lib/zsmbd/zsmbd.conf
+  serve --run-as zsmbd"
+output_log=/var/log/zsmbd.log
+error_log=/var/log/zsmbd.log
+
+depend() {
+	need net
+	after firewall
+}
