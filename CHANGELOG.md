@@ -2,7 +2,7 @@
 
 All notable changes to zsmbd are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/); the version lives in [build.zig.zon](build.zig.zon), and each release is tagged `vX.Y.Z`.
 
-## Unreleased
+## 0.5.0 (2026-12-25)
 
 ### Added
 - `zsmbd bench seed DIR` and `bench run ROOT` (and `zsmbw bench run` on Windows) time any SMB client against a mounted share, reporting the server's and client's build, OS, CPU, and file system; neither follows a link planted where it works.
