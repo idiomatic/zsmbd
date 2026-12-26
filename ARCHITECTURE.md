@@ -425,7 +425,7 @@ Limits (values in [docs/reference.md](docs/reference.md), Resource limits) refus
 * **No FIFO:** `vfs.openAt` opens nonblocking, refuses non-regular files, and clears `O_NONBLOCK`, so a swapped-in FIFO can't block; the kind must match the plan.
 * **Failure:** delete-on-close is set after the last step that can fail; a failed CREATE removes what it made (`unmake`) unless it's no longer the same file or another handle has it.
 * **No descriptor:** an open with no read or write rights (`fd_rights`) of a file the host won't open works from its path; such an attribute-only OVERWRITE is `STATUS_ACCESS_DENIED`.
-* **Contexts:** only `MxAc`, `QFid`, and `RqLs` are answered, the rest ignored ("not granted"); metadata comes from `vfs.Info`; on `IPC$`, CREATE opens the `srvsvc` pipe.
+* **Contexts:** `MxAc` from `maximumAccess`, `QFid` from `vfs.Info`, `RqLs` by `takeLease`, others ignored ([docs/reference.md](docs/reference.md), Protocol); on `IPC$`, CREATE opens the `srvsvc` pipe.
 
 **Leases:**
 
@@ -441,21 +441,16 @@ Limits (values in [docs/reference.md](docs/reference.md), Resource limits) refus
 * **READ and WRITE:** `pread`/`pwrite`, up to 4 MiB, uncached, after a byte-range lock check; offset all-ones appends; other handles' exclusive locks block both, shared locks block writes, the owner's too.
 * **Writeback:** a write-through WRITE `fsync`s; another starts writeback (`vfs.startWriteback`, Linux's `sync_file_range`; a no-op elsewhere), ignoring its failure.
 * **LOCK:** all or nothing; needs `FILE_READ_DATA` or `FILE_WRITE_DATA`, as Windows's I/O manager does (else `STATUS_ACCESS_DENIED`, MS-SMB2 3.3.5.14); a request past a limit is refused whole.
-* **Unlock and range:** an unlock must match a lock of the handle exactly (else `STATUS_RANGE_NOT_LOCKED`); a range past 2^64 − 1 is `STATUS_INVALID_LOCK_RANGE`, checked for every element first (MS-FSA 2.1.5.8, 2.1.5.9).
 * **QUERY_DIRECTORY:** needs `FILE_LIST_DIRECTORY`; snapshots names on the first call or `restart_scans`; filters with `vfs.wildcardMatch` (DOS wildcards `<`, `>`, `"` too); synthesizes `.` and `..` (the root's is the root); omits symlinks leaving the share.
-* **Directory classes:** directory, full, both, ID-both, ID-full, names.
-* **QUERY_INFO:** file classes basic, standard, internal, EA, access, position, mode, alignment, all, network open, attribute tag, stream, and normalized name; basic, all, network open, and attribute tag need `FILE_READ_ATTRIBUTES`.
-* **More classes:** file system (`vfs.volInfo`): volume, size, full size, device, attribute, sector size; a synthesized security descriptor granting Everyone the tree's access.
-* **Short buffers:** short of the fixed part is `STATUS_INFO_LENGTH_MISMATCH`; variable-size classes get what fits and `STATUS_BUFFER_OVERFLOW`.
-* **SET_INFO:** times, size (end of file, allocation), disposition, rename, read-only (the owner write bit); security descriptors accepted and ignored; the share root can't be renamed or deleted.
+* **QUERY_INFO and SET_INFO:** classes and statuses in [docs/reference.md](docs/reference.md), Protocol; file system classes from `vfs.volInfo`.
+* **SET_INFO:** the read-only attribute is the owner write bit.
 * **Rename targets:** named from the share root (nonzero `RootDirectory` is `STATUS_INVALID_PARAMETER`); a directory or open target is refused (`Replaced`), as is a directory with anything open or pending delete beneath it.
 * **Rename walks:** both names are walked before the lock (`entryOf`), which covers only checks and `renameat`; a bump of `Server.renames` between means walking again.
 * **Same file:** a case-only rename only if the names fold equal; another name of it (hard link, symlink) is `STATUS_OBJECT_NAME_COLLISION`, or `STATUS_ACCESS_DENIED` with replace-if-exists.
 * **Case-only renames:** Linux's rename(2) between two spellings on a case-insensitive file system does nothing, so one goes through `.zsmbd-rename-` and 64 random bits in hex (`vfs.renameNewEntry`), `case_rename_tries` (8) times, then `STATUS_OBJECT_NAME_COLLISION`.
 * **Handles follow:** opens whose `path` or `link` is the old name, in trees holding the new path, are updated (`Moves`, allocated first): exact matches always, other spellings if the old name is gone after (`vfs.absent`).
 * **Deletes:** a non-empty directory is `STATUS_DIRECTORY_NOT_EMPTY`; a descriptor-less handle lists it by path, and one the host won't list can't be marked (`STATUS_ACCESS_DENIED`).
-* **IOCTL:** validate-negotiate-info, pipe transceive, server-side copy (`FSCTL_SRV_COPYCHUNK`, `FSCTL_SRV_COPYCHUNK_WRITE`, `FSCTL_SRV_REQUEST_RESUME_KEY`), and set-sparse (no-op); others get `STATUS_NOT_SUPPORTED` or `STATUS_FS_DRIVER_REQUIRED`.
-* **Copy access:** the source needs read, the target write, and read too for `FSCTL_SRV_COPYCHUNK`.
+* **IOCTL:** the codes answered are in [docs/reference.md](docs/reference.md), Protocol; copy chunks go through `pread` and `pwrite`.
 
 ### 7.7 File system confinement: [`vfs.zig`](src/smb/vfs.zig)
 
@@ -675,23 +670,5 @@ Build targets: macOS and Linux on x86_64 and aarch64.
 * **`-Dcpu`:** `std.crypto` picks AES at compile time; software AES signs about 15 times slower ([src/smb/README.md](src/smb/README.md#performance)).
 * **x86_64 AES:** Zig uses AES-NI and PCLMUL only with AVX (SHA-NI with AVX2), so CPUs without AVX (Goldmont, Tremont) need the `-compat` archives.
 * **macOS and aarch64:** `x86_64_v3+aes+pclmul` fits every Intel Mac macOS 13 supports; aarch64 without the Crypto Extension needs a source build.
-
-## 13. Status
-
-Sections 2 to 11 are built, but for the rest of the browser UI (§8); deferred work is in [docs/reference.md](docs/reference.md#status) and [DEVELOPMENT.md](DEVELOPMENT.md). Each result names its commit.
-
-| Check | Result |
-|---|---|
-| Unit tests | 335 at `c1ad055` (zsmbd 113, libsmbd 189, `zsmbt` 6, `zsmbw` 11, `distlinks` 1, layering 15), plus the C test and 14 command-line runs, passing on macOS (one, root's only, skipped); zsmbd's and libsmbd's also on Fedora 45 and Alpine (aarch64), as a user and as root (inapplicable ones skipped). |
-| C interface | [smoke.c](test/c/smoke.c) passes (shared library once by hand); the header compiles as C99 and C++17; x86_64 builds fail it under Rosetta, so CI checks them. |
-| `zsmbt` | 171 tests on macOS, Fedora 45, and Alpine (aarch64, as a user) at `c1ad055`; 180 on macOS at `693a410`, whose `lease` suite also passes against Alpine's Samba (7, and 2 of zsmbd's own choices skipped). |
-| Linux interop | [run.sh](test/interop/run.sh): 47 tests on Fedora 45 and Alpine (aarch64) at `c1ad055` (eight runs in a row at `67de542`), on Alpine at `693a410`. The kernel group's big write is direct I/O: buffered, the loopback client's dirty pages throttled the server's writes past CIFS's 15 s send limit, one run in three. |
-| macOS | `zsmbw client` in a macOS 27.2 VM: 36 passed, signed (AES-GMAC), then encrypted, at `641347e`; signed at `693a410` with read leases: a file open through one share saw another user's write through a second share of its folder (old contents with a build sending no breaks), the server on macOS, APFS, the setting changed by the CLI while `serve` ran. |
-| macOS service | The README's LaunchDaemon at `641347e`: as the user on port 445; refused while File Sharing was on (launchd held it); raising the privacy prompt for Documents and Desktop (denied: the share mounts, listing fails). `serve --run-as` as root at `67de542`: the socket NAME's, the CLI reaching it, a hard-linked file served. |
-| macOS by hand | Port 4450, signing, at `67e0070`: `mount_smbfs` and Finder (file operations, `rsync -a`, `ditto`, `cp -c`, exclusive `flock`, delete while open, `._` tags, duplicate, rename, delete, large views and copies, a 0.1 s unmount). At `633ee8f`, AES-GMAC: Connect to Server, new folder, duplicate, rename, a tag, a 200 MB server-side copy (identical), deleting six items, CHANGE_NOTIFY from a root mount (a new file, a renamed folder), a 3,000-file list view, eject. No server errors. `chmod` sends nothing without Unix extensions, so the read-only attribute is Windows's to test. macOS 15: keys and signatures checked from a capture. |
-| Windows 11 | `zsmbw client` in a Windows 11 VM (arm64): 35 passed, signed (AES-GMAC), then encrypted, at `641347e`; signed at `693a410` with read leases: a handle held through one share reread a write through a second share of its folder. |
-| Windows by hand | Build 26300 (arm64), port 4450, at `67e0070`, signing then encryption: PowerShell file operations, server-side copy, robocopy, the read-only attribute (overwrite and delete refused), sharing violations, lock conflicts, delete while open, named streams refused, Explorer (listing, Properties, new folder, rename, delete, CHANGE_NOTIFY from another session) under the stricter access checks, a password change dropping the mapped drive's session. At `633ee8f`, Explorer on a mapped drive, AES-GMAC: listing, new folder, rename, a 200 MB server-side copy (identical), Properties, the read-only attribute (the owner's write bit on the host), deleting a read-only file after confirmation, CHANGE_NOTIFY from another logon, a 3,000-file listing. No server errors. Not yet tried: guests, port 445, Office-style locking. |
-| Embedders | zsmbd, and Humboldt in its file system VMs. |
-| Web console | The API with curl and the interop tests; the page in a browser. |
 
 [^samba-nodelay]: Prior art: Samba's `socket options` default to `TCP_NODELAY` ([smb.conf(5)](https://www.samba.org/samba/docs/current/man-html/smb.conf.5.html)); adopted after P6's capture showed 40 ms waits.

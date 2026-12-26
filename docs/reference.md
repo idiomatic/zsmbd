@@ -84,6 +84,7 @@ Examples, in part:
 * **Authentication:** SPNEGO with NTLMv2 only; no Kerberos (§7.4).
 * **Guests:** anonymous sessions can't sign or encrypt, so guest shares work only with `signing_required` and `encrypt` both `no`; while either is on, `serve` and share and setting changes warn, naming what to turn off (§7.4).
 * **Locks:** byte-range locks never wait: a conflicting LOCK gets `STATUS_LOCK_NOT_GRANTED` at once, all or nothing, whatever its flags; they bind SMB clients only, not the host's processes (§7.6).
+* **Unlocks:** an unlock must match one of the handle's locks exactly, else `STATUS_RANGE_NOT_LOCKED`; a range past 2^64 − 1 is `STATUS_INVALID_LOCK_RANGE`, checked for every element first (MS-FSA 2.1.5.8, 2.1.5.9) (§7.6).
 * **Leases:** a file CREATE asking for a lease (OplockLevel `LEASE` and an `RqLs` context, V1 or V2) gets `READ_CACHING` if asked, else none; never handle or write caching, directory leases, or a lease on a file with byte-range locks (§7.6).[^user-leases]
 * **Lease replies:** in the context's version; V2 with the ParentLeaseKey of the context that made the lease (MS-SMB2 3.3.5.9.11). NEGOTIATE advertises `SMB2_GLOBAL_CAP_LEASING`. Read leases let Linux's client cache and read ahead.[^user-leases]
 * **Lease keys:** a connection holds at most 8 leases on one file; a CREATE under another key gets lease state 0, not an error, as clients use one key per file (§7.6).[^agent]
@@ -98,6 +99,13 @@ Examples, in part:
 * **Unsealed breaks:** a forged break only makes the client read again; a dropped one leaves its cache stale until it closes the file. Samba's breaks are plain too (`smbd_smb2_break_send`); macOS 27.2 and Windows 11 (build 26300) act on them while encrypted.[^agent]
 * **Writeback:** on Linux, a WRITE not asking to write through starts its writeback (`sync_file_range`, `SYNC_FILE_RANGE_WRITE`) without waiting, so a FLUSH doesn't wait for gigabytes held dirty; a write-through WRITE or file waits for `fsync`. Elsewhere the kernel decides.[^user-writeback]
 * **Limit:** a file written and deleted within the kernel's writeback delay (30 s on Linux) still reaches the disk, and a WRITE can wait while the disk's queue is full.[^user-writeback]
+* **CREATE contexts:** only `MxAc` (maximal access), `QFid` (file ID), and `RqLs` are answered; others are ignored, as not granted (§7.6).
+* **Directory classes:** directory, full, both, ID-both, ID-full, and names; others are `STATUS_INVALID_INFO_CLASS` (§7.6).
+* **File classes:** basic, standard, internal, EA, access, position, mode, alignment, all, network open, attribute tag, stream, normalized name, name, and full EA (`STATUS_NO_EAS_ON_FILE`); basic, all, network open, and attribute tag need `FILE_READ_ATTRIBUTES` (§7.6).
+* **File system classes:** volume, size, full size, device, attribute, and sector size; security queries get a synthesized descriptor granting Everyone the tree's access (§7.6).
+* **Short buffers:** short of a class's fixed part is `STATUS_INFO_LENGTH_MISMATCH`; a variable-size class gets what fits and `STATUS_BUFFER_OVERFLOW` (§7.6).
+* **SET_INFO:** times, size (end of file, allocation), disposition, rename, position, mode, and read-only (the owner write bit); security descriptors are accepted and ignored; hard links are `STATUS_NOT_SUPPORTED`, EAs `STATUS_EAS_NOT_SUPPORTED`; the share root can't be renamed or deleted (§7.6).
+* **IOCTLs:** validate-negotiate-info (drops the connection, §7.3), pipe transceive, server-side copy (`FSCTL_SRV_COPYCHUNK`, `FSCTL_SRV_COPYCHUNK_WRITE`, `FSCTL_SRV_REQUEST_RESUME_KEY`; the source needs read, the target write, and read too for `FSCTL_SRV_COPYCHUNK`), and set-sparse (no-op); DFS referrals are `STATUS_FS_DRIVER_REQUIRED`, others `STATUS_NOT_SUPPORTED` (§7.6).
 * **Not supported:** SMB before 3.1.1, oplocks, handle and write caching, directory leases, multichannel, DFS, named streams, durable handles, and Windows ACLs.
 * **Limit:** a CANCEL is verified only when flagged signed (MS-SMB2 3.3.5.16), so an on-path attacker can end a pending CHANGE_NOTIFY, forcing a re-list; refusing unsigned ones left clients waiting forever.
 * **Limit:** AES nonces are random (11 bytes for CCM, 12 for GCM), not counters: a repeat under one key is negligible, not impossible.
@@ -268,7 +276,7 @@ Examples, in part:
 * **Limit:** off loopback, any `Host` is answered, so a DNS-rebinding page reaches the console as same-origin, but can't sign in without the token.
 
 ## Status
-* **Status:** built, but for the rest of the browser UI; results in [ARCHITECTURE.md](../ARCHITECTURE.md) §13. macOS 27.2 and Windows 11 clients are checked in VMs with [`zsmbw`](../test/clients/README.md), and Finder and Explorer by hand.
+* **Status:** built, but for the rest of the browser UI; results in [DEVELOPMENT.md](../DEVELOPMENT.md#test-results). macOS 27.2 and Windows 11 clients are checked in VMs with [`zsmbw`](../test/clients/README.md), and Finder and Explorer by hand.
 * **Deferred:** the rest of the browser UI (next), per-share user lists (one-user mode), console privilege separation, a hard-link override, and file ID generations, planned in [DEVELOPMENT.md](../DEVELOPMENT.md); a pluggable file system for libsmbd is considered there.
 * **Removed:** 0.4's INI config file, users file (`--users`), `get`, subcommands, name rules, and syntax hints; 0.3's SQLite (`--db`), web passwords and `admin`, secrets in argv, relaxing-change kicks, strength meter, WebAssembly hasher, and `serve --web` ([CHANGELOG.md](../CHANGELOG.md)).
 * **Unresolved:** none.

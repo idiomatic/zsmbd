@@ -416,7 +416,7 @@ A host is an IPv4 address or an IPv6 /64:
 
 The rest, with every accepted weakness, is in the
 [reference](docs/reference.md); what has been tested, and with which
-clients, is in [ARCHITECTURE.md](ARCHITECTURE.md) section 13.
+clients, is in [DEVELOPMENT.md](DEVELOPMENT.md#test-results).
 
 ## How it was made
 

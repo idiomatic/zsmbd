@@ -77,6 +77,24 @@ sh .github/dist.sh aarch64-macos -Dtarget=aarch64-macos.13.0 \
 * **`zsmbt`:** four MS-SMB2 departures (listing and attribute queries without access, short buffers for variable-size QUERY_INFO classes, an ignored rename `RootDirectory`); case-only renames on Linux over case-insensitive file systems; CANCEL ignoring unsigned or sessionless requests.
 * **Clients:** two Linux kernel-client bugs; on macOS, a CLOSE related to a failed request reported failure while closing the handle.
 
+### Test results
+
+Each names its commit; [ARCHITECTURE.md](ARCHITECTURE.md) sections 2 to 11 are built, but for the rest of the browser UI (§8).
+
+| Check | Result |
+|---|---|
+| Unit tests | 335 at `c1ad055` (zsmbd 113, libsmbd 189, `zsmbt` 6, `zsmbw` 11, `distlinks` 1, layering 15), plus the C test and 14 command-line runs, passing on macOS (one, root's only, skipped); zsmbd's and libsmbd's also on Fedora 45 and Alpine (aarch64), as a user and as root (inapplicable ones skipped). |
+| C interface | [smoke.c](test/c/smoke.c) passes (shared library once by hand); the header compiles as C99 and C++17; x86_64 builds fail it under Rosetta, so CI checks them. |
+| `zsmbt` | 171 tests on macOS, Fedora 45, and Alpine (aarch64, as a user) at `c1ad055`; 180 on macOS at `693a410`, whose `lease` suite also passes against Alpine's Samba (7, and 2 of zsmbd's own choices skipped). |
+| Linux interop | [run.sh](test/interop/run.sh): 47 tests on Fedora 45 and Alpine (aarch64) at `c1ad055` (eight runs in a row at `67de542`), on Alpine at `693a410`. The kernel group's big write is direct I/O: buffered, the loopback client's dirty pages throttled the server's writes past CIFS's 15 s send limit, one run in three. |
+| macOS | `zsmbw client` in a macOS 27.2 VM: 36 passed, signed (AES-GMAC), then encrypted, at `641347e`; signed at `693a410` with read leases: a file open through one share saw another user's write through a second share of its folder (old contents with a build sending no breaks), the server on macOS, APFS, the setting changed by the CLI while `serve` ran. |
+| macOS service | The README's LaunchDaemon at `641347e`: as the user on port 445; refused while File Sharing was on (launchd held it); raising the privacy prompt for Documents and Desktop (denied: the share mounts, listing fails). `serve --run-as` as root at `67de542`: the socket NAME's, the CLI reaching it, a hard-linked file served. |
+| macOS by hand | Port 4450, signing, at `67e0070`: `mount_smbfs` and Finder (file operations, `rsync -a`, `ditto`, `cp -c`, exclusive `flock`, delete while open, `._` tags, duplicate, rename, delete, large views and copies, a 0.1 s unmount). At `633ee8f`, AES-GMAC: Connect to Server, new folder, duplicate, rename, a tag, a 200 MB server-side copy (identical), deleting six items, CHANGE_NOTIFY from a root mount (a new file, a renamed folder), a 3,000-file list view, eject. No server errors. `chmod` sends nothing without Unix extensions, so the read-only attribute is Windows's to test. macOS 15: keys and signatures checked from a capture. |
+| Windows 11 | `zsmbw client` in a Windows 11 VM (arm64): 35 passed, signed (AES-GMAC), then encrypted, at `641347e`; signed at `693a410` with read leases: a handle held through one share reread a write through a second share of its folder. |
+| Windows by hand | Build 26300 (arm64), port 4450, at `67e0070`, signing then encryption: PowerShell file operations, server-side copy, robocopy, the read-only attribute (overwrite and delete refused), sharing violations, lock conflicts, delete while open, named streams refused, Explorer (listing, Properties, new folder, rename, delete, CHANGE_NOTIFY from another session) under the stricter access checks, a password change dropping the mapped drive's session. At `633ee8f`, Explorer on a mapped drive, AES-GMAC: listing, new folder, rename, a 200 MB server-side copy (identical), Properties, the read-only attribute (the owner's write bit on the host), deleting a read-only file after confirmation, CHANGE_NOTIFY from another logon, a 3,000-file listing. No server errors. Not yet tried: guests, port 445, Office-style locking. |
+| Embedders | zsmbd, and Humboldt in its file system VMs. |
+| Web console | The API with curl and the interop tests; the page in a browser. |
+
 ## Releasing
 
 * **Steps:** bump [build.zig.zon](build.zig.zon)'s version, rename [CHANGELOG.md](CHANGELOG.md)'s Unreleased section to it, and tag `vX.Y.Z` on `main`; CI's release job builds and publishes the archives ([ARCHITECTURE.md](ARCHITECTURE.md) section 12).
@@ -144,12 +162,6 @@ errors are fixed.
   the Routine table's commits; the Layout table's directories; the
   reference's 2 KiB per session in progress, which no one constant
   holds.
-* **D24, misplaced text:** ARCHITECTURE.md §13 Status (about 620 words)
-  is test and measurement records, which belong here; some protocol
-  behavior (`STATUS_RANGE_NOT_LOCKED`, the info classes, the `RqLs`,
-  `MxAc`, and `QFid` contexts) is only in ARCHITECTURE.md, not in
-  [docs/reference.md](docs/reference.md). Moving both would shrink
-  ARCHITECTURE.md further; the § citations to §13 would move too.
 * **D25, unconfirmed:** ARCHITECTURE.md no longer says sends use
   `MSG_NOSIGNAL`, since nothing in zsmbd sets it; whether std's writes
   do is unchecked. [AGENTS.md](AGENTS.md)'s map bullet is 483
@@ -235,7 +247,7 @@ Remaining work on [test/torture](test/torture/README.md), in order:
 ### Interoperability
 
 * **Linux, to add:** killing the server mid-copy, and client reconnection after a control-socket drop ([test/interop](test/interop/README.md)).
-* **Windows, untried:** guests (refused by default as insecure guest logons), port 445, and Office-style locking ([zsmbw](test/clients/README.md); [ARCHITECTURE.md](ARCHITECTURE.md) section 13).
+* **Windows, untried:** guests (refused by default as insecure guest logons), port 445, and Office-style locking ([zsmbw](test/clients/README.md); [test results](#test-results)).
 
 #### macOS: named streams and AAPL
 
