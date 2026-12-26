@@ -29,6 +29,7 @@ All notable changes to zsmbd are documented here. The format follows [Keep a Cha
 - 0.4's name rules: user names may hold `:`, start with `#` or `;`, or start or end with a space; `global` is no longer a reserved share name, and share names and paths may start or end with a space.
 
 ### Fixed
+- Replies go out at once (`TCP_NODELAY`), rather than some waiting about 40 ms for the client's delayed ACK (small-file reads from Linux: 293–1,865 files/s run to run, to about 2,400).
 - Under `serve --run-as NAME`, files with another hard link are refused in directories anyone but root and NAME can write, so a local user can't link in NAME's files.
 - A sign-in with the right password but a bad mechListMIC, or a key exchange without its key, now waits its turn like any failure, rather than confirming the password at once.
 - While encryption is required, a logon on a connection without a cipher is refused before its password is checked.

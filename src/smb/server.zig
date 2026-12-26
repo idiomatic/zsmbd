@@ -5,6 +5,7 @@
 //! to what (`activity`, a snapshot; activity_json.zig serializes it).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const host_mod = @import("host.zig");
@@ -910,6 +911,7 @@ pub const Server = struct {
     /// Serves one client the host accepted; the server closes `stream`
     /// when the client leaves. On error the host still owns `stream`.
     pub fn adopt(srv: *Server, stream: Io.net.Stream) (Allocator.Error || Io.ConcurrentError || error{ Stopped, TooManyConnections })!void {
+        noDelay(stream.socket.handle);
         const c = try srv.gpa.create(Conn);
         c.* = .{ .gpa = srv.gpa, .srv = srv, .id = srv.newId(), .stream = stream };
         c.connected_ms = srv.nowMs();
@@ -935,6 +937,16 @@ pub const Server = struct {
         errdefer _ = srv.conns.pop();
         try srv.group.concurrent(srv.io, conn_mod.serve, .{c});
         _ = srv.stats.connections_total.fetchAdd(1, .monotonic);
+    }
+
+    /// Sends each reply as soon as it's written. With Nagle's algorithm, a
+    /// reply written while a small one is unacknowledged waits for the
+    /// client's delayed ACK, about 40 ms. A socket that isn't TCP (a host's
+    /// socket pair) refuses the option, which changes nothing.
+    fn noDelay(fd: Io.net.Socket.Handle) void {
+        if (builtin.os.tag == .windows) return;
+        const one: c_int = 1;
+        _ = std.posix.system.setsockopt(fd, std.posix.IPPROTO.TCP, std.posix.TCP.NODELAY, std.mem.asBytes(&one), @sizeOf(c_int));
     }
 
     /// Stops accepting, drops every client, and returns once their tasks
@@ -1407,6 +1419,13 @@ test "stop ends a host-adopted connection's task" {
     const client = try listener.socket.address.connect(io, .{ .mode = .stream });
     defer client.close(io);
     try srv.adopt(try listener.accept(io));
+    // ARCHITECTURE.md, 7.2, No delay: replies go out without Nagle's delay.
+    if (builtin.os.tag != .windows) {
+        var on: c_int = 0;
+        var len: std.posix.socklen_t = @sizeOf(c_int);
+        _ = std.posix.system.getsockopt(srv.conns.items[0].stream.socket.handle, std.posix.IPPROTO.TCP, std.posix.TCP.NODELAY, std.mem.asBytes(&on), &len);
+        try testing.expect(on != 0);
+    }
     // Past a limit, a client is refused and its socket left to the host:
     // one from the same address, then one at all.
     srv.host_conn_limit = 1;

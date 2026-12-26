@@ -304,6 +304,7 @@ POSIX lacks share modes, delete-pending, and byte-range locks across a file's op
 * **Deadlines:** by `Server.signin_timeout` a connection needs `mayIdle` (a keyed session, or an anonymous tree on a share other than `IPC$`); with no session, frames must start within `io_timeout`; each must finish by `frameDeadline`.
 * **Write watchdog** ([timed.zig](src/shared/timed.zig)): `std.Io` sends the rest of a write in one blocking call once there's room, so a write over `max_unwatched_write` starts a task that shuts the socket at the deadline.
 * **Small writes:** fit BSD's 2,048-byte send low-water mark (Linux's inferred) once `poll` reports room; a write timeout also ends the connection's read; the console and control socket share this writer.
+* **No delay:** `Server.adopt` sets `TCP_NODELAY`, as Samba does, so a reply written behind an unacknowledged small one doesn't wait out the client's delayed ACK (about 40 ms, [DEVELOPMENT.md](DEVELOPMENT.md) P6); a socket that isn't TCP refuses it, harmlessly.[^samba-nodelay]
 * **Limit:** the watchdog's, in [docs/reference.md](docs/reference.md), Resource limits.
 
 **Signing and sealing:**
@@ -692,3 +693,5 @@ Sections 2 to 11 are built, but for the rest of the browser UI (§8); deferred w
 | Windows by hand | Build 26300 (arm64), port 4450, at `67e0070`, signing then encryption: PowerShell file operations, server-side copy, robocopy, the read-only attribute (overwrite and delete refused), sharing violations, lock conflicts, delete while open, named streams refused, Explorer (listing, Properties, new folder, rename, delete, CHANGE_NOTIFY from another session) under the stricter access checks, a password change dropping the mapped drive's session. At `633ee8f`, Explorer on a mapped drive, AES-GMAC: listing, new folder, rename, a 200 MB server-side copy (identical), Properties, the read-only attribute (the owner's write bit on the host), deleting a read-only file after confirmation, CHANGE_NOTIFY from another logon, a 3,000-file listing. No server errors. Not yet tried: guests, port 445, Office-style locking. |
 | Embedders | zsmbd, and Humboldt in its file system VMs. |
 | Web console | The API with curl and the interop tests; the page in a browser. |
+
+[^samba-nodelay]: Prior art: Samba's `socket options` default to `TCP_NODELAY` ([smb.conf(5)](https://www.samba.org/samba/docs/current/man-html/smb.conf.5.html)); adopted after P6's capture showed 40 ms waits.

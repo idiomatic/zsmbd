@@ -344,8 +344,9 @@ Findings (P1, P3, P5, P7 fixed; P4 gone; "before" measured alternately against t
 
 * **P5 over 2.5GbE, before:** 2026-12-24, bench after 0.4.0, two x86_64 Linux hosts (Fedora, Alpine): `read-seq` 81–94 MiB/s signed, 152 unsigned, against 276 from a ZFS NAS's Samba, unsigned; signing cost about 5.8 ms per MiB (hosts' CMAC rate unmeasured).
 * **P5 over 2.5GbE, after:** 2026-12-25 at `ee778f4`, nostromo (Intel N150, ext4) serving monolith (i9-13900K), iperf3 2.35 Gbit/s both ways: `read-seq` 279.7 MiB/s unsigned, 247.8 signed, 214.4 encrypted; `read-small` 1,084–1,199 files/s.
-* **P6, open, small-file reads sometimes take about 40 ms each:** first seen from Linux, zsmbd on macOS (2026-12-24, bench after 0.4.0): `read-small` 23.2 signed, 20.9 encrypted; read leases seemed to fix it (2,290 and 2,533), cause unexamined.
-* **P6 back:** on 2026-12-25, run to run, `read-small` was 541–1,832 files/s from Linux signed, and 23–29 or about 2,500 from macOS; a delayed-ACK interaction is a suspect (inferred).
+* **P6, fixed, small-file reads sometimes took about 40 ms each:** first seen from Linux, zsmbd on macOS (2026-12-24, bench after 0.4.0): `read-small` 23.2 signed, 20.9 encrypted; on 2026-12-25 it was 541–1,832 files/s from Linux signed, run to run, and 23–29 or about 2,500 from macOS.
+* **P6 cause:** Nagle's algorithm: a reply written while a small one was unacknowledged waited out the client's delayed ACK; a probe opening, reading, and closing 1,000 4 KiB files from Linux saw 14–19 of them take 42–48 ms, and Linux's `tcpnodelay` mount option hid it.
+* **P6 fix:** `TCP_NODELAY` on each connection (ARCHITECTURE.md 7.2, No delay): the probe's slow files 14–19 → 0, mean 1.2 → 0.5 ms; `read-small` from Linux signed 293–1,865 → 2,038–2,457 files/s over eight runs, `create-small` 1,359–2,585 → 2,985–3,494; fresh `rsync -a` of the tree 45 → 9.9 s. Unmeasured from macOS.
 * **P7, fixed, writes waited for the disk after the network:** over 2.5GbE `write-seq` was 142–146 MiB/s in every mode, against 287 MB/s `dd conv=fsync` on the disk; the server's kernel held data dirty (below 10% `dirty_background_ratio`, 3.2 GB of 32) until FLUSH.
 * **P7 fix:** writeback after each WRITE (docs/reference.md Protocol, Writeback): 3 GiB `dd bs=1M conv=fsync` 152 → 269 MB/s; `write-seq` 145.7 → 272.6 MiB/s unsigned, 142.0 → 261.5 signed, 126.4 → 226.9 encrypted, sysctl at default.
 * **Loopback ceiling:** monolith over 127.0.0.1 (2026-12-25 at `ec5ca5e`, ReleaseSafe x86_64, hardware AES, btrfs on NVMe, file in page cache, one run each), `zsmbd bench run`, `actimeo=0`: CPU-bound, shared by server and client.
@@ -357,7 +358,8 @@ Findings (P1, P3, P5, P7 fixed; P4 gone; "before" measured alternately against t
   | Encrypted (AES-128-GCM) | 642.9 | 504.7 | 4,803.6 | 13,658.3 | 45.6 / 53.1 |
 
 * **Ceiling reading:** the 2.5GbE runs were the link's limit; on 10GbE (about 1,100 MiB/s) signing and encryption would hold an i9 to 420–640 MiB/s, an N150 to less (unmeasured).
-* **P8, open, `cp -a` from Linux slowed:** 3.30 s for 5,018 files on 2026-12-07 (0.66 ms a file), 35.7–42.2 s for 9,369 entries on 2026-12-25 (3.8–4.5 ms), while fresh `rsync -a` went from 11.4 to 4.8–5.2 ms a file; one earlier run with `actimeo=0` took 14.2 s; unexamined.
+* **P8, explained, `cp -a` from Linux slowed:** 3.30 s for 5,018 files on 2026-12-07 (0.66 ms a file), 35.7–42.2 s for 9,369 entries on 2026-12-25 (3.8–4.5 ms).
+* **P8 cause:** the Mac's power management (inferred): the same `cp -a` of the tree takes 6.5–38 s run to run, with the server's time per request (about 47,000 turns, nearly all CREATE, WRITE, FLUSH, and CLOSE) swinging about 4×; d8b36fb, the 2026-12-07 build, swings the same (6.8–38.1 s); with one core kept busy (`yes`), it holds at 6.5–9.0 s. A chatty client leaves the cores idle between requests.
 * **Not measured:** Finder listings, a Linux server, and whether macOS's `cp -c` reaches the server as a copy-chunk (its time suggests not).
 
 ### Client quirks
