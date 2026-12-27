@@ -11,6 +11,8 @@ knows is in one text file you can read and edit.
 >
 > This is largely written in a pre-1.0 language: Zig 0.17.
 
+<!-- keep warnings separate -->
+
 > **USE AT YOUR OWN RISK &mdash; DO NOT USE IN PRODUCTION YET**
 >
 > Significant portions of this code have been authored by AI.
