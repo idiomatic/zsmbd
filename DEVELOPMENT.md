@@ -87,10 +87,10 @@ Each names its commit; [ARCHITECTURE.md](ARCHITECTURE.md) sections 2 to 11 are b
 | C interface | [smoke.c](test/c/smoke.c) passes (shared library once by hand); the header compiles as C99 and C++17; x86_64 builds fail it under Rosetta, so CI checks them. |
 | `zsmbt` | 171 tests on macOS, Fedora 45, and Alpine (aarch64, as a user) at `c1ad055`; 180 on macOS at `693a410`, whose `lease` suite also passes against Alpine's Samba (7, and 2 of zsmbd's own choices skipped). |
 | Linux interop | [run.sh](test/interop/run.sh): 47 tests on Fedora 45 and Alpine (aarch64) at `c1ad055` (eight runs in a row at `67de542`), on Alpine at `693a410`. The kernel group's big write is direct I/O: buffered, the loopback client's dirty pages throttled the server's writes past CIFS's 15 s send limit, one run in three. |
-| macOS | `zsmbw client` in a macOS 27.2 VM: 36 passed, signed, then encrypted (AES-128-GCM), at `0293806`; 36 passed, signed (AES-GMAC), then encrypted, at `641347e`; signed at `693a410` with read leases: a file open through one share saw another user's write through a second share of its folder (old contents with a build sending no breaks), the server on macOS, APFS, the setting changed by the CLI while `serve` ran. |
+| macOS | `zsmbw client` in a macOS 27.2 VM: 36 passed, signed, then encrypted (AES-128-GCM), at `0293806`; signed at `693a410` with read leases: a file open through one share saw another user's write through a second share of its folder (old contents with a build sending no breaks), the server on macOS, APFS, the setting changed by the CLI while `serve` ran. |
 | macOS service | The README's LaunchDaemon at `641347e`: as the user on port 445; refused while File Sharing was on (launchd held it); raising the privacy prompt for Documents and Desktop (denied: the share mounts, listing fails). `serve --run-as` as root at `67de542`: the socket NAME's, the CLI reaching it, a hard-linked file served. |
 | macOS by hand | Port 4450, signing, at `67e0070`: `mount_smbfs` and Finder (file operations, `rsync -a`, `ditto`, `cp -c`, exclusive `flock`, delete while open, `._` tags, duplicate, rename, delete, large views and copies, a 0.1 s unmount). At `633ee8f`, AES-GMAC: Connect to Server, new folder, duplicate, rename, a tag, a 200 MB server-side copy (identical), deleting six items, CHANGE_NOTIFY from a root mount (a new file, a renamed folder), a 3,000-file list view, eject. No server errors. `chmod` sends nothing without Unix extensions, so the read-only attribute is Windows's to test. macOS 15: keys and signatures checked from a capture. |
-| Windows 11 | `zsmbw client` in a Windows 11 VM (arm64): 35 passed, signed, then encrypted, at `0293806`; 35 passed, signed (AES-GMAC), then encrypted, at `641347e`; signed at `693a410` with read leases: a handle held through one share reread a write through a second share of its folder. |
+| Windows 11 | `zsmbw client` in a Windows 11 VM (arm64): 35 passed, signed, then encrypted, at `0293806`; signed at `693a410` with read leases: a handle held through one share reread a write through a second share of its folder. |
 | Windows by hand | Build 26300 (arm64), port 4450, at `67e0070`, signing then encryption: PowerShell file operations, server-side copy, robocopy, the read-only attribute (overwrite and delete refused), sharing violations, lock conflicts, delete while open, named streams refused, Explorer (listing, Properties, new folder, rename, delete, CHANGE_NOTIFY from another session) under the stricter access checks, a password change dropping the mapped drive's session. At `633ee8f`, Explorer on a mapped drive, AES-GMAC: listing, new folder, rename, a 200 MB server-side copy (identical), Properties, the read-only attribute (the owner's write bit on the host), deleting a read-only file after confirmation, CHANGE_NOTIFY from another logon, a 3,000-file listing. No server errors. Not yet tried: guests, port 445, Office-style locking. |
 | Embedders | zsmbd, and Humboldt in its file system VMs. |
 | Web console | The API with curl and the interop tests; the page in a browser. |
@@ -108,7 +108,7 @@ Each covers only what changed since its commit; findings go under [Findings](#fi
 | Security review | Untrusted SMB clients (before and after signing in), share confinement and symlink races, authentication and crypto, resource limits, the web console, the control socket, secrets at rest, and the CI and release supply chain | 2026-12-25 | `15af5df` |
 | Code review | libsmbd and zsmbd: correctness, clarity, and conformance to [docs/reference.md](docs/reference.md) and the [specifications](docs/specifications/README.md) | 2026-12-25 | `ccfc578` |
 | Documentation audit | Every document against current behavior and [docs/reference.md](docs/reference.md) | 2026-12-25 | `0ee4ec4` |
-| Interoperability | Current macOS (`mount_smbfs`) and Windows (mapped drives) clients in VMs, running `zsmbw client` ([test/clients](test/clients/README.md)), and Finder and Explorer by hand, with captures; [test/interop](test/interop/README.md) covers Linux in CI; `zsmbt` under `--profile samba` and `--profile windows` against those servers | 2026-12-21 (`zsmbw client` signed and encrypted: macOS 27.2, 36 passed, 5 skipped each; Windows 11, 35 passed, 4 skipped each; in macOS 27.2, `serve --run-as` as root and port 445 by address; the README's LaunchDaemon last at `641347e`, Finder and Explorer by hand at `633ee8f`) | `e27459f` |
+| Interoperability | Current macOS (`mount_smbfs`) and Windows (mapped drives) clients in VMs, running `zsmbw client` ([test/clients](test/clients/README.md)), and Finder and Explorer by hand, with captures; [test/interop](test/interop/README.md) covers Linux in CI; `zsmbt` under `--profile samba` and `--profile windows` against those servers | 2026-12-25 (`zsmbw client` signed and encrypted: macOS 27.2, 36 passed, 5 skipped each; Windows 11, 35 passed, 4 skipped each; `serve --run-as` and port 445 in macOS 27.2 at `e27459f`; the README's LaunchDaemon at `641347e`, Finder and Explorer by hand at `633ee8f`) | `0293806` |
 | Performance baseline | Sequential read and write throughput (signed and encrypted), metadata-heavy work (Finder listings, `git status`, `rsync`), server-side copies, and latency by connection count, from Linux and macOS clients; profile the hot paths; record the numbers here ([Performance baseline](#performance-baseline)) | 2026-12-25 (Linux and macOS clients, on the M2; no Finder) | `d4962d7` |
 | Crash consistency | Kill `serve` at many points (mid-write, mid-rename, during a config-file rewrite, with delete-on-close pending); check the store, the text files, and the shares afterward, and that clients reconnect | Never | |
 | Fuzzing campaign | Long ReleaseSafe `--fuzz` runs of every target ([Fuzzing](#fuzzing)), on macOS and Linux, beyond CI's weekly 5 hours; triage and fix what's found | Never | |
@@ -128,7 +128,7 @@ Each covers only what changed since its commit; findings go under [Findings](#fi
 
 ### Review findings
 
-* **Security review of `15af5df`:** 2026-12-25, covering `709bcb4..15af5df` (read leases, writeback, bench, the one-file store, the CLI's input); R51 to R60 all fixed.
+* **Security review of `15af5df`:** 2026-12-25, covering `709bcb4..15af5df`; R51 to R60 fixed.
 * **Checked and fine:** lease contexts and isolation; `Breaks`' references and cap; lock order; `beginChange` pairing; `sendBreak` (MS-SMB2 3.3.4.7); handshake's early refusal; `relay`; `/proc` parsing; `readPassword`; the store's `Health`; the control socket's C1 refusal.
 * **Not covered:** anything run (tests, fuzzing, clients' handling of an early break), Android's `sync_file_range`, and code before `709bcb4`.
 * **Code review of `ccfc578`:** 2026-12-25, covering `709bcb4..ccfc578`; fixed findings are in the commits and [CHANGELOG.md](CHANGELOG.md).
@@ -281,7 +281,7 @@ Decides whether named streams (in `user.*` xattrs) and `AAPL` (as Samba's `vfs_f
 
 ### Performance baseline
 
-Measured 2026-12-25 at `d4962d7`: ReleaseSafe `zsmbd` (native CPU) on an Apple M2 MacBook Air (Mac14,15: 8 cores, 24 GB, fanless, on AC power), macOS 27.3.1, share on APFS in a `.noindex` folder; clients on the same Mac, so no physical network.
+Measured 2026-12-25 at `d4962d7`: ReleaseSafe `zsmbd` (native CPU) on an Apple M2 MacBook Air (Mac14,15: 8 cores, 24 GB, fanless, on AC power), macOS 27.3.1, share on APFS in a `.noindex` folder; clients on the same Mac, so no physical network. The tables predate P6's fix, which changed Linux's `read-small`, `create-small`, and fresh `rsync -a` (below).
 
 * **Linux client:** kernel 6.18 CIFS in an Alpine 3.24.4 container (Apple's `container` 1.8.0, 4 CPUs, 1 GB); `bench run` mounted with `actimeo=0`, the tree workloads with the default mount (`actimeo=1`, as the 2026-12-07 baseline).
 * **macOS client:** macOS 27.2 `mount_smbfs` in a 4 GB VM; signing AES-GMAC, encryption AES-128-GCM.
@@ -335,32 +335,17 @@ macOS client (its `stat` lines measure the client's attribute cache):
 | `rsync -a` of the tree, fresh / unchanged (s) | 4.88 / 0.49 | 3.06 / 0.45 |
 | `find` of the tree (s) | 0.10 | 0.20 |
 
-Findings (P1, P3, P5, P7 fixed; P4 gone; "before" measured alternately against the prior build):
+Findings (P1, P3, P5, P6, P7 fixed; P8 explained; "before" measured alternately against the prior build):
 
 * **P1, fixed, share-root walk:** a descriptor per share root (docs/reference.md Confinement); Linux signed: one connection's `stat` 255 → 207 µs; 8 connections 13,076 → 17,961/s; 1,000 creates 1.23–3.72 → 0.48–0.67 s; cold `ls -l` 1.11–1.32 → 0.61–0.66 s.
 * **P2, open, macOS creates take about 50 ms from any server:** 50–70 ms a file through `mount_smbfs` (`rsync` about 6, Linux 0.5); requests finish in 3 ms, then the client idles (`87b15c7`); macOS's own server: 45.8 ms against zsmbd's 51.6. Nothing to fix.
 * **P3, fixed, signing slower than encryption:** AES-GMAC signing (docs/reference.md Signing), chosen by macOS 27.2 and Windows 11; macOS signed 1 GiB write 159, 156 → 233, 268 MiB/s; read 165, 161 → 277, 314. Linux sends no SIGNING context, so stays on AES-CMAC.
-* **P4, gone, encrypted small requests cost more:** from Linux, 1,000 creates took 1.7–2.3 s encrypted against 0.5 s signed (2026-12-07); on 2026-12-25 `create-small` ran 2,131–2,382 files/s encrypted and 2,099–3,388 signed; what changed it is unexamined.
 * **P5, fixed, Linux read one request at a time without leases:** `cache=strict` bypasses the page cache without a lease; read leases (docs/reference.md Protocol, Leases): host server, three runs, 99 → 426–441 MiB/s signed, 101 → 260–273 encrypted.
-* **P5 before:** 2026-12-24 at `3d1087a`, server and client in Alpine containers on the M2 (4 CPUs, 1 GB each), 1 GiB `dd bs=1M`, signed; credits (1,100–3,000 held) weren't the limit; `perf`: 63% AES-CMAC (850–960 MiB/s alone), 9% SafeAllocator fill, mostly idle.
-
-  | Server | MiB/s |
-  |---|---|
-  | Samba 4, leases on | 261–274 |
-  | Samba 4, `smb2 leases = no`, `oplocks = no` | 98 |
-  | zsmbd | 99–119 |
-  | zsmbd, `cache=loose` mount | 367 |
-  | zsmbd, no write watchdog (`max_unwatched_write` 1 GiB) | 100–117 |
-  | zsmbd, ReleaseFast (no SafeAllocator fill) | 105–116 |
-  | zsmbd, both | 105–111 |
-
-* **P5 over 2.5GbE, before:** 2026-12-24, bench after 0.4.0, two x86_64 Linux hosts (Fedora, Alpine): `read-seq` 81–94 MiB/s signed, 152 unsigned, against 276 from a ZFS NAS's Samba, unsigned; signing cost about 5.8 ms per MiB (hosts' CMAC rate unmeasured).
-* **P5 over 2.5GbE, after:** 2026-12-25 at `ee778f4`, nostromo (Intel N150, ext4) serving monolith (i9-13900K), iperf3 2.35 Gbit/s both ways: `read-seq` 279.7 MiB/s unsigned, 247.8 signed, 214.4 encrypted; `read-small` 1,084–1,199 files/s.
-* **P6, fixed, small-file reads sometimes took about 40 ms each:** first seen from Linux, zsmbd on macOS (2026-12-24, bench after 0.4.0): `read-small` 23.2 signed, 20.9 encrypted; on 2026-12-25 it was 541–1,832 files/s from Linux signed, run to run, and 23–29 or about 2,500 from macOS.
-* **P6 cause:** Nagle's algorithm: a reply written while a small one was unacknowledged waited out the client's delayed ACK; a probe opening, reading, and closing 1,000 4 KiB files from Linux saw 14–19 of them take 42–48 ms, and Linux's `tcpnodelay` mount option hid it.
+* **P5 before:** 2026-12-24, Alpine containers on the M2, 1 GiB `dd bs=1M` signed: zsmbd 99–119 MiB/s, Samba 98 without leases and 261–274 with; `cache=loose` 367; neither the write watchdog nor SafeAllocator's fill mattered; credits weren't the limit.
+* **P5 over 2.5GbE:** nostromo (Intel N150, ext4) serving monolith (i9-13900K), iperf3 2.35 Gbit/s: `read-seq` signed 81–94 → 247.8 MiB/s, unsigned 152 → 279.7, encrypted 214.4 (2026-12-25 at `ee778f4`), against 276 from a ZFS NAS's Samba.
+* **P6, fixed, small-file reads sometimes took about 40 ms each:** Nagle's algorithm held a reply behind an unacknowledged small one until the client's delayed ACK; 14–19 of 1,000 open-read-close probes took 42–48 ms (Linux's `tcpnodelay` mount option hid it).
 * **P6 fix:** `TCP_NODELAY` on each connection (ARCHITECTURE.md 7.2, No delay): the probe's slow files 14–19 → 0, mean 1.2 → 0.5 ms; `read-small` from Linux signed 293–1,865 → 2,038–2,457 files/s over eight runs, `create-small` 1,359–2,585 → 2,985–3,494; fresh `rsync -a` of the tree 45 → 9.9 s; from macOS signed, at `0293806`, `read-small` 2,651–2,694 over three runs (`create-small` 17.3–17.7, macOS's own delay).
-* **P7, fixed, writes waited for the disk after the network:** over 2.5GbE `write-seq` was 142–146 MiB/s in every mode, against 287 MB/s `dd conv=fsync` on the disk; the server's kernel held data dirty (below 10% `dirty_background_ratio`, 3.2 GB of 32) until FLUSH.
-* **P7 fix:** writeback after each WRITE (docs/reference.md Protocol, Writeback): 3 GiB `dd bs=1M conv=fsync` 152 → 269 MB/s; `write-seq` 145.7 → 272.6 MiB/s unsigned, 142.0 → 261.5 signed, 126.4 → 226.9 encrypted, sysctl at default.
+* **P7, fixed, writes waited for the disk after the network:** the server's kernel held data dirty until FLUSH; writeback after each WRITE (docs/reference.md Protocol, Writeback): 3 GiB `dd bs=1M conv=fsync` 152 → 269 MB/s; `write-seq` 145.7 → 272.6 MiB/s unsigned, 142.0 → 261.5 signed, 126.4 → 226.9 encrypted, sysctl at default.
 * **Loopback ceiling:** monolith over 127.0.0.1 (2026-12-25 at `ec5ca5e`, ReleaseSafe x86_64, hardware AES, btrfs on NVMe, file in page cache, one run each), `zsmbd bench run`, `actimeo=0`: CPU-bound, shared by server and client.
 
   | Session | write-seq (MiB/s) | read-seq (MiB/s) | create-small (files/s) | stat-small (files/s) | stat p50 / p99 (µs) |
@@ -370,8 +355,7 @@ Findings (P1, P3, P5, P7 fixed; P4 gone; "before" measured alternately against t
   | Encrypted (AES-128-GCM) | 642.9 | 504.7 | 4,803.6 | 13,658.3 | 45.6 / 53.1 |
 
 * **Ceiling reading:** the 2.5GbE runs were the link's limit; on 10GbE (about 1,100 MiB/s) signing and encryption would hold an i9 to 420–640 MiB/s, an N150 to less (unmeasured).
-* **P8, explained, `cp -a` from Linux slowed:** 3.30 s for 5,018 files on 2026-12-07 (0.66 ms a file), 35.7–42.2 s for 9,369 entries on 2026-12-25 (3.8–4.5 ms).
-* **P8 cause:** the Mac's power management (inferred): the same `cp -a` of the tree takes 6.5–38 s run to run, with the server's time per request (about 47,000 turns, nearly all CREATE, WRITE, FLUSH, and CLOSE) swinging about 4×; d8b36fb, the 2026-12-07 build, swings the same (6.8–38.1 s); with one core kept busy (`yes`), it holds at 6.5–9.0 s. A chatty client leaves the cores idle between requests.
+* **P8, explained, `cp -a` from Linux slowed:** 0.66 ms a file on 2026-12-07, 3.8–4.5 on 2026-12-25; the Mac's power management (inferred): the same `cp -a` of the tree takes 6.5–38 s run to run, with the server's time per request (about 47,000 turns, nearly all CREATE, WRITE, FLUSH, and CLOSE) swinging about 4×; d8b36fb, the 2026-12-07 build, swings the same (6.8–38.1 s); with one core kept busy (`yes`), it holds at 6.5–9.0 s. A chatty client leaves the cores idle between requests.
 * **Not measured:** Finder listings, a Linux server, and whether macOS's `cp -c` reaches the server as a copy-chunk (its time suggests not).
 
 ### Client quirks
