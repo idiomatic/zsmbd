@@ -7,12 +7,14 @@ PCs, and Linux machines over SMB 3.1.1, signed by default and encrypted
 on request. It's one program with no dependencies, and everything it
 knows is in one text file you can read and edit.
 
+> [!WARNING]
 > **USE AT YOUR OWN RISK &mdash; DO NOT USE IN PRODUCTION YET**
 >
 > This is largely written in a pre-1.0 language: Zig 0.17.
 
 <!-- keep warnings separate -->
 
+> [!WARNING]
 > **USE AT YOUR OWN RISK &mdash; DO NOT USE IN PRODUCTION YET**
 >
 > Significant portions of this code have been authored by AI.
