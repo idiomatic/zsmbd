@@ -269,17 +269,15 @@ or start it as root with `--run-as NAME`.
 zsmbd on an Intel N100 or N150 (4 threads) serving a Linux client over
 a direct 10GbE link (`zsmbd bench run`, 2026-12-29):
 
-| Work | Signed | Encrypted |
-|---|---|---|
-| Write a 1 GiB file (MiB/s) | 195–399 | 85–235 |
-| Read a 1 GiB file (MiB/s) | 333–369 | 202–223 |
-| Create small files (per s) | 685–1,061 | 658–790 |
+| Work | ZFS, signed | ZFS, encrypted | tmpfs, signed | tmpfs, encrypted |
+|---|---|---|---|---|
+| Write a 1 GiB file (MiB/s) | 195–208 | 85–145 | 374–399 | 219–235 |
+| Read a 1 GiB file (MiB/s) | 333–343 | 202–212 | 356–369 | 218–223 |
+| Create small files (per s) | 685–712 | 658–732 | 754–1,050 | 677–781 |
 
 - **One core per connection:** each mount's requests are served by one
   task, so on these small CPUs the server's core, not the link, sets the
   speed.
-- **Writes:** the low ends are a ZFS pool on hard disks; tmpfs and NVMe
-  took 324–399 MiB/s signed, 219–235 encrypted.
 - **Small files from a Mac:** macOS takes about 50 ms to create each
   file, whatever the server (Apple's own included).
 
