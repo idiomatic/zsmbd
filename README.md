@@ -267,8 +267,7 @@ or start it as root with `--run-as NAME`.
 ### What to expect
 
 zsmbd on an Apple M2 Mac, its clients in a VM and a container on the
-same Mac (`zsmbd bench run`, 2026-12-25); over gigabit Ethernet, the
-link's 110 MB/s or so is the ceiling:
+same Mac (`zsmbd bench run`, 2026-12-25):
 
 | Work | macOS client, signed | macOS client, encrypted | Linux client, signed | Linux client, encrypted |
 |---|---|---|---|---|
