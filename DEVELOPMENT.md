@@ -95,7 +95,7 @@ Each covers only what changed since its commit; findings go under [Findings](#fi
 | Code review | libsmbd and zsmbd: correctness, clarity, and conformance to [docs/reference.md](docs/reference.md) and the [specifications](docs/specifications/README.md) | 2026-12-25 | `ccfc578` |
 | Documentation audit | Every document against current behavior and [docs/reference.md](docs/reference.md) | 2026-12-25 | `0ee4ec4` |
 | Interoperability | Current macOS (`mount_smbfs`) and Windows (mapped drives) clients in VMs, running `zsmbw client` ([test/clients](test/clients/README.md)), and Finder and Explorer by hand, with captures; [test/interop](test/interop/README.md) covers Linux in CI; `zsmbt` under `--profile samba` and `--profile windows` against those servers | 2026-12-25 (`zsmbw client`, macOS and Windows, signed and encrypted) | `0293806` |
-| Performance baseline | Sequential read and write throughput (signed and encrypted), metadata-heavy work (Finder listings, `git status`, `rsync`), server-side copies, and latency by connection count, from Linux and macOS clients; profile the hot paths; record the numbers here ([Performance baseline](#performance-baseline)) | 2026-12-25 (Linux and macOS clients, on the M2; no Finder) | `d4962d7` |
+| Performance baseline | Sequential read and write throughput (signed and encrypted), metadata-heavy work (Finder listings, `git status`, `rsync`), server-side copies, and latency by connection count, from Linux and macOS clients; profile the hot paths; record the numbers here ([Performance baseline](#performance-baseline)) | 2026-12-29 (Linux client, between two Intel N100 and N150 hosts over 10GbE; no Finder) | `aedc24b` |
 | Crash consistency | Kill `serve` at many points (mid-write, mid-rename, during a config-file rewrite, with delete-on-close pending); check the store, the text files, and the shares afterward, and that clients reconnect | Never | |
 | Fuzzing campaign | Long ReleaseSafe `--fuzz` runs of every target ([Fuzzing](#fuzzing)), on macOS and Linux, beyond CI's weekly 5 hours; triage and fix what's found | Never | |
 | Spec traceability | Each [docs/reference.md](docs/reference.md) line to the code that implements it and a test that checks it; behavior with no line | Never | |
@@ -149,75 +149,51 @@ Each covers only what changed since its commit; findings go under [Findings](#fi
 
 ### Performance baseline
 
-Measured 2026-12-25 at `d4962d7`: ReleaseSafe `zsmbd` (native CPU) on an Apple M2 MacBook Air (Mac14,15: 8 cores, 24 GB, fanless, on AC power), macOS 27.3.1, share on APFS in a `.noindex` folder; clients on the same Mac, so no physical network. Rows marked † are from after `3ccb1f3` (`TCP_NODELAY`), signed only; † encrypted is unmeasured since.
+Measured 2026-12-29 at `aedc24b`: ReleaseSafe `zsmbd` (`x86_64-linux-musl`, `-Dcpu=x86_64_v3+aes+pclmul`, as in the release archives) on one host, the kernel's CIFS client on the other, over a direct 10GbE link (`atlantic` driver; iperf3 9.41 Gbit/s both ways, ping 0.58 ms, no link errors).
 
-* **Linux client:** kernel 6.18 CIFS in an Alpine 3.24.4 container (Apple's `container` 1.8.0, 4 CPUs, 1 GB); `bench run` mounted with `actimeo=0`, the tree workloads with the default mount (`actimeo=1`).
-* **macOS client:** macOS 27.2 `mount_smbfs` in a 4 GB VM; signing AES-GMAC, encryption AES-128-GCM.
-* **Trees:** Linux, Zig 0.17.1's `lib/` without `libc/include`, as a git repository (9,369 entries, 115 MB); macOS, its `std/` (641 entries, 18 MB), since macOS creates take about 40 ms each (P2).
-* **Runs:** `zsmbd bench run` three times, remounted between (ranges below); the rest once each.
-
-Linux client:
+* **Hosts:** nostromo (Intel N150) and sulaco (Intel N100), each with 4 threads and 32 GB, on Alpine Linux with kernel 7.3.11; sulaco also ran idle Samba and Emby containers.
+* **Shares:** each host served two to the other: nostromo ext4 on NVMe (1 GiB `dd conv=fsync`: 319 MB/s) and tmpfs; sulaco ZFS on hard disks (compression on) and tmpfs.
+* **Mounts:** `vers=3.1.1`, signed by default, or encrypted with `seal` (AES-128-GCM); `bench run` with `actimeo=0`, the tree workloads with the default mount.
+* **Tree:** Zig 0.17.1's `lib/` without `libc/include`, as a git repository (9,369 entries, 115 MB).
+* **Runs:** `zsmbd bench run` three times per share and session, remounted between; the rest once each. Where the shares differ by less than 20%, or by no more than one share's runs do, one range covers all four.
 
 | Work | Signed | Encrypted |
 |---|---|---|
-| `write-seq` (MiB/s) | 433–460 | 264–269 |
-| `read-seq` (MiB/s) | 396–446 | 264–272 |
-| `create-small` (files/s) † | 2,985–3,494 | |
-| `stat-small` (files/s) | 4,501–4,978 | 4,447–4,534 |
-| `list-small` (entries/s) | 278,316–342,495 | 271,828–292,451 |
-| `read-small` (files/s) † | 2,038–2,457 | |
-| `delete-small` (files/s) | 3,469–3,520 | 3,368–3,387 |
-| `stat-latency` p50 / p99 (µs) | 183–211 / 248–274 | 211–217 / 249–253 |
-| Server-side copy, 1 GiB, `cp` (s) | 0.33 | 0.33 |
-| Copy, 1 GiB, through the client (s) | 0.68 | 0.69 |
-| `cp -a` of the tree (s) † | 6.5–38 (P8) | |
-| `rsync -a` of the tree, fresh (s) † | 9.9 | |
-| `rsync -a` of the tree, unchanged (s) | 3.22 | 3.35 |
-| `git status` in the tree, cold / warm (s) | 0.99 / 0.31 | 0.98 / 0.32 |
-| `find` of the tree (s) | 0.27 | 0.27 |
+| `write-seq` (MiB/s), tmpfs | 374–399 | 219–235 |
+| `write-seq` (MiB/s), ext4 on NVMe | 324–332 | 224–233 |
+| `write-seq` (MiB/s), ZFS on hard disks | 195–208 | 85–145 |
+| `read-seq` (MiB/s) | 333–369 | 202–223 |
+| `create-small` (files/s) | 685–1,061 | 658–790 |
+| `stat-small` (files/s) | 1,284–1,644 | 1,071–1,562 |
+| `list-small` (entries/s) | 97,630–117,506 | 82,160–111,802 |
+| `read-small` (files/s) | 668–779 | 703–862 |
+| `delete-small` (files/s) | 1,394–1,974 | 1,392–2,466 |
+| `stat-latency` p50 / p99 (µs) | 489–756 / 726–1,177 | 604–911 / 771–1,819 |
+| Copy, 1 GiB, `cp` or through the client (s) | 5.20–5.65 | 8.87–9.86 |
+| `cp -a` of the tree, tmpfs (s) | 13.9–15.2 | 14.2–16.1 |
+| `cp -a` of the tree, ext4 or ZFS (s) | 70.2–123.8 | 72.2–74.2 |
+| `rsync -a` of the tree, fresh / unchanged (s) | 29.6–32.9 / 10.4–14.0 | 31.5–33.9 / 10.5–12.6 |
+| `git status` in the tree, cold (s) | 1.20–1.57 | 1.19–1.62 |
+| `git status` in the tree, warm, tmpfs / ext4 or ZFS (s) | 1.00 / 8.58–9.28 | 0.88–0.99 / 8.47–8.54 |
+| `find` of the tree (s) | 0.82–1.09 | 0.90–1.16 |
 
-Linux client, `stat` without an attribute cache for 10 s, one process and connection each (`nosharesock`):
+`stat` without an attribute cache for 10 s, one process and connection each (`nosharesock`):
 
 | Connections | Signed (per s) | Signed mean (µs) | Encrypted (per s) | Encrypted mean (µs) |
 |---|---|---|---|---|
-| 1 | 3,277 | 305 | 3,175 | 314 |
-| 8 | 13,383 | 597 | 13,266 | 603 |
-| 32 | 18,767 | 1,705 | 18,942 | 1,689 |
-| 64 | 19,042 | 3,363 | 19,693 | 3,251 |
-
-macOS client (its `stat` lines measure the client's attribute cache):
-
-| Work | Signed | Encrypted |
-|---|---|---|
-| `write-seq` (MiB/s) | 196–350 | 249–315 |
-| `read-seq` (MiB/s) | 287–363 | 317–349 |
-| `create-small` (files/s) | 22.8–26.2 | 18.4–22.2 |
-| `stat-small` (files/s) | 1,023–1,374 | 1,332–1,358 |
-| `list-small` (entries/s) | 197,837–276,651 | 251,604–284,004 |
-| `read-small` (files/s) † | 2,651–2,694 | |
-| `delete-small` (files/s) | 259–275 | 333–429 |
-| Copy, 1 GiB, `cp -c` (s) | 3.10 | 3.44 |
-| Copy, 1 GiB, through the client (s) | 8.55 | 6.43 |
-| `cp -R` of the tree (s) | 39.77 | 42.01 |
-| `ditto` of the tree (s) | 62.11 | 73.48 |
-| `rsync -a` of the tree, fresh / unchanged (s) | 4.88 / 0.49 | 3.06 / 0.45 |
-| `find` of the tree (s) | 0.10 | 0.20 |
+| 1 | 886–985 | 1,015–1,129 | 908–968 | 1,032–1,100 |
+| 8 | 17,771–21,370 | 374–450 | 17,774–18,992 | 421–450 |
+| 32 | 14,956–17,312 | 1,854–2,174 | 12,792–13,837 | 2,323–2,537 |
+| 64 | 11,821–12,245 | 5,237–5,433 | 6,854–8,119 | 7,936–9,371 |
 
 Findings:
 
-* **P2, open, macOS creates take about 50 ms from any server:** 50–70 ms a file through `mount_smbfs` (`rsync` about 6, Linux 0.5); requests finish in 3 ms, then the client idles (`87b15c7`); macOS's own server: 45.8 ms against zsmbd's 51.6. Nothing to fix.
-* **Over 2.5GbE:** nostromo (Intel N150, ext4) serving monolith (i9-13900K), iperf3 2.35 Gbit/s: `read-seq` 279.7 MiB/s unsigned, 247.8 signed, 214.4 encrypted (2026-12-25 at `ee778f4`), against 276 from a ZFS NAS's Samba.
-* **Loopback ceiling:** monolith over 127.0.0.1 (2026-12-25 at `ec5ca5e`, ReleaseSafe x86_64, hardware AES, btrfs on NVMe, file in page cache, one run each), `zsmbd bench run`, `actimeo=0`: CPU-bound, shared by server and client.
-
-  | Session | write-seq (MiB/s) | read-seq (MiB/s) | create-small (files/s) | stat-small (files/s) | stat p50 / p99 (µs) |
-  |---|---|---|---|---|---|
-  | Unsigned | 1,559.7 | 989.4 | 5,000.1 | 15,572.9 | 38.3 / 44.6 |
-  | Signed (AES-CMAC, inferred) | 495.3 | 421.0 | 4,800.4 | 7,030.6 | 44.2 / 52.8 |
-  | Encrypted (AES-128-GCM) | 642.9 | 504.7 | 4,803.6 | 13,658.3 | 45.6 / 53.1 |
-
-* **Ceiling reading:** the 2.5GbE runs were the link's limit; on 10GbE (about 1,100 MiB/s) signing and encryption would hold an i9 to 420–640 MiB/s, an N150 to less (unmeasured).
-* **P8, `cp -a` times vary with the Mac's power management (inferred):** the tree takes 6.5–38 s from Linux run to run, the server's time per request swinging about 4×, and 6.5–9.0 s with one core kept busy; a chatty client leaves the cores idle between requests.
-* **Not measured:** Finder listings, a Linux server, and whether macOS's `cp -c` reaches the server as a copy-chunk (its time suggests not).
+* **Ceiling:** a mount is one connection, served by one task ([ARCHITECTURE.md](ARCHITECTURE.md) section 9), so by about one core: reading 1 GiB at 386 MB/s signed and 231 encrypted, the server's `zsmbd` used 21–23% of its 4 threads and the client's CPU was 35% busy, leaving most of the link idle.
+* **Round trips:** one connection's `stat` takes about 1 ms, 0.58 of it the link's round trip; 8 connections reach about 18,000 a second, and more contend for the 4 threads.
+* **ZFS writes:** compressed by the pool, since `write-seq` repeats one block (R48); encrypted, they fell from 145 to 85 MiB/s over three runs.
+* **P9, open, `cp` doesn't copy on the server:** a 1 GiB `cp` within the share takes as long as reading and writing it through the client; whether coreutils, the kernel's client, or zsmbd declines the server-side copy (`FSCTL_SRV_COPYCHUNK_WRITE`) is unknown.
+* **P10, open, tree work is slower on disk shares:** `cp -a` of the tree takes 70–124 s on ext4 or ZFS against 14–16 on tmpfs, and a warm `git status` 8.5–9.3 s against 0.9–1.0, though `create-small` doesn't differ; the cause is unknown.
+* **Not measured:** macOS and Windows clients over the network, unsigned sessions, several mounts' combined throughput, and Finder listings.
 
 ### Client quirks
 
@@ -232,6 +208,7 @@ Seen on macOS 27.2 with `mount_smbfs`, each refused by the client with nothing o
 * **NFC names:** after a listing, `rm` of a name typed precomposed (`café`) fails with "No such file or directory"; without a listing, or in Finder, it works. zsmbd stores and lists the name as sent, NFC.
 * **`fcntl` locks:** fail with `ENOTSUP`; `flock` sends LOCK and works.
 * **`flock`:** one LOCK (exclusive, fail-immediately, whole file) for the first lock; a second descriptor of the same process is granted locally, another process refused locally (`EWOULDBLOCK`); [zsmbw](test/clients/README.md)'s `flock` step asks a second process.
+* **Creates:** about 50 ms a file through `mount_smbfs` from any server: requests finish in 3 ms, then the client idles (`87b15c7`); macOS's own server took 45.8 ms against zsmbd's 51.6. Nothing to fix.
 * **Eject:** one Finder eject took 11 s; with the same windows open, two more took 0.2 s.
 
 ### Linux client gaps

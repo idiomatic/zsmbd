@@ -2,6 +2,11 @@
 
 All notable changes to zsmbd are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/); the version lives in [build.zig.zon](build.zig.zon), and each release is tagged `vX.Y.Z`.
 
+## Unreleased
+
+### Changed
+- The README's performance figures are from two Intel N100 and N150 hosts over 10GbE.
+
 ## 0.5.0 (2026-12-25)
 
 ### Added
@@ -11,7 +16,7 @@ All notable changes to zsmbd are documented here. The format follows [Keep a Cha
 
 ### Changed
 - Clients that ask get read-caching leases, broken when another connection changes the file, so Linux clients cache and read ahead (buffered 1 MiB reads: about 100 MiB/s to 427 signed, 263 encrypted, in a local test).
-- On Linux, each write starts writeback at once (1 MiB writes from Linux over 2.5GbE: about 150 MB/s to 270).
+- On Linux, each write starts writeback at once (1 MiB writes from Linux: about 150 MB/s to 270).
 - **Breaking:** one config file, mode 0600, holds settings, users, and shares, a record per line (`set KEY VALUE`, `user NAME [NT_HASH]`, `share NAME PATH [OPTION...]`), replacing the INI file and users file; `--users` is gone, `serve --config -` reads stdin, and `zsmbd hash LOGIN` prints a `user` line. See [Converting from 0.4](#converting-from-04).
 - **Breaking:** `serve --user NAME` is now `serve --run-as NAME`.
 - **Breaking:** commands read as config-file lines, `zsmbd KIND NAME [FIELD...]` (`zsmbd share docs /srv/docs ro`, `zsmbd user hal passwd`, `zsmbd share docs del`), `zsmbd set` replaces `get`, listings print config-file lines, and share options are `ro`/`rw`, `guest`/`noguest`, and `comment=TEXT` everywhere. See [Converting from 0.4](#converting-from-04).

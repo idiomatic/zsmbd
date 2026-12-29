@@ -266,20 +266,22 @@ or start it as root with `--run-as NAME`.
 
 ### What to expect
 
-zsmbd on an Apple M2 Mac, its clients in a VM and a container on the
-same Mac (`zsmbd bench run`, 2026-12-25):
+zsmbd on an Intel N100 or N150 (4 threads) serving a Linux client over
+a direct 10GbE link (`zsmbd bench run`, 2026-12-29):
 
-| Work | macOS client, signed | macOS client, encrypted | Linux client, signed | Linux client, encrypted |
-|---|---|---|---|---|
-| Write a 1 GiB file (MiB/s) | 196–350 | 249–315 | 433–460 | 264–269 |
-| Read a 1 GiB file (MiB/s) | 287–363 | 317–349 | 396–446 | 264–272 |
-| Create small files (per s) | 23–26 | 18–22 | 2,099–3,388 | 2,131–2,382 |
+| Work | Signed | Encrypted |
+|---|---|---|
+| Write a 1 GiB file (MiB/s) | 195–399 | 85–235 |
+| Read a 1 GiB file (MiB/s) | 333–369 | 202–223 |
+| Create small files (per s) | 685–1,061 | 658–790 |
 
-- **Small files from a Mac:** macOS takes about 40 ms to create each
+- **One core per connection:** each mount's requests are served by one
+  task, so on these small CPUs the server's core, not the link, sets the
+  speed.
+- **Writes:** the low ends are a ZFS pool on hard disks; tmpfs and NVMe
+  took 324–399 MiB/s signed, 219–235 encrypted.
+- **Small files from a Mac:** macOS takes about 50 ms to create each
   file, whatever the server (Apple's own included).
-- **Over 2.5GbE:** an Intel N150 server and a Linux client wrote 1 GiB
-  at 262 MiB/s signed and 227 encrypted, and read at 248 and 214, near
-  the link's 280.
 
 How they were measured:
 [DEVELOPMENT.md](DEVELOPMENT.md#performance-baseline).

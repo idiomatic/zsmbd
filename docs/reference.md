@@ -221,7 +221,7 @@ Examples, in part:
   * `list-small` (entries/s): listing their directory.
   * `stat-latency-p50`, `stat-latency-p99` (us): the stats' median and 99th percentile.
 * **Repeating:** `seed` again (or remount) before each repeat, else the client's cache answers `read-seq`.[^agent]
-* **Prior art:** the measurements follow the [2026-12-07 baseline's](../DEVELOPMENT.md#performance-baseline); reads aren't direct I/O, which allowed one request in flight and so measured round trips there.[^agent]
+* **Prior art:** the measurements follow the [performance baseline's](../DEVELOPMENT.md#performance-baseline); reads aren't direct I/O, which allowed one request in flight and so measured round trips there.[^agent]
 * **Limit:** only Linux says what the client negotiated, and not its signing algorithm; on macOS and Windows ask the OS (`smbutil statshares -a`, `Get-SmbConnection`), as zsmbd runs no other program.[^agent]
 * **Limit:** `client-session` finds the mount's session by `\\HOST\SHARE`, without the port, as `DebugData` does, so two mounts of one share through different ports both report the first's.[^agent]
 * **Limit:** `server-` lines describe the host as `seed` found it, whatever then serves the share; on Windows, zsmbw's `client-` lines give only build, OS, and threads.[^agent]
