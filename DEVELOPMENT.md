@@ -152,7 +152,7 @@ Each covers only what changed since its commit; findings go under [Findings](#fi
 Measured 2026-12-29 at `aedc24b`: ReleaseSafe `zsmbd` (`x86_64-linux-musl`, `-Dcpu=x86_64_v3+aes+pclmul`, as in the release archives) on one host, the kernel's CIFS client on the other, over a direct 10GbE link (`atlantic` driver; iperf3 9.41 Gbit/s both ways, ping 0.58 ms, no link errors).
 
 * **Hosts:** nostromo (Intel N150) and sulaco (Intel N100), each with 4 threads and 32 GB, on Alpine Linux with kernel 7.3.11; sulaco also ran idle Samba and Emby containers.
-* **Shares:** each host served two to the other: nostromo ext4 on NVMe (1 GiB `dd conv=fsync`: 319 MB/s) and tmpfs; sulaco ZFS on hard disks (compression on) and tmpfs.
+* **Shares:** each host served two to the other: nostromo ext4 on NVMe (1 GiB `dd conv=fsync`: 319 MB/s) and tmpfs; sulaco ZFS (compression on) and tmpfs.
 * **Mounts:** `vers=3.1.1`, signed by default, or encrypted with `seal` (AES-128-GCM); `bench run` with `actimeo=0`, the tree workloads with the default mount.
 * **Tree:** Zig 0.17.1's `lib/` without `libc/include`, as a git repository (9,369 entries, 115 MB).
 * **Runs:** `zsmbd bench run` three times per share and session, remounted between; the rest once each. Where the shares differ by less than 20%, or by no more than one share's runs do, one range covers all four.
@@ -161,7 +161,7 @@ Measured 2026-12-29 at `aedc24b`: ReleaseSafe `zsmbd` (`x86_64-linux-musl`, `-Dc
 |---|---|---|
 | `write-seq` (MiB/s), tmpfs | 374–399 | 219–235 |
 | `write-seq` (MiB/s), ext4 on NVMe | 324–332 | 224–233 |
-| `write-seq` (MiB/s), ZFS on hard disks | 195–208 | 85–145 |
+| `write-seq` (MiB/s), ZFS | 195–208 | 85–145 |
 | `read-seq` (MiB/s) | 333–369 | 202–223 |
 | `create-small` (files/s) | 685–1,061 | 658–790 |
 | `stat-small` (files/s) | 1,284–1,644 | 1,071–1,562 |
